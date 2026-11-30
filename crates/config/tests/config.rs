@@ -1179,3 +1179,69 @@ fn shipped_examples_are_valid() {
         artidezi_config::parse(example).expect("example should be valid");
     }
 }
+
+#[test]
+fn attention_grace_has_defaults_project_overrides_and_bounds() {
+    use artidezi_config::model::{ProjectAttention, ProjectAttentionGrace};
+    let mut config = parse(VALID).unwrap();
+    let project = config.projects.keys().next().unwrap().clone();
+    let instance = config.attention_grace(None);
+    assert_eq!(
+        (
+            instance.decision_seconds,
+            instance.stuck_seconds,
+            instance.system_seconds
+        ),
+        (900, 86_400, 1_800)
+    );
+    assert_eq!(config.attention_grace(Some(&project)), instance);
+
+    config.projects.get_mut(&project).unwrap().attention = Some(ProjectAttention {
+        grace: ProjectAttentionGrace {
+            decision_seconds: None,
+            stuck_seconds: Some(3_600),
+        },
+    });
+    let own = config.attention_grace(Some(&project));
+    assert_eq!((own.decision_seconds, own.stuck_seconds), (900, 3_600));
+    assert_eq!(config.attention_grace(Some("unknown")), instance);
+    assert!(artidezi_config::validate(&config).is_empty());
+
+    config.projects.get_mut(&project).unwrap().attention = Some(ProjectAttention {
+        grace: ProjectAttentionGrace {
+            decision_seconds: Some(91 * 86_400),
+            stuck_seconds: None,
+        },
+    });
+    config.instance.attention.grace.system_seconds = 91 * 86_400;
+    let problems: Vec<_> = artidezi_config::validate(&config)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with("instance.attention.grace"))
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains(&format!("project {project}: attention.grace")))
+    );
+
+    let yaml = VALID.replacen(
+        "instance:\n",
+        "instance:\n  attention:\n    grace:\n      stuck_seconds: 7200\n",
+        1,
+    );
+    assert_eq!(
+        parse(&yaml).unwrap().attention_grace(None).stuck_seconds,
+        7_200
+    );
+    let unknown = VALID.replacen(
+        "instance:\n",
+        "instance:\n  attention:\n    grace:\n      later_seconds: 1\n",
+        1,
+    );
+    assert!(parse(&unknown).is_err());
+}

@@ -9,7 +9,10 @@ use artidezi_contract::common::RepositoryAccess;
 use artidezi_contract::job::{EgressMode, NetworkPolicy, PrivateNetworkMode, WebSearchScope};
 use regex::Regex;
 
-use crate::model::{CONFIG_SCHEMA_VERSION, Config, DeliveryMode, ForgeProvider, ModelProvider};
+use crate::model::{
+    CONFIG_SCHEMA_VERSION, Config, DeliveryMode, ForgeProvider, MAX_ATTENTION_GRACE_SECONDS,
+    ModelProvider,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -67,6 +70,34 @@ pub fn validate(config: &Config) -> Vec<Problem> {
         problems.push(problem(
             "instance.artifact_retention durations must be positive",
         ));
+    }
+    let grace = &config.instance.attention.grace;
+    if [
+        grace.decision_seconds,
+        grace.stuck_seconds,
+        grace.system_seconds,
+    ]
+    .iter()
+    .any(|seconds| *seconds > MAX_ATTENTION_GRACE_SECONDS)
+    {
+        problems.push(problem(
+            "instance.attention.grace periods must be at most 90 days (7776000 seconds)",
+        ));
+    }
+    for (name, project) in &config.projects {
+        if let Some(attention) = &project.attention
+            && [
+                attention.grace.decision_seconds,
+                attention.grace.stuck_seconds,
+            ]
+            .iter()
+            .flatten()
+            .any(|seconds| *seconds > MAX_ATTENTION_GRACE_SECONDS)
+        {
+            problems.push(problem(format!(
+                "project {name}: attention.grace periods must be at most 90 days (7776000 seconds)"
+            )));
+        }
     }
     let limits = &config.instance.limits;
     if limits.max_upload_bytes == 0

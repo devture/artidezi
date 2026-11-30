@@ -92,7 +92,65 @@ pub struct Instance {
     /// Resource limits on worker uploads and Git bundle ingestion.
     #[serde(default)]
     pub limits: InstanceLimits,
+    /// When problems appear on the Attention page.
+    #[serde(default, skip_serializing_if = "InstanceAttention::is_default")]
+    pub attention: InstanceAttention,
 }
+
+/// Attention page settings of the instance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstanceAttention {
+    pub grace: AttentionGrace,
+}
+
+impl InstanceAttention {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// How long a problem lasts before it appears on the Attention page, per kind. A problem that ends
+/// sooner is never shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AttentionGrace {
+    /// Something only a person can move on: a question, a review, a merge or a used-up budget.
+    pub decision_seconds: u32,
+    /// Automatic retries and waits that have not recovered by themselves.
+    pub stuck_seconds: u32,
+    /// Instance problems shown to administrators, such as no worker serving waiting work.
+    pub system_seconds: u32,
+}
+
+impl Default for AttentionGrace {
+    fn default() -> Self {
+        Self {
+            decision_seconds: 900,
+            stuck_seconds: 86_400,
+            system_seconds: 1_800,
+        }
+    }
+}
+
+/// A project's own grace periods; unset ones use the instance's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectAttention {
+    pub grace: ProjectAttentionGrace,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectAttentionGrace {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_seconds: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stuck_seconds: Option<u32>,
+}
+
+/// The longest grace period accepted, 90 days.
+pub const MAX_ATTENTION_GRACE_SECONDS: u32 = 90 * 86_400;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -308,6 +366,9 @@ pub struct Project {
     /// Absent means no automatic discovery. Unmatched PRs are always ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_requests: Option<PullRequestDiscovery>,
+    /// Attention page settings that differ from the instance's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<ProjectAttention>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -696,6 +757,25 @@ pub struct Repository {
     pub allowed_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tagging: Option<TaggingPolicy>,
+}
+
+impl Config {
+    /// The grace periods that apply to a project's items; `None` gives the instance's.
+    pub fn attention_grace(&self, project: Option<&str>) -> AttentionGrace {
+        let mut grace = self.instance.attention.grace;
+        if let Some(own) = project
+            .and_then(|name| self.projects.get(name))
+            .and_then(|project| project.attention.as_ref())
+        {
+            if let Some(seconds) = own.grace.decision_seconds {
+                grace.decision_seconds = seconds;
+            }
+            if let Some(seconds) = own.grace.stuck_seconds {
+                grace.stuck_seconds = seconds;
+            }
+        }
+        grace
+    }
 }
 
 impl Project {
