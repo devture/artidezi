@@ -6,6 +6,7 @@
 //! the offline test suite drives it directly together with the in-process worker.
 
 mod adaptation_merge;
+pub mod attention;
 pub mod discovery;
 pub mod forges;
 mod holds;

@@ -58,6 +58,10 @@ impl Orchestrator {
         }
         report.lost_attempts = self.state_access().recover_expired_at(now)?;
         self.reject_unfinished_validations()?;
+        // Before the pause check: pausing automatic work does not silence attention.
+        if let Err(error) = self.project_attention_at(now) {
+            report.errors.push(format!("attention: {error}"));
+        }
         if self.db.discovery_paused()? {
             return Ok(report);
         }

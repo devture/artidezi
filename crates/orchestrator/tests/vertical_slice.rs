@@ -2209,3 +2209,58 @@ fn model_capacity_failure_schedules_a_retry_and_adopts_old_holds() {
         );
     }
 }
+
+/// The projection reads stored state only and keeps running while automatic work is paused.
+#[test]
+fn attention_items_are_projected_while_maintenance_is_paused() {
+    let mut w = World::new();
+    w.orchestrator
+        .db
+        .set_discovery_paused(true, "operator")
+        .unwrap();
+    let task = w
+        .orchestrator
+        .create_manual_task("roles", "Do the thing.", "slavi", &TaskSelection::default())
+        .unwrap();
+    let now = Timestamp::now();
+    // Waiting work with no worker in contact is an instance problem.
+    w.orchestrator.tick_at(now).unwrap();
+    let items = w.orchestrator.db.list_attention_items().unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].subject, "pool:personal");
+    assert_eq!(items[0].kind, AttentionKind::System);
+    assert_eq!(items[0].project, None);
+
+    let script = w.script(
+        "dirty.sh",
+        &format!("{}\necho leftover >> README.md\n", proposal_script(false)),
+    );
+    assert_eq!(w.work(&script), AttemptState::Invalid);
+    let later = Timestamp::now();
+    w.orchestrator.tick_at(later).unwrap();
+    let items = w.orchestrator.db.list_attention_items().unwrap();
+    assert_eq!(items.len(), 1, "the pool's episode resolved: {items:?}");
+    let item = &items[0];
+    assert_eq!(item.subject, format!("task:{}", task.id));
+    assert_eq!(
+        (item.kind, item.reason.as_str()),
+        (AttentionKind::Decision, "needs_human")
+    );
+    assert_eq!(item.project.as_deref(), Some("roles"));
+    assert_eq!(item.details.untrusted_title, "Do the thing.");
+    assert!(!item.eligible(later));
+    assert!(item.eligible(item.opened_at + SignedDuration::from_secs(900)));
+    assert!(
+        w.orchestrator
+            .db
+            .get_attention_item("pool:personal", 1)
+            .unwrap()
+            .unwrap()
+            .resolved_at
+            .is_some()
+    );
+
+    w.orchestrator.close_task(&task.id, "slavi").unwrap();
+    w.orchestrator.tick_at(Timestamp::now()).unwrap();
+    assert!(w.orchestrator.db.list_attention_items().unwrap().is_empty());
+}
