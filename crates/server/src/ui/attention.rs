@@ -215,7 +215,7 @@ fn row(
         None => snooze_control(token, item, tab),
     };
     format!(
-        r#"<div class="attention-row"><div class="attention-main"><h3 class="task-heading"><a class="task-link attention-link" href="{}">{}</a><span class="status attention-pill {}">{}</span></h3><div class="task-meta">{title}<time datetime="{}" title="Open since {} — {}">{}</time></div></div><div class="attention-actions">{action}</div></div>"#,
+        r#"<div class="attention-row"><div class="attention-main"><h3 class="task-heading"><a class="text-link attention-link" href="{}">{}</a><span class="status attention-pill {}">{}</span></h3><div class="task-meta">{title}<time datetime="{}" title="Open since {} — {}">{}</time></div></div><div class="attention-actions">{action}</div></div>"#,
         e(&link(item)),
         e(&item.details.label),
         item.kind.as_str(),

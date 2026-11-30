@@ -3360,7 +3360,7 @@ async fn attention_page_filters_by_grants_and_snoozes_per_user() {
     assert!(page.contains("Needs a decision"));
     assert!(!page.contains(">System<"), "System is for administrators");
     assert!(page.contains(&format!(
-        "href=\"/tasks/{role_number}\">Task #{role_number}</a>"
+        "<a class=\"text-link attention-link\" href=\"/tasks/{role_number}\">Task #{role_number}</a>"
     )));
     assert!(page.contains("Decision needed"));
     assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt; Upgrade the role"));
