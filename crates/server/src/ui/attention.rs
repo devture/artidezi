@@ -206,7 +206,7 @@ fn row(
         String::new()
     } else {
         format!(
-            r#"<em class="untrusted-title" title="Text from the forge or the task">“{}”</em><span aria-hidden="true">·</span>"#,
+            r#"<em class="untrusted-title" title="Text from the forge or the task">“{}”</em><span class="meta-separator" aria-hidden="true">·</span>"#,
             e(&short(item.details.untrusted_title.trim(), 140))
         )
     };

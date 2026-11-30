@@ -414,6 +414,15 @@ summary:focus-visible { border-radius: 4px; }
   .repository-badges { justify-content: flex-start; }
   .repository-row + .repository-row { border-top: 1px solid var(--line); }
 }
+/* Six navigation entries share the brand's row on desktops; narrower screens give them their own. */
+@media (max-width: 1600px) {
+  .app-nav { gap: 12px 16px; }
+  .app-nav > nav { gap: 2px; }
+  .nav-link { padding-inline: 9px; gap: 6px; }
+}
+@media (max-width: 1439px) {
+  .app-nav > nav { order: 1; flex-basis: 100%; }
+}
 @media (max-width: 1100px) {
   .app-nav { padding-inline: 24px; }
   .app-nav > nav { order: 1; flex-basis: 100%; }
@@ -611,4 +620,6 @@ textarea.auto-grow { overflow-y: hidden; }
   .attention-actions { flex-basis: 100%; }
   .snooze.snoozed { justify-content: flex-start; }
   .snooze-options { left: 0; right: auto; }
+  .attention-main .meta-separator { display: none; }
+  .attention-main .task-meta { flex-direction: column; align-items: flex-start; }
 }

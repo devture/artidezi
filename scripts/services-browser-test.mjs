@@ -205,7 +205,7 @@ try {
   const usageProject = await evaluate("document.querySelector('.task-row:has(.task-meta .usage) .task-project')?.getAttribute('href')");
   if (usageProject) {
     await go(usageProject);
-    assert(await evaluate("[...document.querySelectorAll('.task-meta .usage')].every(pill => pill.title.includes('across recorded attempts'))"), 'Task rows label aggregate token counts');
+    assert(await evaluate("[...document.querySelectorAll('.task-meta .usage')].every(pill => pill.title.includes('across recorded attempts') || pill.title.includes('across the attempts that report one'))"), 'Task rows label aggregate token counts and costs');
     await screenshot('tasks-usage-desktop');
     await go('/tasks');
   }
