@@ -7,9 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 # Attention and notifications
 
 Status: phase 1 is implemented: attention items of the first kinds, per-user snoozes and the
-Attention page ([user guide](../user-guide/attention.md)). Everything else on this page remains a
-proposal: ArtiDezi has no outbound messaging, accounts have no delivery addresses and issues are not
-observed.
+Attention page ([user guide](../user-guide/attention.md)). The first step of phase 2 is implemented
+too: daily email digests with self-service subscriptions ([user guide](../user-guide/attention.md#email-digests),
+[operator setup](../user-guide/operations.md#email-digests)). Everything else on this page remains a
+proposal: weekly and immediate schedules, reminders, ntfy, a minimum item age, model commentary,
+coverage and observing issues.
 
 ## Goal
 
@@ -169,6 +171,10 @@ Forge webhooks could later replace part of the polling.
 
 ## Subscriptions
 
+Implemented so far: daily digests by email, with a name, a time in the user's time zone, a scope
+and kinds; see [Digest implementation](#digest-implementation). The rest of this section is the
+full proposal.
+
 A user can have several subscriptions. Each has:
 
 - a name and a destination;
@@ -179,7 +185,9 @@ A user can have several subscriptions. Each has:
 - an optional reminder interval for items that stay open;
 - later, an optional prompt for commentary.
 
-The default is one daily digest; immediate subscriptions are opt-in. For example, a user may
+The proposal's default is one daily digest; the implementation creates none and suggests "Daily"
+instead, since an address alone does not say the user wants mail. Immediate subscriptions are
+opt-in. For example, a user may
 receive decisions needed daily for most projects and everything else weekly, and exclude a project
 they no longer care about. Reducing update volume at the source remains the updater's job, for
 example its schedule.
@@ -188,7 +196,7 @@ A user can **snooze** a single item from the Attention page (implemented), keyed
 episode ([`attention_snoozes`](../../crates/store/src/migrations/0017_attention.sql)): for 1, 7 or 30
 days, or until it changes. Every snooze records the revision it was given for and also ends early
 when that revision changes or a new episode starts; an expired snooze makes the item visible again
-without a forge event. Snoozed items stay listed on the page's Snoozed tab, and digests will skip
+without a forge event. Snoozed items stay listed on the page's Snoozed tab, and digests skip
 them. Subscriptions
 do not filter on titles or dependency names: those come from untrusted forge text.
 
@@ -233,6 +241,39 @@ outside the serialized controller operation and continues while automatic work i
 
 A controller that is down cannot report itself. Monitor it externally.
 
+### Digest implementation
+
+Subscriptions ([`attention_subscriptions`](../../crates/store/src/migrations/0019_attention_digests.sql))
+belong to an account ID and survive account reconciliation; every change increments their
+`version`, and forms carry it, so a stale form or a change from another window is refused. The
+address is the account's `email` in `ui_access`, read from configuration at each attempt.
+
+[`digests::schedule`](../../crates/orchestrator/src/digests.rs) stores each subscription's next run
+with the time zone it was computed in. A run that came due queues one batch
+(`attention_digests`, at most one pending per subscription) and moves the next run to the first
+occurrence after now, so downtime yields one late batch. A change of the user's time zone
+reschedules without sending. Times skipped by daylight saving run after the gap; repeated times run
+at their first occurrence.
+
+[`digests::deliver`](../../crates/orchestrator/src/digests.rs) attempts due batches. Each attempt
+rebuilds the message: it cancels the batch if the subscription was deleted or paused, the account
+disabled, email unconfigured or the address removed, and records a changed version or address on
+the batch otherwise. The items are those eligible and unresolved, visible to the account's current
+grants (System and instance items for administrators only), in the subscription's kinds and scope,
+and not snoozed by the user. An item is new when `attention_deliveries` has no row for its subject
+and episode in this subscription, or one with an older revision. No new item cancels the batch as
+"Nothing new." New items sort first, then by age; the per-message cap cuts the rest, which are not
+recorded as delivered. Only after the SMTP server accepts the message does one transaction mark the
+batch sent and record the listed items' revisions. Delivery rows of items forgotten after 30 days
+are removed.
+
+The server runs scheduling and delivery every 30 seconds on the blocking pool with the
+[state handle](../../crates/orchestrator/src/state.rs): never inside the serialized controller
+operation, and each database call holds the connection lock only for its own queries, so the SMTP
+exchange holds no lock. It does not consult the automatic-work pause and makes no forge request.
+SMTP uses lettre with rustls and the platform verifier; messages carry `Auto-Submitted:
+auto-generated`, and headers are built only from trusted text.
+
 ## Message content
 
 Every `action` item in a message is rendered by the controller, grouped by project, one line each:
@@ -255,15 +296,16 @@ waiting to retry, the oldest automatic wait, and workers online linking to the W
 Needs a decision, Stuck, System (administrators only) and Snoozed, and items grouped by project with a
 controller-built link, a status pill, the escaped untrusted title, the age and a snooze control. The
 snooze control works without JavaScript. Grants are applied when the page and badge are built and
-again when a snooze is posted; posting requires the session's CSRF token and read access. Later,
-the page also shows the delivery status of the user's subscriptions.
+again when a snooze is posted; posting requires the session's CSRF token and read access. A short
+note shows when the user's digests were last sent and run next, or that the last one failed.
 
 ## Phases
 
 1. Items of the first kinds and the Attention page. Everyone can see what would be sent.
    **Implemented**, except durable forge and discovery failure outcomes for System items.
-2. Subscriptions: daily email digests with the factual renderer and per-item snoozes. Then weekly and
-   immediate schedules, reminders and ntfy, one at a time.
+2. Subscriptions: daily email digests with the factual renderer and per-item snoozes
+   (**implemented**). Then weekly and immediate schedules, reminders and ntfy, one at a time
+   (proposed).
 3. Observation-only human activity and updater health, with the coverage preview. After that, users
    can stop watching repositories one at a time.
 4. Optional model commentary; later, read-only query tools scoped to the user's grants and a

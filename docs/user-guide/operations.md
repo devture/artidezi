@@ -129,6 +129,54 @@ still has instance-wide authority and accepts caller-supplied actor labels.
 `--ui-insecure-cookie` is exclusively for the loopback HTTP development stack. Production should
 use the secure default behind HTTPS.
 
+### Email digests
+
+Users can subscribe to daily email digests of their [attention items](attention.md#email-digests).
+The feature is off until the instance has an SMTP server, a browser-facing base URL for links and
+an address for each account that should receive digests:
+
+```yaml
+instance:
+  web_base_url: https://artidezi.example.com   # links in messages point here
+  notifications:
+    email:
+      from_address: artidezi@example.com
+      from_name: ArtiDezi                      # optional; the default
+      max_items_per_message: 50                # optional; the rest are summarized
+      smtp:
+        host: smtp.example.com
+        port: 587
+        tls: starttls                          # tls (usually port 465), starttls or none
+        username: artidezi                     # optional, together with password_ref
+        password_ref: smtp-password            # a file in --secrets-dir
+        timeout_seconds: 30                    # optional
+ui_access:
+  schema_version: 1
+  accounts:
+    alice:
+      display_name: Alice
+      initial_password_hash: "..."
+      email: alice@example.com
+```
+
+Addresses are configuration, like grants: users choose subscriptions, not destinations, and see
+their address on **Account**. Addresses must be plain `name@domain`. `tls: starttls` requires the
+upgrade; `tls: none` is meant for a relay on the same host and refuses credentials unless the host is
+`localhost`, `127.0.0.1` or `::1`. Server certificates are verified against the system's trust
+store. Digests need `--ui-enabled`, since accounts and subscriptions live in the UI; without it the
+orchestrator logs a warning and sends nothing. Changes apply at restart.
+
+Delivery runs every 30 seconds beside the maintenance loop, independently of forge operations and of
+the automatic-work pause, and reads only the database. Each scheduled digest is stored as a batch
+(pending, sent, failed or cancelled) and kept for 90 days. Before every attempt, ArtiDezi builds
+the message again from current grants, account state, subscription, address, snoozes and items; a
+batch with nothing new left is cancelled. An item counts as delivered only once the SMTP server
+accepts the message. If the orchestrator stops between that acceptance and recording it, the next
+attempt sends the digest again. Temporary failures are retried after 1, 5, 30 and 60 minutes;
+permanent refusals (5xx replies) are not. Failures appear on the user's **Account** and
+**Attention** pages and in the log, never by email. A controller that is down cannot report
+anything: monitor it externally.
+
 ## Configuration layers and current support
 
 | Section | Purpose |

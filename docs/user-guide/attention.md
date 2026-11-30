@@ -46,7 +46,7 @@ from ArtiDezi's own records, without forge requests.
 
 ## Snoozing
 
-**Snooze 7 days** hides an item from your page and badge. The ▾ next to it offers **1 day**,
+**Snooze 7 days** hides an item from your page, your badge and your [email digests](#email-digests). The ▾ next to it offers **1 day**,
 **7 days**, **30 days** and **Until it changes**. Snoozes are personal: other people still see the
 item. Any snooze ends early when the item changes, for example when a retried run fails for good and
 the item moves from **Stuck** to **Needs a decision**, or when the problem ends and later returns.
@@ -78,3 +78,54 @@ projects:
 ```
 
 Each period can be at most 90 days. Changes apply on the next maintenance pass after a restart.
+
+## Email digests
+
+ArtiDezi can email you a digest of what needs you, so you do not have to keep the page open. Set it
+up under **Account › Notifications**. Digests go to the address the operator set for your account;
+you cannot change it yourself. Without an address, or when the operator has not configured email
+(see [Email digests](operations.md#email-digests)), the section says so.
+
+Each **subscription** has:
+
+- a **name**, shown in the digest;
+- **When**: daily at a time of day in your time zone (from **Account › Time zone**);
+- **Projects**: all projects you can read, now and later, only the ticked ones, or all except the
+  ticked ones;
+- **Include**: **Needs a decision**, **Stuck** and, for administrators, **System**.
+
+You can have several, for example decisions from every project each morning and stuck items of one
+project after work. New accounts start with none; **Add a daily digest** suggests one. **Pause**
+stops a subscription without losing it; **Resume** schedules its next run from then on.
+
+### When a digest is sent
+
+A digest is sent only when at least one of its items is new to that subscription: it has never
+appeared in one of its digests, or it changed since (it moved from **Stuck** to **Needs a decision**,
+for example, or the problem ended and came back). It then lists everything still open in its scope,
+grouped by project, with new items marked **New**. When nothing is new, nothing is sent: an item
+stays in later digests only alongside something new, never as a reminder on its own.
+
+Items appear in digests on the same terms as on the page: after their grace period, only for
+projects you can read when the digest is sent, and never while you have them snoozed. A message
+lists at most a configured number of items (50 by default) and ends with "N more on the Attention
+page"; items left out count as new next time and come first.
+
+The subject counts what is open, for example "2 decisions needed, 1 stuck · ArtiDezi production".
+Each line says what is needed, links to the item, quotes its title and gives its age. Titles come
+from the forge or a task and are untrusted: they are shortened and shown as plain text, and web
+addresses in them are broken up (`https[:]//…`) so that mail clients do not turn them into links.
+
+Runs follow your time zone through daylight-saving changes: a time that does not exist that day
+(02:30 when clocks jump from 02:00 to 03:00) runs an hour later, and a time that occurs twice runs
+once, at its first occurrence. If ArtiDezi was down at the scheduled time, one late digest is sent
+when it starts again, not one per missed day. Pausing automatic work on **Workers** does not pause
+digests.
+
+### Delivery status
+
+Each subscription's card shows its last run (when it was sent and how many items were new, or that
+nothing was new), its next run and the last delivery error. The **Attention** page notes when your
+last digest could not be sent. ArtiDezi retries a failed delivery a few times over about an hour and
+a half, then gives up until the next scheduled run; a refusal by the mail server, such as an unknown
+recipient, is not retried. Failures are never reported by email.
