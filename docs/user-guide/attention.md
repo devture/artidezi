@@ -25,9 +25,9 @@ Items are grouped by project, oldest first, under these tabs:
 
 | Tab | What it lists |
 | --- | --- |
-| **Needs a decision** | Something only a person can move on: an agent's question, a used-up run budget, a delivery that stopped, a hold ArtiDezi cannot classify, an adaptation PR waiting for review, or a finished assessment whose source PR still waits for someone to merge it |
+| **Needs a decision** | Something only a person can move on: an agent's question, a used-up run budget, a delivery that stopped, a hold ArtiDezi cannot classify, an adaptation PR waiting for review, including one ArtiDezi was to merge but no longer can (its merge was switched off, needed your authorization or was refused), or a finished assessment whose source PR still waits for someone to merge it |
 | **Stuck** | Automatic waits and retries that have not recovered within their grace period: delivery retries, failed runs and temporary blockers being tried again, failed checks being rechecked, CI waits, changes waiting for a rebase, and adaptations waiting to merge automatically |
-| **System** | Instance problems, for administrators only: a worker pool with waiting work that no worker can take, because its workers are offline, quarantined, cooling down or never connected |
+| **System** | Instance problems, for administrators only: a worker pool with waiting work that no worker can take, because its workers are offline, quarantined, cooling down or never connected, or the online ones lack the harness, version or tags the work requires |
 | **Snoozed** | Items you snoozed, with when each snooze ends |
 
 Each row links to the task, or to the incoming change when no task exists yet. A pill says what is
@@ -36,10 +36,13 @@ italics is the PR title from the forge, or the first line of a manual task; it i
 only as a reminder. The age counts from when the problem began, not from when it became visible.
 
 An item continues while its subject stays unresolved: retries, rebases and new tasks for the same
-change keep the same item, so it is not reported again. It disappears once ArtiDezi observes that the
-problem ended, for example when the source PR is merged or closed. A change that a person paused on
-**Incoming changes** is deliberate and produces no item. Pausing automatic scheduling on **Workers**
-does not hide items: the page keeps updating from ArtiDezi's own records, without forge requests.
+change keep the same item, so it is not reported again. It disappears once ArtiDezi observes that
+the problem ended, for example when the source PR is merged or closed. A change that a person paused
+on **Incoming changes** is deliberate and produces no item. A change assessed in dry run produces no
+**Review needed** or **Merge needed** item: ArtiDezi published nothing for it, so handle its PR as
+usual. A dry run that needs you for another reason, such as a question or a failed run, still
+appears. Pausing automatic scheduling on **Workers** does not hide items: the page keeps updating
+from ArtiDezi's own records, without forge requests.
 
 ## Snoozing
 

@@ -102,17 +102,23 @@ need a decision; delivery retries, failed runs and blockers with a scheduled ret
 that green checks or a new head release, are stuck; the same failures without an automatic release
 need a decision); then a recorded target conflict is stuck; then the latest task's state:
 `needs_human` without a hold is a decision, CI waits and waiting retries are stuck, `awaiting_review`
-is a decision unless the task's frozen `adaptation_action` merges automatically, a running retry
-(counted `failed`, `target_change` or `retry_later` reevaluations) continues as stuck, and a `done`
+is a decision unless its adaptations still merge automatically (the frozen `adaptation_action` is
+`merge`, the current configuration still authorizes it, no `publication.workflow_authorized` event
+required a person, no adaptation was closed, and no open adaptation's merge was refused or ran out
+of tries at its recorded head, all from stored events), a running retry (counted `failed`,
+`target_change`, `retry_later` or `retry_later_slow` reevaluations) continues as stuck, and a `done`
 task whose source is still open needs a merge unless ArtiDezi merged the source
-(`source.merge_accepted`/`source.merge_observed`) or one of its adaptations. Manual tasks use their
+(`source.merge_accepted`/`source.merge_observed`) or one of its adaptations. A dry-run (`shadow`)
+task gives no review or merge item, since ArtiDezi published nothing; its holds and `needs_human`
+state still count. Manual tasks use their
 `task_holds` entry the same way, and `merge_request_with_automerge` delivery makes review a wait.
 Decisions and system items have severity `action`; stuck items are `info`, since automation still
 owns them.
 
-A pool item opens when attempts in the pool are due and no configured worker is available: seen
-within five minutes, not quarantined, drained or cooling down. One available worker is enough, and a
-pool whose workers are all drained is a deliberate stop with no item. Durable forge and discovery
+A pool item opens when a due attempt in the pool has no available worker that can take it: seen
+within five minutes, not quarantined, drained or cooling down, and last offering harnesses, versions
+and tags that meet the attempt's job under the leasing rules. Work that only drained workers could
+take is a deliberate stop with no item. Durable forge and discovery
 failure outcomes are not recorded yet, so persisting failures are not yet System items.
 
 ### Kinds
