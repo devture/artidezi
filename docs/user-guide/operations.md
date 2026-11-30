@@ -131,9 +131,10 @@ use the secure default behind HTTPS.
 
 ### Email digests
 
-Users can subscribe to daily email digests of their [attention items](attention.md#email-digests).
-The feature is off until the instance has an SMTP server, a browser-facing base URL for links and
-an address for each account that should receive digests:
+Users can subscribe to daily, weekly or immediate email digests of their
+[attention items](attention.md#email-digests). The feature is off until the instance has an SMTP
+server, a browser-facing base URL for links and an address for each account that should receive
+digests:
 
 ```yaml
 instance:
@@ -172,10 +173,10 @@ instances can share one sender address and set a distinct `from_name` per instan
 filter or group each instance's digests by its `List-Id`.
 
 Delivery runs every 30 seconds beside the maintenance loop, independently of forge operations and of
-the automatic-work pause, and reads only the database. Each scheduled digest is stored as a batch
+the automatic-work pause, and reads only the database. Each digest is stored as a batch
 (pending, sent, failed or cancelled) and kept for 90 days. Before every attempt, ArtiDezi builds
 the message again from current grants, account state, subscription, address, snoozes and items; a
-batch with nothing new left is cancelled. An item counts as delivered only once the SMTP server
+batch with nothing new left is cancelled unless a reminder is due. An item counts as delivered only once the SMTP server
 accepts the message. If the orchestrator stops between that acceptance and recording it, the next
 attempt sends the digest again. Temporary failures are retried after 1, 5, 30 and 60 minutes;
 permanent refusals (5xx replies) are not. Failures appear on the user's **Account** and

@@ -89,14 +89,17 @@ you cannot change it yourself. Without an address, or when the operator has not 
 Each **subscription** has:
 
 - a **name**, shown in the digest;
-- **When**: daily at a time of day in your time zone (from **Account › Time zone**);
+- **When**: daily at a time of day, weekly on a day at a time (both in your time zone, from
+  **Account › Time zone**), or **As soon as something new appears**;
 - **Projects**: all projects you can read, now and later, only the ticked ones, or all except the
   ticked ones;
-- **Include**: **Needs a decision**, **Stuck** and, for administrators, **System**.
+- **Include**: **Needs a decision**, **Stuck** and, for administrators, **System**;
+- **Reminders**: off, or every 1 to 30 days (see [Reminders](#reminders)).
 
-You can have several, for example decisions from every project each morning and stuck items of one
-project after work. New accounts start with none; **Add a daily digest** suggests one. **Pause**
-stops a subscription without losing it; **Resume** schedules its next run from then on.
+You can have several, for example decisions from every project as soon as they appear, stuck items
+of one project after work and everything else weekly. New accounts start with none; **Add a daily
+digest** suggests one. **Pause** stops a subscription without losing it; **Resume** schedules its
+next run from then on.
 
 ### When a digest is sent
 
@@ -104,7 +107,8 @@ A digest is sent only when at least one of its items is new to that subscription
 appeared in one of its digests, or it changed since (it moved from **Stuck** to **Needs a decision**,
 for example, or the problem ended and came back). It then lists everything still open in its scope,
 grouped by project, with new items marked **New**. When nothing is new, nothing is sent: an item
-stays in later digests only alongside something new, never as a reminder on its own.
+stays in later digests only alongside something new, unless the subscription has
+[reminders](#reminders).
 
 Items appear in digests on the same terms as on the page: after their grace period, only for
 projects you can read when the digest is sent, and never while you have them snoozed. A message
@@ -117,18 +121,43 @@ Each line says what is needed, links to the item, quotes its title and gives its
 from the forge or a task and are untrusted: they are shortened and shown as plain text, and web
 addresses in them are broken up (`https[:]//…`) so that mail clients do not turn them into links.
 
-Runs follow your time zone through daylight-saving changes: a time that does not exist that day
-(02:30 when clocks jump from 02:00 to 03:00) runs an hour later, and a time that occurs twice runs
-once, at its first occurrence. If ArtiDezi was down at the scheduled time, one late digest is sent
-when it starts again, not one per missed day. Pausing automatic work on **Workers** does not pause
-digests.
+Daily and weekly runs follow your time zone through daylight-saving changes: a time that does not
+exist that day (02:30 when clocks jump from 02:00 to 03:00) runs an hour later, and a time that
+occurs twice runs once, at its first occurrence. If ArtiDezi was down at the scheduled time, one
+late digest is sent when it starts again, not one per missed day or week. Pausing automatic work on
+**Workers** does not pause digests.
+
+**As soon as something new appears** is meant for **Needs a decision** and **System**: stuck items
+usually recover by themselves. When a new item enters the subscription's scope, ArtiDezi waits five
+minutes so that items arriving together share one message, then sends the digest. It sends at most
+one message per subscription every 30 minutes; items arriving in the meantime wait for the next
+allowed message and arrive together. A failed delivery counts toward that limit, so a broken mail
+server is not tried more often. The same rule applies as for scheduled digests: a message is sent
+only when something is new, and lists everything open. A pending wait survives a restart.
+
+### Reminders
+
+Without reminders, an item that stays open is mentioned again only alongside something new. A
+reminder, **Also remind me about open items every N days**, lists everything still open in the
+subscription's scope when its last digest was sent at least N days ago. A reminder has no **New**
+markers, and its subject starts with "Reminder:", for example "Reminder: 2 decisions needed ·
+ArtiDezi production".
+
+- Every digest, a reminder included, restarts the count, so a digest for something new pushes the
+  next reminder back.
+- Nothing is sent when nothing is open; snoozed items are left out.
+- Daily and weekly subscriptions remind at a scheduled run: the first one at least N days after the
+  last digest (allowing a few hours for a late one). A weekly subscription therefore reminds weekly
+  at most. Immediate subscriptions remind once N days have passed, within the 30-minute limit.
 
 ### Delivery status
 
-Each subscription's card shows its last run (when it was sent and how many items were new, or that
-nothing was new), its next run and the last delivery error. Paused subscriptions are marked
+Each subscription's card shows its schedule and reminder interval, its last run (when it was sent and
+how many items were new, that it was a reminder, or that nothing was new), its next run and the last
+delivery error. An immediate subscription shows its next run only while a message waits to be sent,
+and "Sends when something new appears" otherwise. Paused subscriptions are marked
 **Paused**. When digests cannot be sent at all, because email is not configured or your account has
 no address, cards and the **Attention** page say "Digests are not sent" instead of a next run. The
 **Attention** page also notes when your last digest could not be sent. ArtiDezi retries a failed delivery a few times over about an hour and
-a half, then gives up until the next scheduled run; a refusal by the mail server, such as an unknown
+a half, then gives up until the next run; a refusal by the mail server, such as an unknown
 recipient, is not retried. Failures are never reported by email.

@@ -7,11 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 # Attention and notifications
 
 Status: phase 1 is implemented: attention items of the first kinds, per-user snoozes and the
-Attention page ([user guide](../user-guide/attention.md)). The first step of phase 2 is implemented
-too: daily email digests with self-service subscriptions ([user guide](../user-guide/attention.md#email-digests),
+Attention page ([user guide](../user-guide/attention.md)). Email digests from phase 2 are
+implemented too: self-service subscriptions with daily, weekly and immediate schedules and optional
+reminders ([user guide](../user-guide/attention.md#email-digests),
 [operator setup](../user-guide/operations.md#email-digests)). Everything else on this page remains a
-proposal: weekly and immediate schedules, reminders, ntfy, a minimum item age, model commentary,
-coverage and observing issues.
+proposal: ntfy, a minimum item age, model commentary, coverage and observing issues.
 
 ## Goal
 
@@ -171,9 +171,9 @@ Forge webhooks could later replace part of the polling.
 
 ## Subscriptions
 
-Implemented so far: daily digests by email, with a name, a time in the user's time zone, a scope
-and kinds; see [Digest implementation](#digest-implementation). The rest of this section is the
-full proposal.
+Implemented so far: digests by email, with a name, a daily, weekly or immediate schedule, a scope,
+kinds and an optional reminder interval; see [Digest implementation](#digest-implementation). The
+rest of this section is the full proposal.
 
 A user can have several subscriptions. Each has:
 
@@ -248,12 +248,30 @@ belong to an account ID and survive account reconciliation; every change increme
 `version`, and forms carry it, so a stale form or a change from another window is refused. The
 address is the account's `email` in `ui_access`, read from configuration at each attempt.
 
-[`digests::schedule`](../../crates/orchestrator/src/digests.rs) stores each subscription's next run
-with the time zone it was computed in. A run that came due queues one batch
-(`attention_digests`, at most one pending per subscription) and moves the next run to the first
-occurrence after now, so downtime yields one late batch. A change of the user's time zone
-reschedules without sending. Times skipped by daylight saving run after the gap; repeated times run
-at their first occurrence.
+[`digests::schedule`](../../crates/orchestrator/src/digests.rs) stores each daily or weekly
+subscription's next run with the time zone it was computed in; weekly ones also store an ISO
+`weekday` ([migration](../../crates/store/src/migrations/0020_digest_schedules.sql)). A run that came
+due queues one batch (`attention_digests`, at most one pending per subscription) and moves the next
+run to the first occurrence after now, so downtime yields one late batch. A change of the user's
+time zone reschedules without sending. Times skipped by daylight saving run after the gap; repeated
+times run at their first occurrence.
+
+An immediate subscription has no scheduled run. Each pass, unless a batch is pending, the scheduler
+selects its items as a digest would, from the database only. When something is new and no run is
+set, it stores a run five minutes ahead, but no earlier than 30 minutes after the later of the last
+accepted digest and the last failure; items arriving before then are listed in the same batch. A
+stored run survives a restart. When the run comes due, one batch is queued and the run cleared; if
+nothing is new by then, the run is cleared without a batch.
+
+`reminder_days` sets an optional reminder, counted from `last_sent_at`, the last accepted digest of
+the subscription. A batch built with nothing new is sent as a reminder instead of being cancelled
+when the reminder is due at its run and the selection lists at least one item. Daily and weekly
+runs allow 12 hours of slack, so a digest sent late does not push a daily reminder to the next
+day. Immediate subscriptions queue a reminder batch when it is due, something is open and the rate
+limit allows it, and check again on later passes otherwise, so an expired snooze is picked up
+without a batch per pass. Reminders list everything open without New markers, prefix the subject
+with "Reminder:" and are recorded on the batch (`reminder`). Any accepted digest restarts the
+count.
 
 [`digests::deliver`](../../crates/orchestrator/src/digests.rs) attempts due batches. Each attempt
 rebuilds the message from one read transaction: it cancels the batch if the subscription was
@@ -308,9 +326,8 @@ note shows when the user's digests were last sent and run next, or that the last
 
 1. Items of the first kinds and the Attention page. Everyone can see what would be sent.
    **Implemented**, except durable forge and discovery failure outcomes for System items.
-2. Subscriptions: daily email digests with the factual renderer and per-item snoozes
-   (**implemented**). Then weekly and immediate schedules, reminders and ntfy, one at a time
-   (proposed).
+2. Subscriptions: email digests with the factual renderer and per-item snoozes, on daily, weekly or
+   immediate schedules with optional reminders (**implemented**). Then ntfy (proposed).
 3. Observation-only human activity and updater health, with the coverage preview. After that, users
    can stop watching repositories one at a time.
 4. Optional model commentary; later, read-only query tools scoped to the user's grants and a
