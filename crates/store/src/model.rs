@@ -558,3 +558,119 @@ pub struct Event {
     pub kind: String,
     pub payload: serde_json::Value,
 }
+
+/// What an attention item asks of people.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    /// Only a person can move it on.
+    Decision,
+    /// Automatic retries or waits that have not recovered within their grace period.
+    Stuck,
+    /// An instance problem, shown to administrators only.
+    System,
+    /// Recorded by a newer controller.
+    #[serde(other)]
+    Unknown,
+}
+
+impl AttentionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Stuck => "stuck",
+            Self::System => "system",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionSeverity {
+    /// A person must act.
+    Action,
+    Info,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Display fields of an attention item. Only `untrusted_title` is untrusted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionDetails {
+    /// Trusted short name of the subject, such as `owner/repo #12` or `Task #7`.
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_pool: Option<String>,
+    /// Untrusted text: the source PR's forge title, or the first line of a manual task's instructions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub untrusted_title: String,
+}
+
+/// One classification of a subject by the attention projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttentionObservation {
+    /// `source:<id>`, `task:<id>` or `pool:<name>`.
+    pub subject: String,
+    pub project: Option<String>,
+    pub kind: AttentionKind,
+    pub severity: AttentionSeverity,
+    /// Why, as a stable code. A different kind or reason is a new revision.
+    pub reason: String,
+    /// When the evidence says the problem began; a new episode opens then, never in the future.
+    pub since: Timestamp,
+    pub grace_seconds: u32,
+    pub details: AttentionDetails,
+}
+
+/// A derived attention item: one episode of one subject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttentionItem {
+    pub subject: String,
+    pub episode: i64,
+    pub project: Option<String>,
+    pub kind: AttentionKind,
+    pub severity: AttentionSeverity,
+    pub reason: String,
+    /// Changes only with the kind or reason, not with age, counts or display fields.
+    pub revision: i64,
+    pub opened_at: Timestamp,
+    /// Opened plus the kind's grace period; the item is shown from then on.
+    pub eligible_at: Timestamp,
+    pub resolved_at: Option<Timestamp>,
+    pub details: AttentionDetails,
+}
+
+impl AttentionItem {
+    pub fn eligible(&self, now: Timestamp) -> bool {
+        self.resolved_at.is_none() && self.eligible_at <= now
+    }
+}
+
+/// A user's snooze of one item episode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttentionSnooze {
+    pub user_id: String,
+    pub subject: String,
+    pub episode: i64,
+    /// The revision the user snoozed; a new one ends the snooze.
+    pub revision: i64,
+    /// `None` snoozes until the item changes.
+    pub until: Option<Timestamp>,
+    pub created_at: Timestamp,
+}
+
+impl AttentionSnooze {
+    /// Whether this snooze still hides `item`.
+    pub fn hides(&self, item: &AttentionItem, now: Timestamp) -> bool {
+        self.subject == item.subject
+            && self.episode == item.episode
+            && self.revision == item.revision
+            && item.resolved_at.is_none()
+            && self.until.is_none_or(|until| until > now)
+    }
+}

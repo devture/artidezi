@@ -499,4 +499,42 @@ impl Db {
     pub fn change_ui_timezone(&mut self, id: &str, timezone: &str) -> Result<bool> {
         self.connection().change_ui_timezone(id, timezone)
     }
+
+    pub fn apply_attention(&self, observed: &[AttentionObservation], now: Timestamp) -> Result<()> {
+        self.connection().apply_attention(observed, now)
+    }
+
+    pub fn list_attention_items(&self) -> Result<Vec<AttentionItem>> {
+        self.connection().list_attention_items()
+    }
+
+    pub fn get_attention_item(&self, subject: &str, episode: i64) -> Result<Option<AttentionItem>> {
+        self.connection().get_attention_item(subject, episode)
+    }
+
+    pub fn snooze_attention(
+        &self,
+        user_id: &str,
+        subject: &str,
+        episode: i64,
+        revision: i64,
+        until: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .snooze_attention(user_id, subject, episode, revision, until, now)
+    }
+
+    pub fn unsnooze_attention(&self, user_id: &str, subject: &str, episode: i64) -> Result<bool> {
+        self.connection()
+            .unsnooze_attention(user_id, subject, episode)
+    }
+
+    pub fn list_attention_snoozes(&self, user_id: &str) -> Result<Vec<AttentionSnooze>> {
+        self.connection().list_attention_snoozes(user_id)
+    }
+
+    pub fn task_has_event(&self, task_id: &str, kinds: &[&str]) -> Result<bool> {
+        self.connection().task_has_event(task_id, kinds)
+    }
 }
