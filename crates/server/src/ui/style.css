@@ -666,8 +666,12 @@ textarea.auto-grow { overflow-y: hidden; }
 .when-at { margin: 0; font-weight: 400; color: var(--muted); }
 .when-field > input, .when-field > select, .when-field > .select-picker, .when-row > select, .when-row > .select-picker { flex: none; width: auto; min-width: 140px; }
 .when-field > .select-picker, .when-row > .select-picker { min-width: 170px; }
-.subscription-form:has(input[name="cadence"][value="immediate"]:checked) .reminder-help-scheduled,
-.subscription-form:not(:has(input[name="cadence"][value="immediate"]:checked)) .reminder-help-immediate { display: none; }
+.reminder-help-scheduled, .reminder-help-immediate { display: none; }
+@supports selector(:has(*)) {
+  .reminder-help-neutral { display: none; }
+  .subscription-form:has(input[name="cadence"][value="immediate"]:checked) .reminder-help-immediate,
+  .subscription-form:not(:has(input[name="cadence"][value="immediate"]:checked)) .reminder-help-scheduled { display: block; }
+}
 .choice-row { display: flex; flex-wrap: wrap; gap: 6px 20px; }
 .choice { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; font-weight: 500; margin: 0 0 8px; min-height: 28px; }
 .choice input { width: auto; margin: 0; accent-color: var(--accent); }
