@@ -151,28 +151,44 @@ pub fn worker_available(worker: &Worker, now: Timestamp) -> bool {
         && (now - worker.last_seen).as_secs() <= WORKER_SILENCE_SECONDS
 }
 
-/// A pool whose waiting work no worker can take. Drained workers are deliberate: a pool whose
-/// workers are all drained stays silent, and one available worker is enough.
+/// A pool with due work that no available worker can take. `can_run` applies the leasing rules
+/// (harnesses, versions and tags) to an attempt and a worker's last offer. Drained workers are
+/// deliberate: work that only drained workers could take stays silent.
 pub fn classify_pool(
     configured: &[&str],
     workers: &[&Worker],
     waiting: &[&Attempt],
+    can_run: &mut dyn FnMut(&Attempt, &Worker) -> bool,
     now: Timestamp,
 ) -> Option<Classification> {
+    let configured: Vec<Option<&Worker>> = configured
+        .iter()
+        .map(|id| {
+            workers
+                .iter()
+                .copied()
+                .find(|worker| worker.worker_id == *id)
+        })
+        .collect();
+    let mut unserved = |attempt: &Attempt| {
+        let mut capable = Vec::new();
+        for worker in &configured {
+            match worker {
+                Some(worker) if !can_run(attempt, worker) => {}
+                Some(worker) if worker_available(worker, now) => return false,
+                Some(worker) => capable.push(worker.drained),
+                // Never connected: what it could run is unknown.
+                None => capable.push(false),
+            }
+        }
+        // Silent only when every worker that could take it was drained on purpose.
+        capable.is_empty() || capable.contains(&false)
+    };
     let oldest = waiting
         .iter()
+        .filter(|attempt| unserved(attempt))
         .map(|attempt| attempt.not_before.unwrap_or(attempt.created_at))
         .min()?;
-    let known = |id: &str| workers.iter().find(|worker| worker.worker_id == id);
-    if configured
-        .iter()
-        .any(|id| known(id).is_some_and(|worker| worker_available(worker, now)))
-        || configured
-            .iter()
-            .all(|id| known(id).is_some_and(|worker| worker.drained))
-    {
-        return None;
-    }
     Some(Classification::new(
         AttentionKind::System,
         "no_worker",
@@ -285,6 +301,7 @@ impl Orchestrator {
         }
         let workers = self.db.list_workers()?;
         let queued = self.db.attempts_in_state(AttemptState::Queued)?;
+        let mut jobs = std::collections::HashMap::new();
         for (pool, definition) in &self.config.worker_pools {
             let configured: Vec<&str> = definition.workers.keys().map(String::as_str).collect();
             let known: Vec<&Worker> = workers
@@ -297,7 +314,14 @@ impl Orchestrator {
                     attempt.worker_pool == *pool && attempt.not_before.is_none_or(|at| at <= now)
                 })
                 .collect();
-            let Some(found) = classify_pool(&configured, &known, &waiting, now) else {
+            let mut can_run = |attempt: &Attempt, worker: &Worker| {
+                jobs.entry(attempt.id.clone())
+                    .or_insert_with(|| self.load_job(attempt).ok())
+                    .as_ref()
+                    .is_some_and(|job| job.runs_on_worker(&worker.harnesses, &worker.tags))
+            };
+            let Some(found) = classify_pool(&configured, &known, &waiting, &mut can_run, now)
+            else {
                 continue;
             };
             let details = AttentionDetails {
@@ -634,7 +658,7 @@ mod tests {
         let mut drained = worker("three", 990);
         drained.drained = true;
         let pool = |configured: &[&str], workers: &[&Worker], waiting: &[&Attempt]| {
-            classify_pool(configured, workers, waiting, now)
+            classify_pool(configured, workers, waiting, &mut |_, _| true, now)
                 .map(|found| (found.reason, found.since))
         };
         // No waiting work, or one worker still serving: nothing to report.
@@ -654,5 +678,34 @@ mod tests {
         // Everything drained on purpose stays silent; drained plus lost does not.
         assert_eq!(pool(&["three"], &[&drained], &[&attempt]), None);
         assert!(pool(&["three", "two"], &[&drained, &offline], &[&attempt]).is_some());
+
+        // Only workers whose last offer meets the attempt's requirements count, as for leasing:
+        // an incompatible worker still polling does not serve it.
+        let mut capable = worker("capable", 0);
+        capable.tags = vec!["gpu".into()];
+        let mut polling = worker("polling", 990);
+        polling.tags = vec!["cpu".into()];
+        let mut by_tag = |_: &Attempt, worker: &Worker| worker.tags.iter().any(|tag| tag == "gpu");
+        let configured = ["capable", "polling"];
+        let workers = [&capable, &polling];
+        assert_eq!(
+            classify_pool(&configured, &workers, &[&attempt], &mut by_tag, now)
+                .map(|found| (found.kind, found.reason)),
+            Some((AttentionKind::System, "no_worker"))
+        );
+        capable.last_seen = at(990);
+        let workers = [&capable, &polling];
+        assert_eq!(
+            classify_pool(&configured, &workers, &[&attempt], &mut by_tag, now),
+            None
+        );
+        // A drained capable worker is a deliberate stop, even beside an incompatible lost one.
+        capable.drained = true;
+        polling.last_seen = at(0);
+        let workers = [&capable, &polling];
+        assert_eq!(
+            classify_pool(&configured, &workers, &[&attempt], &mut by_tag, now),
+            None
+        );
     }
 }

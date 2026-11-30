@@ -267,6 +267,15 @@ impl Job {
             .iter()
             .filter(|r| r.access == RepositoryAccess::ReadWrite)
     }
+
+    /// Whether a worker advertising these harnesses and tags can lease this job.
+    pub fn runs_on_worker(
+        &self,
+        harnesses: &[crate::wire::AdvertisedHarness],
+        tags: &[String],
+    ) -> bool {
+        self.agent_profile.runs_on(harnesses) && self.worker_requirements.met_by(tags)
+    }
 }
 
 impl AgentProfile {

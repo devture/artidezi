@@ -2264,3 +2264,48 @@ fn attention_items_are_projected_while_maintenance_is_paused() {
     w.orchestrator.tick_at(Timestamp::now()).unwrap();
     assert!(w.orchestrator.db.list_attention_items().unwrap().is_empty());
 }
+
+/// A worker counts for a pool's waiting work only if leasing would hand that work to it.
+#[test]
+fn a_pool_whose_only_polling_worker_cannot_run_the_waiting_work_needs_attention() {
+    let mut w = World::new();
+    w.orchestrator
+        .create_manual_task("roles", "Do the thing.", "slavi", &TaskSelection::default())
+        .unwrap();
+    let harness = |name: &str| artidezi_contract::wire::AdvertisedHarness {
+        name: name.into(),
+        version: "1.0.0".into(),
+    };
+    let pool_items = |w: &mut World| {
+        w.orchestrator.tick_at(Timestamp::now()).unwrap();
+        w.orchestrator
+            .db
+            .list_attention_items()
+            .unwrap()
+            .into_iter()
+            .filter(|item| item.subject == "pool:personal")
+            .map(|item| (item.kind, item.reason))
+            .collect::<Vec<_>>()
+    };
+    let offer = |w: &World, worker: &str, name: &str, at: Timestamp| {
+        w.orchestrator
+            .db
+            .record_worker_offer("personal", worker, &[harness(name)], &[], at)
+            .unwrap();
+    };
+    // The capable worker polled, so the work is served.
+    offer(&w, "w1", "fake", Timestamp::now());
+    assert!(pool_items(&mut w).is_empty());
+    // It went away; the other worker still polls, but advertises no harness the job runs on.
+    offer(
+        &w,
+        "w1",
+        "fake",
+        Timestamp::now() - SignedDuration::from_secs(3_600),
+    );
+    offer(&w, "w2", "codex", Timestamp::now());
+    assert_eq!(
+        pool_items(&mut w),
+        vec![(AttentionKind::System, "no_worker".to_owned())]
+    );
+}

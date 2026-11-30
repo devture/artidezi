@@ -161,9 +161,9 @@ impl StateAccess {
             ttl,
             Timestamp::now(),
             |attempt| {
-                artifacts.get_json::<Job>(&attempt.job).is_ok_and(|job| {
-                    job.agent_profile.runs_on(harnesses) && job.worker_requirements.met_by(tags)
-                })
+                artifacts
+                    .get_json::<Job>(&attempt.job)
+                    .is_ok_and(|job| job.runs_on_worker(harnesses, tags))
             },
         )?;
         self.prepare_lease(leased, worker_id, ttl)
