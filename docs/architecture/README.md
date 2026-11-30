@@ -42,6 +42,7 @@ is locked only for database work. See [lifecycle constraints](lifecycle.md#recov
 - [PR discovery](pr-discovery.md): ordered rules, persistent ownership, deduplication and holds.
 - [Security and storage](security-and-storage.md): what each boundary does and does not establish.
 - [Project composition proposal](project-composition.md): shared metadata and explicit consumer access.
+- [Attention and notifications proposal](attention.md): attention items, an Attention page and per-user digests.
 - [Web access](web-access.md): local users, project grants, attribution and future SSO.
 - [GitHub integration](github-integration.md): App authentication, intake and scoped delivery.
 - [Future directions](roadmap.md): unimplemented steps, kept separate from current guarantees.

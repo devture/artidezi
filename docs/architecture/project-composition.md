@@ -147,9 +147,10 @@ chain and outbound attention notifications are not implemented.
 
 Separate this from personal notification preferences. A new forge PR need not imply an email or a
 human decision. Keep successful work in the task audit/UI without gratuitous mentions or review
-requests. Attention routing should be reserved for actual decisions or controller failures. Ordinary
-human PR visibility remains a separate operator concern; it must not require enabling a catch-all
-AI review handler, and silent automation must not be presented as implemented before it exists.
+requests. Attention routing should be reserved for actual decisions or controller failures. The
+[attention and notifications proposal](attention.md) describes it, and plans observation-only
+coverage of human PRs and issues. Such visibility must not require enabling a catch-all AI review
+handler, and silent automation must not be presented as implemented before it exists.
 
 ## Optional preparation before release
 
