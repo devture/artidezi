@@ -388,11 +388,11 @@ pub(in super::super) fn section(token: &Session, view: &NotificationsView) -> St
         )
         .unwrap(),
     }
-    if let Some(subscription) = view
+    let confirming = view
         .confirm_delete
         .as_ref()
-        .and_then(|id| view.subscriptions.iter().find(|s| &s.id == id))
-    {
+        .and_then(|id| view.subscriptions.iter().find(|s| &s.id == id));
+    if let Some(subscription) = confirming {
         body.push_str(&confirm_delete(token, subscription));
     }
     if view.subscriptions.is_empty() && view.form.is_none() && can_add {
@@ -414,6 +414,11 @@ pub(in super::super) fn section(token: &Session, view: &NotificationsView) -> St
         body.push_str(&form(token, view, values));
     } else if let Some(error) = &view.error {
         // Takes the form's place and ID, so forms that post here land on it without JavaScript.
+        // A Delete form posts to `#delete-subscription`; without a confirmation on the page, that
+        // anchor marks this error instead.
+        if confirming.is_none() {
+            body.push_str(r#"<span id="delete-subscription"></span>"#);
+        }
         write!(
             body,
             r#"<div class="form-error" id="subscription-form" role="alert" tabindex="-1" data-focus>{}</div>"#,

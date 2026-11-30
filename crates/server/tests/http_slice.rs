@@ -3726,6 +3726,12 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
     assert_eq!(state(&reader, "delete", &version, true).0, 303);
     let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
     assert!(page.contains("No digests yet"));
+    // Deleting it again, e.g. from a stale window, lands on the error at the same fragment.
+    let (_, _, page) = state(&reader, "delete", &version, false);
+    assert!(
+        page.contains(r#"<span id="delete-subscription"></span><div class="form-error" id="subscription-form""#),
+        "{page}"
+    );
 
     // A subscription that cannot be delivered says so instead of a next run, on both pages.
     {
