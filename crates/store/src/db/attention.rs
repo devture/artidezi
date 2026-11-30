@@ -4,6 +4,8 @@
 
 //! The attention projection's items and users' snoozes of them.
 
+use std::collections::{HashMap, HashSet};
+
 use super::*;
 
 /// Resolved episodes are kept this long, then forgotten.
@@ -34,23 +36,53 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<AttentionItem> {
     })
 }
 
+/// The stored fields of an open item that an observation can change.
+struct OpenItem {
+    episode: i64,
+    project: Option<String>,
+    kind: String,
+    severity: String,
+    reason: String,
+    revision: i64,
+    opened_at: Timestamp,
+    eligible_at: String,
+    data: String,
+}
+
 impl ConnectionDb {
     /// Replaces the open items with `observed`, all in one transaction. A subject observed again
     /// continues its open episode; one no longer observed is resolved; a new one opens an episode.
+    /// Unchanged items are not written, so a quiet pass costs one read of the open items.
     pub fn apply_attention(
         &mut self,
         observed: &[AttentionObservation],
         now: Timestamp,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let open: Vec<AttentionItem> = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT {ITEM_COLUMNS} FROM attention_items WHERE resolved_at IS NULL"
-            ))?;
-            stmt.query_map([], item_from_row)?
-                .collect::<rusqlite::Result<_>>()?
+        let mut open: HashMap<String, OpenItem> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT subject, episode, project, kind, severity, reason, revision, opened_at,
+                 eligible_at, data FROM attention_items WHERE resolved_at IS NULL",
+            )?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    OpenItem {
+                        episode: row.get(1)?,
+                        project: row.get(2)?,
+                        kind: row.get(3)?,
+                        severity: row.get(4)?,
+                        reason: row.get(5)?,
+                        revision: row.get(6)?,
+                        opened_at: parse_ts(&row.get::<_, String>(7)?)?,
+                        eligible_at: row.get(8)?,
+                        data: row.get(9)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
         };
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = HashSet::new();
         for observation in observed {
             if !seen.insert(observation.subject.as_str()) {
                 continue;
@@ -59,67 +91,79 @@ impl ConnectionDb {
             let data = serde_json::to_string(&observation.details)?;
             let kind = enum_to_str(&observation.kind);
             let severity = enum_to_str(&observation.severity);
-            match open.iter().find(|item| item.subject == observation.subject) {
+            match open.remove(&observation.subject) {
                 Some(item) => {
-                    let changed =
-                        item.kind != observation.kind || item.reason != observation.reason;
+                    let eligible_at = ts(item.opened_at + grace);
+                    let changed = item.kind != kind || item.reason != observation.reason;
+                    if !changed
+                        && item.project == observation.project
+                        && item.severity == severity
+                        && item.eligible_at == eligible_at
+                        && item.data == data
+                    {
+                        continue;
+                    }
                     let revision = item.revision + i64::from(changed);
-                    tx.execute(
+                    tx.prepare_cached(
                         "UPDATE attention_items SET project = ?3, kind = ?4, severity = ?5,
                          reason = ?6, revision = ?7, eligible_at = ?8, data = ?9
                          WHERE subject = ?1 AND episode = ?2",
-                        params![
-                            item.subject,
-                            item.episode,
-                            observation.project,
-                            kind,
-                            severity,
-                            observation.reason,
-                            revision,
-                            ts(item.opened_at + grace),
-                            data
-                        ],
-                    )?;
+                    )?
+                    .execute(params![
+                        observation.subject,
+                        item.episode,
+                        observation.project,
+                        kind,
+                        severity,
+                        observation.reason,
+                        revision,
+                        eligible_at,
+                        data
+                    ])?;
                     if changed {
-                        tx.execute(
+                        tx.prepare_cached(
                             "DELETE FROM attention_snoozes WHERE subject = ?1 AND episode = ?2",
-                            params![item.subject, item.episode],
-                        )?;
+                        )?
+                        .execute(params![observation.subject, item.episode])?;
                     }
                 }
                 None => {
+                    // Numbered per subject, never reused: forgotten items keep their numbers.
+                    let episode: i64 = tx
+                        .prepare_cached(
+                            "INSERT INTO attention_subjects (subject, last_episode) VALUES (?1, 1)
+                             ON CONFLICT (subject) DO UPDATE SET last_episode = last_episode + 1
+                             RETURNING last_episode",
+                        )?
+                        .query_row([&observation.subject], |row| row.get(0))?;
                     let opened = observation.since.min(now);
-                    tx.execute(
+                    tx.prepare_cached(
                         "INSERT INTO attention_items (subject, episode, project, kind, severity,
                          reason, revision, opened_at, eligible_at, data)
-                         VALUES (?1, (SELECT COALESCE(MAX(episode), 0) + 1 FROM attention_items
-                         WHERE subject = ?1), ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
-                        params![
-                            observation.subject,
-                            observation.project,
-                            kind,
-                            severity,
-                            observation.reason,
-                            ts(opened),
-                            ts(opened + grace),
-                            data
-                        ],
-                    )?;
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9)",
+                    )?
+                    .execute(params![
+                        observation.subject,
+                        episode,
+                        observation.project,
+                        kind,
+                        severity,
+                        observation.reason,
+                        ts(opened),
+                        ts(opened + grace),
+                        data
+                    ])?;
                 }
             }
         }
-        for item in open
-            .iter()
-            .filter(|item| !seen.contains(item.subject.as_str()))
-        {
-            tx.execute(
+        // What is left was not observed again: its problem ended.
+        for (subject, item) in &open {
+            tx.prepare_cached(
                 "UPDATE attention_items SET resolved_at = ?3 WHERE subject = ?1 AND episode = ?2",
-                params![item.subject, item.episode, ts(now)],
-            )?;
-            tx.execute(
-                "DELETE FROM attention_snoozes WHERE subject = ?1 AND episode = ?2",
-                params![item.subject, item.episode],
-            )?;
+            )?
+            .execute(params![subject, item.episode, ts(now)])?;
+            tx.prepare_cached("DELETE FROM attention_snoozes WHERE subject = ?1 AND episode = ?2")?
+                .execute(params![subject, item.episode])?;
         }
         tx.execute(
             "DELETE FROM attention_snoozes WHERE until IS NOT NULL AND until <= ?1",
@@ -419,5 +463,50 @@ mod tests {
         assert!(db.get_attention_item("pool:p", 1).unwrap().is_some());
         db.apply_attention(&[], at(11 + 30 * 86_400)).unwrap();
         assert!(db.get_attention_item("pool:p", 1).unwrap().is_none());
+
+        // A later occurrence still gets a number of its own, so an old snooze form for the
+        // forgotten episode cannot snooze it.
+        let later = at(40 * 86_400);
+        db.apply_attention(
+            &[observed("pool:p", AttentionKind::System, "no_worker", 0)],
+            later,
+        )
+        .unwrap();
+        let item = open(&db, "pool:p").unwrap();
+        assert_eq!((item.episode, item.revision), (2, 1));
+        assert!(
+            !db.snooze_attention("ann", "pool:p", 1, 1, None, later)
+                .unwrap()
+        );
+        assert!(db.list_attention_snoozes("ann").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pass_without_changes_writes_nothing_even_with_thousands_of_items() {
+        let mut db = ConnectionDb::open_in_memory().unwrap();
+        let items: Vec<_> = (0..5_000)
+            .map(|n| observed(&format!("source:{n}"), AttentionKind::Stuck, "blocker", 0))
+            .collect();
+        db.apply_attention(&items, at(0)).unwrap();
+        assert_eq!(db.list_attention_items().unwrap().len(), 5_000);
+
+        let before = db.conn.total_changes();
+        let started = std::time::Instant::now();
+        db.apply_attention(&items, at(60)).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            db.conn.total_changes(),
+            before,
+            "unchanged items are not rewritten"
+        );
+        // Generous, to stay reliable on slow machines.
+        assert!(elapsed.as_secs() < 2, "{elapsed:?}");
+
+        // One change writes one row.
+        let mut changed = items.clone();
+        changed[42].reason = "delivery_retry".into();
+        db.apply_attention(&changed, at(120)).unwrap();
+        assert_eq!(db.conn.total_changes(), before + 1);
+        assert_eq!(open(&db, "source:42").unwrap().revision, 2);
     }
 }

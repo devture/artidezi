@@ -84,14 +84,17 @@ subject of its own, so its source's item continues.
 [`apply_attention`](../../crates/store/src/db/attention.rs) replaces the open items in one
 transaction ([`attention_items`](../../crates/store/src/migrations/0017_attention.sql)). A subject
 observed again keeps its episode, opening time and episode number; one no longer observed is
-resolved; one observed later opens the next episode. A new episode opens when its evidence says the
-problem began (the hold's `since`, the task's last state change or the oldest waiting attempt), never
-in the future, so existing problems are not delayed by an upgrade. `eligible_at` is recomputed from
-the current grace period on every pass. The semantic revision is the pair of kind and reason: it does
-not change with titles, heads, counts or ages. A kind change keeps the episode, so a stuck retry that
-runs out continues as a decision with the decision grace counted from the original opening. Resolved
-episodes are kept for 30 days. A database error leaves the previous items unchanged and is reported
-with the tick's other errors.
+resolved; one observed later opens the next episode. Episode numbers come from a per-subject counter
+([`attention_subjects`](../../crates/store/src/migrations/0018_attention_episodes.sql)) that
+outlives forgotten items, so a number is never reused. A pass writes only items whose stored fields
+changed. A new episode opens when its evidence says the problem began (the hold's `since`, the
+task's last state change or the oldest waiting attempt), never in the future, so existing problems
+are not delayed by an upgrade. `eligible_at` is recomputed from the current grace period on every
+pass. The semantic revision is the pair of kind and reason: it does not change with titles, heads,
+counts or ages. A kind change keeps the episode, so a stuck retry that runs out continues as a
+decision with the decision grace counted from the original opening. Resolved episodes are kept for
+30 days. A database error leaves the previous items unchanged and is reported with the tick's other
+errors.
 
 Classification of a source follows this order: an operator's pause, or a confirmed closed source,
 gives no item; a hold decides next (question, budget, stopped delivery, intake and unclassified holds
