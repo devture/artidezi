@@ -1286,6 +1286,7 @@ fn scheduled_reminders_list_what_stays_open_every_few_days() {
             .text
             .contains("Still open, nothing new since your last digest")
     );
+    assert!(sent[0].html.contains(">Reminder: 1 decision needed</h1>"));
     assert!(sent[0].text.contains("- Review needed: source:a label"));
     assert!(!sent[0].text.contains("[New]") && !sent[0].html.contains(">New</span>"));
     let batch = &f.batches()[0];

@@ -173,6 +173,11 @@ pub fn render(
             count(selection.new, "new", "new")
         )
     };
+    let headline = if selection.reminder {
+        format!("Reminder: {summary}")
+    } else {
+        summary.clone()
+    };
     let attention = format!("{base}/attention");
     let settings = format!("{base}/account#notifications");
 
@@ -192,7 +197,7 @@ pub fn render(
         r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title></head><body style="margin:0;padding:0;background:#f5f7f8"><div style="max-width:640px;margin:0 auto;padding:24px 16px;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.5;color:#1c2c3a"><p style="margin:0 0 4px;color:#5c6d7b">ArtiDezi · {}</p><h1 style="margin:0 0 4px;font-size:21px;line-height:1.3">{}</h1><p style="margin:0 0 20px;color:#5c6d7b">{}</p><div style="background:#ffffff;border:1px solid #dde4e8;border-radius:12px;overflow:hidden">"#,
         escape(&subject),
         escape(&instance),
-        escape(&summary),
+        escape(&headline),
         escape(&new_line)
     )
     .unwrap();
