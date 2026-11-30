@@ -467,6 +467,42 @@ fn a_temporary_or_interrupted_adaptation_merge_is_tried_again() {
 }
 
 #[test]
+fn a_held_adaptation_merge_whose_authority_is_revoked_needs_a_review_even_while_paused() {
+    let (mut w, f) = adaptation_merge_world();
+    let id = scan(&mut w).remove(0);
+    assert_eq!(w.work(&proposal(&w)), AttemptState::Valid);
+    respond(&f, "/repos/org/app/pulls/100/merge", 503);
+    w.orchestrator.reconcile_task(&id).unwrap();
+    assert_eq!(hold(&w).reason, HoldReason::Delivery);
+    assert_eq!(
+        source_attention(&mut w),
+        Some((AttentionKind::Stuck, "delivery_retry".into()))
+    );
+    // Paused, nothing reconciles the source, so the hold stays.
+    w.orchestrator
+        .db
+        .set_discovery_paused(true, "operator")
+        .unwrap();
+    w.orchestrator
+        .config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .pull_requests
+        .as_mut()
+        .unwrap()
+        .handlers[0]
+        .adaptation_action = Default::default();
+    reopen(&mut w, &f);
+    w.orchestrator.tick_at(Timestamp::now()).unwrap();
+    assert_eq!(hold(&w).reason, HoldReason::Delivery);
+    assert_eq!(
+        source_attention(&mut w),
+        Some((AttentionKind::Decision, "review_needed".into()))
+    );
+}
+
+#[test]
 fn holds_recorded_before_they_were_typed_are_adopted_only_when_certain() {
     for kind in ["failed_checks", "operator", "unknown"] {
         let (mut w, f, id) = safe_run();

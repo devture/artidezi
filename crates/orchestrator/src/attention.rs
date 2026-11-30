@@ -93,6 +93,18 @@ pub fn classify_source(
         return Ok(None);
     }
     if let Some(hold) = &source.hold {
+        // A held adaptation merge waits for automation only while automation may still merge it.
+        // Reconciliation clears the hold otherwise, but not while automatic work is paused.
+        if hold.reason == HoldReason::Delivery
+            && let Some(task) = task.filter(|task| {
+                task.state == TaskState::AwaitingReview
+                    && task.delivery_mode != DeliveryMode::Shadow
+                    && hold.task_id.as_ref() == Some(&task.id)
+            })
+            && !facts.adaptations_merge_automatically(task)?
+        {
+            return Ok(decision("review_needed", task.updated_at));
+        }
         return Ok(classify_hold(hold));
     }
     if source.target_conflict.is_some() {
@@ -504,6 +516,27 @@ mod tests {
         assert_eq!(
             classify_with(&open, Some(&review), false, false),
             Some((Decision, "review_needed"))
+        );
+
+        // A held adaptation merge waits only while automation may still merge it.
+        let mut retrying = open.clone();
+        let mut delivery = hold(HoldReason::Delivery);
+        delivery.task_id = Some(review.id.clone());
+        retrying.hold = Some(delivery.clone());
+        assert_eq!(
+            classify_with(&retrying, Some(&review), false, true),
+            Some((Stuck, "delivery_retry"))
+        );
+        assert_eq!(
+            classify_with(&retrying, Some(&review), false, false),
+            Some((Decision, "review_needed"))
+        );
+        // Another task's hold is classified on its own.
+        delivery.task_id = Some("task_0".into());
+        retrying.hold = Some(delivery);
+        assert_eq!(
+            classify_with(&retrying, Some(&review), false, false),
+            Some((Stuck, "delivery_retry"))
         );
 
         // A finished comment-only assessment whose source still waits for a person to merge it.
