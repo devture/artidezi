@@ -92,7 +92,7 @@ try {
     await call('Page.navigate', {url: base + urlPath});
     await until(`!window.__oldDocument && location.pathname === ${JSON.stringify(new URL(urlPath, base).pathname)} && document.readyState === 'complete'`, `navigation to ${urlPath}`);
     if (authenticated) {
-      assert(await evaluate("['/tasks', '/incoming-changes'].every(path => !!document.querySelector(`.app-nav a[href=\"${path}\"] .nav-count`))"), `${urlPath} keeps both navigation counts`);
+      assert(await evaluate("['/attention', '/tasks', '/incoming-changes'].every(path => !!document.querySelector(`.app-nav a[href=\"${path}\"] .nav-count`))"), `${urlPath} keeps the navigation counts`);
     }
   }
   async function screenshot(name) {
@@ -106,10 +106,41 @@ try {
     ).map(element => element.tagName + '.' + element.className)`);
     assert.deepEqual(smallText, [], `${name} contains text smaller than 16px`);
     if (await evaluate("!!document.querySelector('.app-nav')")) {
-      assert(await evaluate("document.querySelectorAll('.app-nav .nav-link').length === 5 && [...document.querySelectorAll('.app-nav .nav-link')].every(link => getComputedStyle(link).whiteSpace === 'nowrap' && link.getBoundingClientRect().height >= 44) && document.querySelector('.signout button').checkVisibility()"), `${name} keeps navigation labels together and sign-out accessible`);
+      assert(await evaluate("document.querySelectorAll('.app-nav .nav-link').length === 6 && [...document.querySelectorAll('.app-nav .nav-link')].every(link => getComputedStyle(link).whiteSpace === 'nowrap' && link.getBoundingClientRect().height >= 44) && document.querySelector('.signout button').checkVisibility()"), `${name} keeps navigation labels together and sign-out accessible`);
     }
     const result = await call('Page.captureScreenshot', {format: 'png', captureBeyondViewport: true});
     fs.writeFileSync(path.join(screenshots, `${name}.png`), Buffer.from(result.data, 'base64'));
+  }
+  // Every tab, the split snooze button and its menu, without changing any item.
+  async function checkAttention(size) {
+    await go('/attention');
+    assert(await evaluate("document.querySelector('.app-nav .nav-link').getAttribute('href') === '/attention'"), 'Attention is the first navigation entry');
+    assert(await evaluate("!!document.querySelector('.attention-summary a[href=\"/workers\"]')"), 'The summary links to the Workers page');
+    const tabs = await evaluate("[...document.querySelectorAll('.attention-board .filter-tab')].map(tab => new URL(tab.href).search)");
+    assert.deepEqual(tabs, ['?tab=decision', '?tab=stuck', '?tab=system', '?tab=snoozed'], 'Administrators see every tab');
+    for (const tab of ['decision', 'stuck', 'system', 'snoozed']) {
+      await go(`/attention?tab=${tab}`);
+      assert(await evaluate(`document.querySelector('.filter-tab.active').href.endsWith('tab=${tab}') && (!!document.querySelector('.attention-row') || !!document.querySelector('.attention-board .empty-state'))`), `${tab} shows items or an empty state`);
+      await screenshot(`attention-${tab}-${size}`);
+    }
+    for (const tab of ['decision', 'stuck', 'system']) {
+      await go(`/attention?tab=${tab}`);
+      if (!await evaluate("!!document.querySelector('.snooze-menu')")) continue;
+      assert(await evaluate("document.querySelector('.snooze-main').textContent.trim() === 'Snooze 7 days' && getComputedStyle(document.querySelector('.snooze-main')).backgroundColor === 'rgb(238, 245, 241)'"), 'The main snooze part uses the soft accent');
+      // Keyboard: the toggle opens the menu, Escape closes it and returns focus.
+      await evaluate("document.querySelector('.snooze-toggle').focus()");
+      await call('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r'});
+      await call('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13});
+      await until("document.querySelector('.snooze-menu').open", 'keyboard opens the snooze menu');
+      assert.deepEqual(await evaluate("[...document.querySelector('.snooze-options').querySelectorAll('button')].map(button => button.textContent)"), ['1 day', '7 days', '30 days', 'Until it changes']);
+      assert(!await evaluate("document.documentElement.scrollWidth > innerWidth"), 'The open menu stays on screen');
+      await delay(100);
+      const result = await call('Page.captureScreenshot', {format: 'png'});
+      fs.writeFileSync(path.join(screenshots, `attention-snooze-menu-${size}.png`), Buffer.from(result.data, 'base64'));
+      await call('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
+      await until("!document.querySelector('.snooze-menu').open && document.activeElement.matches('.snooze-toggle')", 'Escape closes the snooze menu');
+      break;
+    }
   }
   async function create(instructions, agentProfile) {
     await go('/tasks/new?project=playground');
@@ -153,8 +184,9 @@ try {
   await screenshot('login-desktop');
   const password = fs.readFileSync(path.join(state, 'secrets/ui-password'), 'utf8').trim();
   await evaluate(`document.querySelector('#username').value = 'local-admin'; document.querySelector('#password').value = ${JSON.stringify(password)}; document.querySelector('button[type=submit]').click();`);
-  await until("location.pathname === '/tasks' && !!document.querySelector('.task-board')", 'browser login');
+  await until("location.pathname === '/attention' && !!document.querySelector('.attention-board')", 'browser login lands on Attention');
   authenticated = true;
+  await checkAttention('desktop');
   await go('/account');
   assert.equal(await evaluate("document.querySelectorAll('.password-change input[type=password]').length"), 3, 'Account page has current, new and confirmation password fields');
   assert(await evaluate("document.body.textContent.includes('local-admin')"), 'Account page shows the named principal');
@@ -446,6 +478,7 @@ try {
   await go('/account');
   await screenshot('account-mobile');
   assert(await evaluate("document.querySelector('#browser-timezone').getBoundingClientRect().top > document.querySelector('#account-timezone').previousElementSibling.getBoundingClientRect().top"), 'Time zone controls stack on mobile');
+  await checkAttention('mobile');
   if (inspectTask) {
     await go('/tasks/' + inspectTask);
     await screenshot('existing-task-mobile');
@@ -534,7 +567,7 @@ try {
   await until("location.pathname === '/login' && !!document.querySelector('#password')", 'mobile logout');
   await screenshot('login-mobile');
   assert.deepEqual(browserErrors, [], 'No JavaScript or CSP errors expected');
-  console.log('PASS: browser login, self-service account page, hashed asset caching, task/revision/failure flows, live search and counters, stale search protection, inline instructions and no-JavaScript fallback, draft and attempt-selection preservation, stable status tabs, searchable project filters, numeric task links, profile navigation, direct logs, visible activity and evidence pages, close confirmation, 16px minimum text and responsive layouts through 2560px');
+  console.log('PASS: browser login, self-service account page, hashed asset caching, task/revision/failure flows, live search and counters, stale search protection, inline instructions and no-JavaScript fallback, draft and attempt-selection preservation, stable status tabs, searchable project filters, numeric task links, profile navigation, direct logs, visible activity and evidence pages, close confirmation, Attention tabs and snooze menu, 16px minimum text and responsive layouts through 2560px');
   console.log(`PASS: ${completedSources.length} existing shadow assessments checked without submitting work`);
   console.log(`Screenshots: ${screenshots}`);
 } finally {

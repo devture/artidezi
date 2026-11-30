@@ -97,7 +97,10 @@ struct UiState {
 
 pub(super) fn router(api: SharedState, config: UiConfig) -> Router {
     Router::new()
-        .route("/", get(|| async { Redirect::to("/tasks") }))
+        .route("/", get(|| async { Redirect::to("/attention") }))
+        .route("/attention", get(attention))
+        .route("/attention/snooze", post(snooze_attention))
+        .route("/attention/unsnooze", post(unsnooze_attention))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/account", get(account))
@@ -335,11 +338,14 @@ async fn session(state: &UiState, headers: &HeaderMap) -> Result<Option<Session>
         let mut sources = o.db.list_pull_request_sources(None)?;
         let mut tasks = o.db.list_tasks(None)?;
         visible_data(&access, &mut sources, &mut tasks);
+        let items = o.db.list_attention_items()?;
+        let snoozes = o.db.list_attention_snoozes(&access.id)?;
+        let nav_counts = render::nav_counts(&access, &sources, &tasks, &items, &snoozes);
         Ok(Some(Session {
             csrf: stored.csrf,
             access,
             password_change_required: user.password_change_required,
-            nav_counts: render::nav_counts(&sources, &tasks),
+            nav_counts,
         }))
     })
     .await?;
@@ -421,7 +427,7 @@ impl IntoResponse for UiError {
 
 async fn login_page(State(state): State<UiState>, headers: HeaderMap) -> Result<Response, UiError> {
     if session(&state, &headers).await?.is_some() {
-        return Ok(Redirect::to("/tasks").into_response());
+        return Ok(Redirect::to("/attention").into_response());
     }
     Ok(Html(render::login(None)).into_response())
 }
@@ -510,7 +516,7 @@ async fn login(
             "Too many active sessions. Try again later.",
         )));
     }
-    let mut response = Redirect::to("/tasks").into_response();
+    let mut response = Redirect::to("/attention").into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
         cookie_header(&state, &id, SESSION_LIFETIME.as_secs()),
@@ -1285,6 +1291,169 @@ async fn drain_worker(
     })
     .await?;
     Ok(Redirect::to("/workers").into_response())
+}
+
+#[derive(Default, Deserialize)]
+struct AttentionQuery {
+    #[serde(default)]
+    tab: String,
+}
+
+/// A known tab the user may open; anything else is the decision tab.
+fn attention_tab(tab: &str, access: &Access) -> &'static str {
+    render::TABS
+        .iter()
+        .copied()
+        .find(|known| *known == tab && (*known != "system" || access.is_admin()))
+        .unwrap_or("decision")
+}
+
+async fn attention(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Query(query): Query<AttentionQuery>,
+) -> Result<Response, UiError> {
+    let Some(session) = session(&state, &headers).await? else {
+        return Ok(Redirect::to("/login").into_response());
+    };
+    let user = session.access.id.clone();
+    let (config, tasks, items, snoozes, workers) = with_state(&state.api, move |o| {
+        Ok((
+            o.config.clone(),
+            o.db.list_task_summaries(&TaskFilter::default())?,
+            o.db.list_attention_items()?,
+            o.db.list_attention_snoozes(&user)?,
+            o.db.list_workers()?,
+        ))
+    })
+    .await?;
+    let access = &session.access;
+    let now = Timestamp::now();
+    let tasks: Vec<_> = tasks
+        .into_iter()
+        .filter(|task| access.can_read(&task.project))
+        .collect();
+    let items: Vec<_> = items
+        .into_iter()
+        .filter(|item| render::attention_visible(access, item))
+        .collect();
+    let in_state = |state: TaskState| tasks.iter().filter(|task| task.state == state).count();
+    let config = visible_config(config, access, false);
+    let ttl = state.api.lease_ttl.as_secs() as i64;
+    let configured: Vec<(&String, &String)> = config
+        .worker_pools
+        .iter()
+        .flat_map(|(pool, definition)| definition.workers.keys().map(move |id| (pool, id)))
+        .collect();
+    let summary = render::AttentionSummary {
+        working: in_state(TaskState::Working),
+        waiting_for_ci: in_state(TaskState::WaitingForCi),
+        waiting_to_retry: in_state(TaskState::WaitingToRetry),
+        oldest_wait: items
+            .iter()
+            .filter(|item| item.kind == AttentionKind::Stuck)
+            .map(|item| item.opened_at)
+            .min(),
+        workers_online: configured
+            .iter()
+            .filter(|(pool, id)| {
+                workers.iter().any(|worker| {
+                    worker.worker_pool == **pool
+                        && worker.worker_id == **id
+                        && !worker.quarantined
+                        && (now - worker.last_seen).as_secs() <= ttl
+                })
+            })
+            .count(),
+        workers_total: configured.len(),
+    };
+    let tab = attention_tab(&query.tab, access);
+    Ok(Html(render::attention(
+        &session, &items, &snoozes, &summary, tab, now,
+    ))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct SnoozeForm {
+    csrf: String,
+    subject: String,
+    episode: i64,
+    #[serde(default)]
+    revision: i64,
+    #[serde(default)]
+    duration: String,
+    #[serde(default)]
+    tab: String,
+}
+
+/// Loads an open item the user may see, or answers as if it did not exist.
+fn ui_attention_item(
+    db: &artidezi_store::Db,
+    access: &Access,
+    subject: &str,
+    episode: i64,
+) -> Result<AttentionItem, ApiError> {
+    db.get_attention_item(subject, episode)?
+        .filter(|item| item.resolved_at.is_none() && render::attention_visible(access, item))
+        .ok_or_else(|| ApiError::not_found("This item is no longer open."))
+}
+
+fn attention_redirect(tab: &str, access: &Access) -> Response {
+    Redirect::to(&format!("/attention?tab={}", attention_tab(tab, access))).into_response()
+}
+
+/// A snooze is a personal preference: read access to the item's project is enough.
+async fn snooze_attention(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Form(form): Form<SnoozeForm>,
+) -> Result<Response, UiError> {
+    let session = require_form(&state, &headers, &form.csrf).await?;
+    let Some((_, _, duration)) = render::SNOOZES
+        .iter()
+        .find(|(value, _, _)| *value == form.duration)
+    else {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Choose how long to snooze.").into());
+    };
+    let access = session.access.clone();
+    let tab = form.tab.clone();
+    let access = with_state(&state.api, move |o| {
+        let access = fresh_db_access(&o.db, &access)?;
+        ui_attention_item(&o.db, &access, &form.subject, form.episode)?;
+        let now = Timestamp::now();
+        let until = duration.map(|seconds| now + SignedDuration::from_secs(seconds));
+        if !o.db.snooze_attention(
+            &access.id,
+            &form.subject,
+            form.episode,
+            form.revision,
+            until,
+            now,
+        )? {
+            return Err(ApiError::not_found("This item is no longer open."));
+        }
+        Ok(access)
+    })
+    .await?;
+    Ok(attention_redirect(&tab, &access))
+}
+
+async fn unsnooze_attention(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Form(form): Form<SnoozeForm>,
+) -> Result<Response, UiError> {
+    let session = require_form(&state, &headers, &form.csrf).await?;
+    let access = session.access.clone();
+    let tab = form.tab.clone();
+    let access = with_state(&state.api, move |o| {
+        let access = fresh_db_access(&o.db, &access)?;
+        o.db.unsnooze_attention(&access.id, &form.subject, form.episode)?;
+        Ok(access)
+    })
+    .await?;
+    Ok(attention_redirect(&tab, &access))
 }
 
 async fn projects(

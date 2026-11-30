@@ -1645,6 +1645,7 @@ async fn browser_authentication_is_separate_and_csrf_protected() {
     let w = world_with_ui(Some(UiConfig::new(false))).await;
     let base = &w.base_url;
     for path in [
+        "/attention",
         "/tasks",
         "/tasks/new",
         "/projects",
@@ -3276,4 +3277,180 @@ async fn worker_status_and_drain_are_authenticated_durable_and_csrf_protected() 
         .0,
         204
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attention_page_filters_by_grants_and_snoozes_per_user() {
+    use artidezi_store::model::TaskState;
+
+    let mut config = artidezi_config::parse(CONFIG).unwrap();
+    let mut hidden = config.projects["roles"].clone();
+    hidden.description = "Hidden project".into();
+    config.projects.insert("other".into(), hidden);
+    config.instance.attention.grace.decision_seconds = 0;
+    config.instance.attention.grace.system_seconds = 0;
+    let w = world_configured_with(
+        Some(UiConfig::new(false)),
+        Duration::from_secs(60),
+        config,
+        |_| {},
+    )
+    .await;
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        for user in [
+            test_ui_user("owner", "Owner", true, BTreeMap::new()),
+            test_ui_user(
+                "reader",
+                "Reader",
+                false,
+                BTreeMap::from([("roles".into(), UiGrant::Read)]),
+            ),
+        ] {
+            o.db.create_ui_user(&user).unwrap();
+        }
+    }
+    let base = &w.base_url;
+    let mut numbers = BTreeMap::new();
+    for (project, instructions) in [
+        ("roles", "<script>alert(1)</script> Upgrade the role"),
+        ("other", "Hidden decision"),
+    ] {
+        let (status, task) = admin(
+            base,
+            "POST",
+            "/admin/v1/tasks",
+            Some(serde_json::json!({"project": project, "instructions": instructions})),
+            "admin-secret",
+        );
+        assert_eq!(status, 200);
+        let id = task["id"].as_str().unwrap().to_owned();
+        numbers.insert(project, (id.clone(), task["number"].as_i64().unwrap()));
+        let mut o = w.state.orchestrator.lock().unwrap();
+        o.db.set_task_state(&id, TaskState::NeedsHuman, "test")
+            .unwrap();
+    }
+    // The other project's queued attempt waits with no worker: an instance problem.
+    let (other_id, _) = numbers["other"].clone();
+    {
+        let mut o = w.state.orchestrator.lock().unwrap();
+        o.db.set_task_state(&other_id, TaskState::Working, "test")
+            .unwrap();
+        o.db.set_task_state(&other_id, TaskState::NeedsHuman, "test")
+            .unwrap();
+        o.project_attention_at(Timestamp::now()).unwrap();
+    }
+    let (role_id, role_number) = numbers["roles"].clone();
+    let role_subject = format!("task:{role_id}");
+    let badge = |page: &str, count: usize| {
+        page.contains(&format!(
+            "title=\"Items that need a person\">{count}</span>"
+        ))
+    };
+
+    let reader = login_named_browser(base, "reader", UI_PASSWORD);
+    let (code, headers, _) = browser_request(base, "/", Some(&reader), None, None);
+    assert_eq!(
+        (code, headers["location"].to_str().unwrap()),
+        (303, "/attention")
+    );
+    let (code, _, page) = browser_request(base, "/attention", Some(&reader), None, None);
+    assert_eq!(code, 200);
+    assert!(page.contains("<h1>Attention</h1>"));
+    assert!(page.contains("Needs a decision"));
+    assert!(!page.contains(">System<"), "System is for administrators");
+    assert!(page.contains(&format!(
+        "href=\"/tasks/{role_number}\">Task #{role_number}</a>"
+    )));
+    assert!(page.contains("Decision needed"));
+    assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt; Upgrade the role"));
+    assert!(!page.contains("<script>alert(1)"));
+    assert!(!page.contains("Hidden decision"));
+    assert!(page.contains("Snooze 7 days") && page.contains("Until it changes"));
+    assert!(page.contains("href=\"/workers\">0/2</a>"));
+    assert!(badge(&page, 1), "{page}");
+    // Asking for the System tab as a reader shows decisions.
+    let (_, _, page) = browser_request(base, "/attention?tab=system", Some(&reader), None, None);
+    assert!(page.contains("Decision needed"));
+
+    let owner = login_named_browser(base, "owner", UI_PASSWORD);
+    let (_, _, page) = browser_request(base, "/attention", Some(&owner), None, None);
+    assert!(
+        page.contains("Hidden decision") && badge(&page, 3),
+        "{page}"
+    );
+    let (_, _, page) = browser_request(base, "/attention?tab=system", Some(&owner), None, None);
+    assert!(page.contains("No worker available") && page.contains("Worker pool personal"));
+
+    let (_, _, page) = browser_request(base, "/attention", Some(&reader), None, None);
+    let csrf = page_csrf(&page);
+    let snooze = |cookie: &str, subject: &str, duration: &str, csrf: &str| {
+        browser_request(
+            base,
+            "/attention/snooze",
+            Some(cookie),
+            Some(base),
+            Some(&[
+                ("csrf", csrf),
+                ("subject", subject),
+                ("episode", "1"),
+                ("revision", "1"),
+                ("duration", duration),
+                ("tab", "decision"),
+            ]),
+        )
+    };
+    assert_eq!(snooze(&reader, &role_subject, "7d", "wrong").0, 403);
+    assert_eq!(snooze(&reader, &role_subject, "forever", &csrf).0, 400);
+    // Items outside the reader's grants don't exist for them.
+    assert_eq!(
+        snooze(&reader, &format!("task:{other_id}"), "7d", &csrf).0,
+        404
+    );
+    assert_eq!(snooze(&reader, "pool:personal", "7d", &csrf).0, 404);
+    let (code, headers, _) = snooze(&reader, &role_subject, "change", &csrf);
+    assert_eq!(
+        (code, headers["location"].to_str().unwrap()),
+        (303, "/attention?tab=decision")
+    );
+
+    let (_, _, page) = browser_request(base, "/attention", Some(&reader), None, None);
+    assert!(badge(&page, 0));
+    assert!(page.contains("Nothing needs a decision"));
+    let (_, _, page) = browser_request(base, "/attention?tab=snoozed", Some(&reader), None, None);
+    assert!(page.contains("Snoozed until it changes") && page.contains("Unsnooze"));
+    // Snoozes are personal.
+    let (_, _, page) = browser_request(base, "/attention", Some(&owner), None, None);
+    assert!(badge(&page, 3));
+
+    let (code, _, _) = snooze(&reader, &role_subject, "1d", &csrf);
+    assert_eq!(code, 303);
+    let (_, _, page) = browser_request(base, "/attention?tab=snoozed", Some(&reader), None, None);
+    assert!(page.contains("Snoozed until <time"));
+    let (code, _, _) = browser_request(
+        base,
+        "/attention/unsnooze",
+        Some(&reader),
+        Some(base),
+        Some(&[
+            ("csrf", &csrf),
+            ("subject", &role_subject),
+            ("episode", "1"),
+            ("tab", "snoozed"),
+        ]),
+    );
+    assert_eq!(code, 303);
+    let (_, _, page) = browser_request(base, "/attention", Some(&reader), None, None);
+    assert!(badge(&page, 1));
+
+    // A resolved item can no longer be snoozed.
+    {
+        let mut o = w.state.orchestrator.lock().unwrap();
+        o.db.set_task_state(&role_id, TaskState::Closed, "test")
+            .unwrap();
+        o.project_attention_at(Timestamp::now()).unwrap();
+    }
+    assert_eq!(snooze(&reader, &role_subject, "7d", &csrf).0, 404);
+    let (_, _, page) = browser_request(base, "/attention", Some(&reader), None, None);
+    assert!(badge(&page, 0));
 }

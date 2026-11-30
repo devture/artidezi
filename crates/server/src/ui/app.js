@@ -363,3 +363,20 @@ for (const projectFilter of document.querySelectorAll('select')) {
 if (projectFilter && searchForm) {
   projectFilter.addEventListener('change', () => searchForm.requestSubmit());
 }
+
+// Snooze menus work as plain <details> without JavaScript. Close them on Escape or a click
+// elsewhere, and keep only one open.
+for (const menu of document.querySelectorAll('.snooze-menu')) {
+  menu.addEventListener('toggle', () => {
+    if (!menu.open) return;
+    for (const other of document.querySelectorAll('.snooze-menu[open]')) if (other !== menu) other.open = false;
+  });
+  menu.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !menu.open) return;
+    menu.open = false;
+    menu.querySelector('summary').focus();
+  });
+}
+document.addEventListener('click', event => {
+  for (const menu of document.querySelectorAll('.snooze-menu[open]')) if (!menu.contains(event.target)) menu.open = false;
+});

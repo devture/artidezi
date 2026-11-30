@@ -8,6 +8,10 @@ pub(super) use attempt::{missing_result_diagnostic, unschedulable_reason};
 mod incoming;
 pub(super) use incoming::{incoming_changes, incoming_url};
 
+#[path = "attention.rs"]
+mod attention;
+pub(super) use attention::{AttentionSummary, SNOOZES, TABS, attention};
+
 #[path = "diff.rs"]
 mod diff;
 #[path = "markdown.rs"]
@@ -161,7 +165,7 @@ fn icon(name: &str) -> String {
 }
 fn brand() -> String {
     format!(
-        r#"<a class="brand" href="/tasks" aria-label="ArtiDezi home"><img class="brand-mark" src="{}" width="40" height="40" alt=""><span>ArtiDezi<span class="brand-period">.</span></span></a>"#,
+        r#"<a class="brand" href="/attention" aria-label="ArtiDezi home"><img class="brand-mark" src="{}" width="40" height="40" alt=""><span>ArtiDezi<span class="brand-period">.</span></span></a>"#,
         assets::LOGO.url
     )
 }
@@ -200,12 +204,25 @@ fn shell(title: &str, _config: &Config, token: &Session, active: &str, content: 
 
 #[derive(Clone, Copy)]
 pub(super) struct NavCounts {
+    attention: usize,
     tasks_attention: usize,
     incoming_open: usize,
 }
 
-pub(super) fn nav_counts(sources: &[TrackedPullRequest], tasks: &[Task]) -> NavCounts {
+/// Whether a user may see an attention item.
+pub(super) fn attention_visible(access: &Access, item: &AttentionItem) -> bool {
+    attention::visible(access, item)
+}
+
+pub(super) fn nav_counts(
+    access: &Access,
+    sources: &[TrackedPullRequest],
+    tasks: &[Task],
+    items: &[AttentionItem],
+    snoozes: &[AttentionSnooze],
+) -> NavCounts {
     NavCounts {
+        attention: attention::count(access, items, snoozes, Timestamp::now()),
         tasks_attention: tasks
             .iter()
             .filter(|task| {
@@ -260,6 +277,7 @@ fn shell_with_breadcrumb(
     };
     let mut nav = String::new();
     for (key, label, symbol, path) in [
+        ("attention", "Attention", "alert", "/attention"),
         ("tasks", "Tasks", "tasks", "/tasks"),
         (
             "incoming",
@@ -272,15 +290,17 @@ fn shell_with_breadcrumb(
         ("workers", "Workers", "worker", "/workers"),
     ] {
         let count = match key {
+            "attention" => token.nav_counts.attention,
             "tasks" => token.nav_counts.tasks_attention,
             "incoming" => token.nav_counts.incoming_open,
             _ => 0,
         };
-        let badge = if matches!(key, "tasks" | "incoming") {
+        let badge = if matches!(key, "attention" | "tasks" | "incoming") {
             format!(
                 r#"<span class="nav-count {}" title="{}">{count}</span>"#,
                 if count > 0 { "nonzero" } else { "" },
                 match key {
+                    "attention" => "Items that need a person",
                     "tasks" => "Tasks needing attention or review",
                     "incoming" => "Open incoming changes",
                     _ => "",
