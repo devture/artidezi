@@ -153,7 +153,11 @@ pub fn render(
         .trim_end_matches('/');
     let instance: String = plain(&config.instance.name).chars().take(80).collect();
     let summary = summary(selection);
-    let subject = format!("{summary} · ArtiDezi {instance}");
+    let subject = if selection.reminder {
+        format!("Reminder: {summary} · ArtiDezi {instance}")
+    } else {
+        format!("{summary} · ArtiDezi {instance}")
+    };
     let name = plain(&subscription.name);
     let zone = time_zone(&user.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
     let as_of = now
@@ -161,10 +165,14 @@ pub fn render(
         .to_zoned_datetime(zone)
         .strftime("%b %-d, %H:%M %Z")
         .to_string();
-    let new_line = format!(
-        "{} since your last digest · {name} · {as_of}",
-        count(selection.new, "new", "new")
-    );
+    let new_line = if selection.reminder {
+        format!("Still open, nothing new since your last digest · {name} · {as_of}")
+    } else {
+        format!(
+            "{} since your last digest · {name} · {as_of}",
+            count(selection.new, "new", "new")
+        )
+    };
     let attention = format!("{base}/attention");
     let settings = format!("{base}/account#notifications");
 
@@ -177,7 +185,7 @@ pub fn render(
             .push((item, *new));
     }
 
-    let mut text = format!("{summary} · ArtiDezi {instance}\n{new_line}\n");
+    let mut text = format!("{subject}\n{new_line}\n");
     let mut html = String::new();
     write!(
         html,

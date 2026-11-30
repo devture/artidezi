@@ -620,6 +620,12 @@ impl Db {
             .enqueue_attention_digest(subscription, due_at, next, destination, now)
     }
 
+    pub fn pending_attention_digest_subscriptions(
+        &self,
+    ) -> Result<std::collections::HashSet<String>> {
+        self.connection().pending_attention_digest_subscriptions()
+    }
+
     pub fn due_attention_digests(&self, now: Timestamp) -> Result<Vec<DigestBatch>> {
         self.connection().due_attention_digests(now)
     }

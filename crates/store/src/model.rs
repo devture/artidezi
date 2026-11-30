@@ -743,11 +743,16 @@ impl AttentionSnooze {
     }
 }
 
-/// How often a subscription's digest runs. Only daily digests exist so far.
+/// How often a subscription's digest runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DigestCadence {
+    /// Every day at `time`.
     Daily,
+    /// Every week on `weekday` at `time`.
+    Weekly,
+    /// Soon after something new appears, coalesced and rate-limited.
+    Immediate,
     #[serde(other)]
     Unknown,
 }
@@ -773,11 +778,16 @@ pub struct AttentionSubscription {
     pub user_id: String,
     pub name: String,
     pub cadence: DigestCadence,
-    /// Local time of day in the user's time zone, `HH:MM`.
+    /// Local time of day in the user's time zone, `HH:MM`. Kept, unused, by immediate ones.
     pub time: String,
+    /// ISO weekday of weekly digests: 1 is Monday, 7 is Sunday.
+    pub weekday: Option<u8>,
     pub scope: SubscriptionScope,
     pub projects: Vec<String>,
     pub kinds: Vec<AttentionKind>,
+    /// Remind about items that stay open every this many days, counted from the last accepted
+    /// digest; none for no reminders.
+    pub reminder_days: Option<u32>,
     pub enabled: bool,
     /// Increases with every change, so a stale form or batch can tell.
     pub version: i64,
@@ -814,9 +824,11 @@ pub struct SubscriptionSettings {
     pub name: String,
     pub cadence: DigestCadence,
     pub time: String,
+    pub weekday: Option<u8>,
     pub scope: SubscriptionScope,
     pub projects: Vec<String>,
     pub kinds: Vec<AttentionKind>,
+    pub reminder_days: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -853,6 +865,8 @@ pub struct DigestBatch {
     /// Items listed and how many of them were new, in the latest build.
     pub items: u32,
     pub new_items: u32,
+    /// The latest build was a reminder: nothing new, everything open listed again.
+    pub reminder: bool,
     pub created_at: Timestamp,
     pub finished_at: Option<Timestamp>,
 }

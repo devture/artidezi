@@ -3743,9 +3743,11 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
             name: "Evenings".into(),
             cadence: DigestCadence::Daily,
             time: "18:00".into(),
+            weekday: None,
             scope: SubscriptionScope::All,
             projects: vec![],
             kinds: vec![AttentionKind::Decision],
+            reminder_days: None,
         };
         let next =
             Some(Timestamp::now() + artidezi_contract::time::SignedDuration::from_secs(3_600));

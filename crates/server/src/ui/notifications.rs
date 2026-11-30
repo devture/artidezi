@@ -116,7 +116,9 @@ fn local(at: Timestamp, timezone: &str) -> String {
 fn schedule_chip(subscription: &AttentionSubscription) -> String {
     match subscription.cadence {
         DigestCadence::Daily => format!("Daily at {}", e(&subscription.time)),
-        DigestCadence::Unknown => "Unknown schedule".into(),
+        DigestCadence::Weekly | DigestCadence::Immediate | DigestCadence::Unknown => {
+            "Unknown schedule".into()
+        }
     }
 }
 

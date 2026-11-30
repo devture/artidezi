@@ -6,7 +6,9 @@
 //!
 //! A subscription's digest is sent only when at least one included item is new to it: never
 //! delivered to this subscription, or delivered at an older revision. It then lists everything
-//! still open in its scope. Content is rebuilt from current state before every attempt, so grants,
+//! still open in its scope. Daily and weekly digests are built at their scheduled time; immediate
+//! ones soon after something new appears. An optional reminder lists what stays open, without
+//! anything new, every few days. Content is rebuilt from current state before every attempt, so grants,
 //! accounts, subscriptions, addresses, snoozes and resolutions are always checked again. Delivery
 //! reads only the database and the configuration, never the forge, and does not depend on the
 //! automatic-work pause. Callers run it outside the serialized controller operation; the mail
@@ -34,6 +36,17 @@ pub const MAX_SUBSCRIPTIONS_PER_USER: usize = 20;
 pub const MAX_ATTEMPTS: u32 = 5;
 /// Waits before the second, third, fourth and fifth attempt.
 const RETRY_DELAYS_SECONDS: [i64; 4] = [60, 300, 1_800, 3_600];
+/// An immediate digest waits this long after it sees something new, so items arriving together
+/// share one message.
+pub const IMMEDIATE_COALESCE_SECONDS: i64 = 300;
+/// An immediate subscription sends at most one message in this period.
+pub const IMMEDIATE_INTERVAL_SECONDS: i64 = 1_800;
+/// The longest reminder interval, in days.
+pub const MAX_REMINDER_DAYS: u32 = 30;
+const DAY_SECONDS: i64 = 86_400;
+/// A scheduled run reminds when the interval has passed but for this much, so a reminder every
+/// day is not pushed to the next day by sending delays, daylight saving or a late digest.
+const REMINDER_SLACK_SECONDS: i64 = 12 * 3_600;
 
 /// A failed hand-over to the mail server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,40 +79,124 @@ pub fn parse_time(text: &str) -> Option<jiff::civil::Time> {
     jiff::civil::Time::new(hour.parse().ok()?, minute.parse().ok()?, 0, 0).ok()
 }
 
-/// The first daily run strictly after `after`, at `time` in `timezone`.
+/// The first run strictly after `after` at `time` in `timezone` on a day that `on` accepts,
+/// looking at most `days` days ahead.
 ///
 /// Daylight-saving changes: a time skipped by a forward change runs that day as many minutes after
 /// the gap as it would have been into it (02:30 becomes 03:30); a time that occurs twice runs at
 /// its first occurrence.
-pub fn next_daily_run(time: &str, timezone: &str, after: Timestamp) -> Option<Timestamp> {
+fn next_local_run(
+    time: &str,
+    timezone: &str,
+    after: Timestamp,
+    days: usize,
+    on: impl Fn(jiff::civil::Date) -> bool,
+) -> Option<Timestamp> {
     let time = parse_time(time)?;
     let zone = time_zone(timezone)?;
     let mut date = after.as_jiff().to_zoned_datetime(zone.clone()).date();
-    for _ in 0..3 {
-        // `to_zoned_datetime` resolves gaps and folds compatibly, as documented above.
-        let at = date
-            .to_datetime(time)
-            .to_zoned_datetime(zone.clone())
-            .ok()?
-            .timestamp();
-        if at > after.as_jiff() {
-            return Some(at.into());
+    for _ in 0..days {
+        if on(date) {
+            // `to_zoned_datetime` resolves gaps and folds compatibly, as documented above.
+            let at = date
+                .to_datetime(time)
+                .to_zoned_datetime(zone.clone())
+                .ok()?
+                .timestamp();
+            if at > after.as_jiff() {
+                return Some(at.into());
+            }
         }
         date = date.tomorrow().ok()?;
     }
     None
 }
 
-/// The next run of a subscription for a user's time zone; none while it is paused.
+/// The first daily run strictly after `after`, at `time` in `timezone`; see [`next_local_run`]
+/// for daylight-saving changes.
+pub fn next_daily_run(time: &str, timezone: &str, after: Timestamp) -> Option<Timestamp> {
+    next_local_run(time, timezone, after, 3, |_| true)
+}
+
+/// The first weekly run strictly after `after`, on ISO `weekday` (1 is Monday) at `time` in
+/// `timezone`; see [`next_local_run`] for daylight-saving changes.
+pub fn next_weekly_run(
+    weekday: u8,
+    time: &str,
+    timezone: &str,
+    after: Timestamp,
+) -> Option<Timestamp> {
+    let weekday = jiff::civil::Weekday::from_monday_one_offset(i8::try_from(weekday).ok()?).ok()?;
+    next_local_run(time, timezone, after, 9, |date| date.weekday() == weekday)
+}
+
+/// When a subscription runs: its cadence with the time and weekday that apply to it.
+#[derive(Clone, Copy, Debug)]
+pub struct Schedule<'a> {
+    pub cadence: DigestCadence,
+    pub weekday: Option<u8>,
+    pub time: &'a str,
+}
+
+impl<'a> From<&'a AttentionSubscription> for Schedule<'a> {
+    fn from(subscription: &'a AttentionSubscription) -> Self {
+        Self {
+            cadence: subscription.cadence,
+            weekday: subscription.weekday,
+            time: &subscription.time,
+        }
+    }
+}
+
+impl<'a> From<&'a SubscriptionSettings> for Schedule<'a> {
+    fn from(settings: &'a SubscriptionSettings) -> Self {
+        Self {
+            cadence: settings.cadence,
+            weekday: settings.weekday,
+            time: &settings.time,
+        }
+    }
+}
+
+/// The first scheduled run strictly after `after`. Immediate subscriptions have none: they run
+/// when something new appears.
+pub fn next_scheduled_run(
+    schedule: Schedule<'_>,
+    timezone: &str,
+    after: Timestamp,
+) -> Option<Timestamp> {
+    match schedule.cadence {
+        DigestCadence::Daily => next_daily_run(schedule.time, timezone, after),
+        DigestCadence::Weekly => next_weekly_run(schedule.weekday?, schedule.time, timezone, after),
+        DigestCadence::Immediate | DigestCadence::Unknown => None,
+    }
+}
+
+/// The next run of a subscription for a user's time zone; none while it is paused, and none for
+/// an immediate subscription until something new appears.
 pub fn next_run(
-    subscription_time: &str,
+    schedule: Schedule<'_>,
     enabled: bool,
     timezone: &str,
     now: Timestamp,
 ) -> Option<Timestamp> {
     enabled
-        .then(|| next_daily_run(subscription_time, timezone, now))
+        .then(|| next_scheduled_run(schedule, timezone, now))
         .flatten()
+}
+
+/// Whether a digest built for a run at `at` reminds about open items: the subscription has
+/// reminders and its last accepted digest is at least the interval old. Scheduled runs allow some
+/// slack, so a run at the usual time counts even if the last digest went out a little later.
+pub fn reminder_due(subscription: &AttentionSubscription, at: Timestamp) -> bool {
+    let (Some(days), Some(last)) = (subscription.reminder_days, subscription.last_sent_at) else {
+        return false;
+    };
+    let slack = match subscription.cadence {
+        DigestCadence::Immediate => 0,
+        _ => REMINDER_SLACK_SECONDS,
+    };
+    last + SignedDuration::from_secs(i64::from(days) * DAY_SECONDS - slack) <= at
 }
 
 /// Whether a user may see an item at all, as on the Attention page.
@@ -123,6 +220,8 @@ pub struct Selection<'a> {
     pub system: usize,
     /// Included items that are new, listed or not.
     pub new: usize,
+    /// The message reminds about open items: nothing is new.
+    pub reminder: bool,
 }
 
 impl Selection<'_> {
@@ -209,7 +308,9 @@ pub fn destination<'a>(config: &'a Config, user_id: &str) -> Option<&'a str> {
 }
 
 /// Moves due subscriptions to their next run and queues a batch for each run that came due.
-/// After downtime, a subscription gets at most one late batch. Returns the queued batches.
+/// After downtime, a subscription gets at most one late batch. Immediate subscriptions queue a
+/// batch when something new appeared, after the coalescing wait and within the rate limit, or when
+/// a reminder is due. Returns the queued batches.
 pub fn schedule(db: &Db, config: &Config, now: Timestamp) -> Result<usize> {
     let users: BTreeMap<String, UiUser> = db
         .list_ui_users()?
@@ -221,56 +322,153 @@ pub fn schedule(db: &Db, config: &Config, now: Timestamp) -> Result<usize> {
         .notifications
         .as_ref()
         .is_some_and(|n| n.email.is_some());
+    let pending = db.pending_attention_digest_subscriptions()?;
+    // Read once per pass, and only if an immediate subscription needs them.
+    let mut items: Option<Vec<AttentionItem>> = None;
     let mut queued = 0;
     for subscription in db.list_attention_subscriptions(None)? {
-        if !subscription.enabled || subscription.cadence != DigestCadence::Daily {
+        if !subscription.enabled {
             continue;
         }
         let Some(user) = users.get(&subscription.user_id) else {
             continue;
         };
-        let timezone = user.timezone.as_str();
-        let next = next_daily_run(&subscription.time, timezone, now);
-        let due = subscription
-            .next_run_at
-            .filter(|_| subscription.next_run_timezone.as_deref() == Some(timezone));
-        match due {
-            // The user changed time zone, or the run was never computed: schedule afresh.
-            None => {
-                db.reschedule_attention_subscription(
-                    &subscription.id,
-                    subscription.version,
-                    (next, Some(timezone)),
-                )?;
+        let address = destination(config, &user.id).filter(|_| emails && !user.disabled);
+        match subscription.cadence {
+            DigestCadence::Daily | DigestCadence::Weekly => {
+                queued += usize::from(scheduled(db, &subscription, user, address, now)?);
             }
-            Some(due) if due <= now => {
-                let address = destination(config, &user.id).filter(|_| emails && !user.disabled);
-                match address {
-                    Some(address) => {
-                        queued += usize::from(
-                            db.enqueue_attention_digest(
-                                &subscription,
-                                due,
-                                (next, Some(timezone)),
-                                address,
-                                now,
-                            )?
-                            .is_some(),
-                        );
-                    }
-                    None => {
-                        db.reschedule_attention_subscription(
-                            &subscription.id,
-                            subscription.version,
-                            (next, Some(timezone)),
-                        )?;
-                    }
+            DigestCadence::Immediate => {
+                if pending.contains(&subscription.id) {
+                    continue;
                 }
+                let items = match &mut items {
+                    Some(items) => items,
+                    None => items.insert(db.list_attention_items()?),
+                };
+                queued += usize::from(immediate(db, &subscription, user, address, items, now)?);
             }
-            Some(_) => {}
+            DigestCadence::Unknown => {}
         }
     }
     Ok(queued)
+}
+
+/// Schedules a daily or weekly subscription; returns whether a batch was queued.
+fn scheduled(
+    db: &Db,
+    subscription: &AttentionSubscription,
+    user: &UiUser,
+    address: Option<&str>,
+    now: Timestamp,
+) -> Result<bool> {
+    let timezone = user.timezone.as_str();
+    let next = next_scheduled_run(subscription.into(), timezone, now);
+    let due = subscription
+        .next_run_at
+        .filter(|_| subscription.next_run_timezone.as_deref() == Some(timezone));
+    match (due, address) {
+        // The user changed time zone, or the run was never computed: schedule afresh.
+        (None, _) => {
+            db.reschedule_attention_subscription(
+                &subscription.id,
+                subscription.version,
+                (next, Some(timezone)),
+            )?;
+        }
+        (Some(due), Some(address)) if due <= now => {
+            return Ok(db
+                .enqueue_attention_digest(subscription, due, (next, Some(timezone)), address, now)?
+                .is_some());
+        }
+        (Some(due), None) if due <= now => {
+            db.reschedule_attention_subscription(
+                &subscription.id,
+                subscription.version,
+                (next, Some(timezone)),
+            )?;
+        }
+        (Some(_), _) => {}
+    }
+    Ok(false)
+}
+
+/// Schedules an immediate subscription without a pending batch; returns whether one was queued.
+///
+/// Something new opens a coalescing wait, stored as the next run so that it survives a restart,
+/// and never ending before the rate limit allows the next message. When the wait is over, a batch
+/// is queued and lists everything new by then. Without anything new, a due reminder is queued
+/// at once, within the same rate limit.
+fn immediate(
+    db: &Db,
+    subscription: &AttentionSubscription,
+    user: &UiUser,
+    address: Option<&str>,
+    items: &[AttentionItem],
+    now: Timestamp,
+) -> Result<bool> {
+    let timezone = Some(user.timezone.as_str());
+    let Some(address) = address else {
+        if subscription.next_run_at.is_some() {
+            db.reschedule_attention_subscription(
+                &subscription.id,
+                subscription.version,
+                (None, timezone),
+            )?;
+        }
+        return Ok(false);
+    };
+    let snoozes = db.list_attention_snoozes(&user.id)?;
+    let delivered = db.attention_deliveries(&subscription.id)?;
+    let selection = select(
+        items,
+        &snoozes,
+        &delivered,
+        user,
+        subscription,
+        usize::MAX,
+        now,
+    );
+    // Failed attempts count too, so a broken mail server is not tried more often.
+    let allowed = [subscription.last_sent_at, subscription.last_error_at]
+        .into_iter()
+        .flatten()
+        .max()
+        .map_or(now, |last| {
+            last + SignedDuration::from_secs(IMMEDIATE_INTERVAL_SECONDS)
+        });
+    let enqueue = |due: Timestamp| -> Result<bool> {
+        Ok(db
+            .enqueue_attention_digest(subscription, due, (None, timezone), address, now)?
+            .is_some())
+    };
+    if selection.new > 0 {
+        match subscription.next_run_at {
+            None => {
+                let wait = now + SignedDuration::from_secs(IMMEDIATE_COALESCE_SECONDS);
+                db.reschedule_attention_subscription(
+                    &subscription.id,
+                    subscription.version,
+                    (Some(wait.max(allowed)), timezone),
+                )?;
+                Ok(false)
+            }
+            Some(due) if due <= now => enqueue(due),
+            Some(_) => Ok(false),
+        }
+    } else if !selection.listed.is_empty() && reminder_due(subscription, now) && allowed <= now {
+        enqueue(now)
+    } else {
+        // What was new went away during the wait.
+        if subscription.next_run_at.is_some() {
+            db.reschedule_attention_subscription(
+                &subscription.id,
+                subscription.version,
+                (None, timezone),
+            )?;
+        }
+        Ok(false)
+    }
 }
 
 /// What happened to the batches attempted in one pass.
@@ -347,6 +545,7 @@ struct Built {
     user_revision: i64,
     items: u32,
     new_items: u32,
+    reminder: bool,
 }
 
 impl Built {
@@ -357,6 +556,7 @@ impl Built {
             destination: &self.email.to,
             items: self.items,
             new_items: self.new_items,
+            reminder: self.reminder,
         }
     }
 }
@@ -387,7 +587,7 @@ fn build(
         .ok_or("Email is not configured on this instance.")?;
     let address = destination(config, &user.id).ok_or("The account has no email address.")?;
     let cap = settings.max_items_per_message as usize;
-    let selection = select(
+    let mut selection = select(
         &snapshot.items,
         &snapshot.snoozes,
         &snapshot.delivered,
@@ -396,7 +596,11 @@ fn build(
         cap,
         now,
     );
-    if selection.new == 0 {
+    // Without anything new, a due reminder lists what is open; without that, nothing is sent.
+    selection.reminder = selection.new == 0
+        && !selection.listed.is_empty()
+        && reminder_due(subscription, snapshot.batch.due_at);
+    if selection.new == 0 && !selection.reminder {
         return Err("Nothing new.");
     }
     Ok(Built {
@@ -406,6 +610,7 @@ fn build(
         user_revision: user.revision,
         items: selection.listed.len() as u32,
         new_items: selection.new as u32,
+        reminder: selection.reminder,
     })
 }
 

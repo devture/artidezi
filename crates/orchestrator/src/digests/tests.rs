@@ -124,9 +124,11 @@ fn settings(kinds: &[AttentionKind]) -> SubscriptionSettings {
         name: "Daily".into(),
         cadence: DigestCadence::Daily,
         time: "08:00".into(),
+        weekday: None,
         scope: SubscriptionScope::All,
         projects: vec![],
         kinds: kinds.to_vec(),
+        reminder_days: None,
     }
 }
 
@@ -163,11 +165,15 @@ struct Fixture {
 
 impl Fixture {
     fn new(kinds: &[AttentionKind]) -> Self {
+        Self::with(&settings(kinds))
+    }
+
+    fn with(settings: &SubscriptionSettings) -> Self {
         let db = Db::open_in_memory().unwrap();
         db.create_ui_user(&user("ann", false, &["app"])).unwrap();
         db.create_ui_user(&user("root", true, &[])).unwrap();
         let subscription = db
-            .create_attention_subscription("ann", &settings(kinds), (None, None), 20, at(0))
+            .create_attention_subscription("ann", settings, (None, None), 20, at(0))
             .unwrap()
             .unwrap();
         Self {
@@ -1024,4 +1030,415 @@ fn a_digest_through_the_fake_server_marks_items_delivered_only_once_accepted() {
     assert_eq!(received.lock().unwrap().len(), 1);
     assert_eq!(f.db.attention_deliveries(&f.subscription).unwrap().len(), 1);
     assert_eq!(f.batches()[0].state, DigestState::Sent);
+}
+
+fn weekly(weekday: u8) -> SubscriptionSettings {
+    SubscriptionSettings {
+        name: "Weekly".into(),
+        cadence: DigestCadence::Weekly,
+        weekday: Some(weekday),
+        ..settings(&[AttentionKind::Decision])
+    }
+}
+
+fn immediately() -> SubscriptionSettings {
+    SubscriptionSettings {
+        name: "Now".into(),
+        cadence: DigestCadence::Immediate,
+        ..settings(&[AttentionKind::Decision])
+    }
+}
+
+fn reminding(settings: SubscriptionSettings, days: u32) -> SubscriptionSettings {
+    SubscriptionSettings {
+        reminder_days: Some(days),
+        ..settings
+    }
+}
+
+impl Fixture {
+    /// Runs the scheduler and delivers what it queued, returning the emails sent.
+    fn tick(&self, now: Timestamp) -> Vec<DigestEmail> {
+        schedule(&self.db, &self.config, now).unwrap();
+        deliver(&self.db, &self.config, &self.mailer, now).unwrap();
+        self.mailer.take()
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut SubscriptionSettings), now: Timestamp) {
+        let sub = self.subscription();
+        let mut edited = SubscriptionSettings {
+            name: sub.name.clone(),
+            cadence: sub.cadence,
+            time: sub.time.clone(),
+            weekday: sub.weekday,
+            scope: sub.scope,
+            projects: sub.projects.clone(),
+            kinds: sub.kinds.clone(),
+            reminder_days: sub.reminder_days,
+        };
+        change(&mut edited);
+        let next = next_run((&edited).into(), sub.enabled, "UTC", now);
+        assert!(
+            self.db
+                .update_attention_subscription(
+                    "ann",
+                    &sub.id,
+                    sub.version,
+                    &edited,
+                    (next, Some("UTC")),
+                    now
+                )
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn weekly_runs_follow_the_weekday_and_local_time_across_daylight_saving_changes() {
+    let utc = |text: &str| Timestamp::parse_rfc3339(text).unwrap();
+    let next = |weekday: u8, time: &str, after: &str| {
+        next_weekly_run(weekday, time, "Europe/Sofia", utc(after))
+    };
+    // 2026-03-28 is a Saturday; Sofia moves to UTC+3 on Sunday 2026-03-29 at 03:00.
+    assert_eq!(
+        next(1, "09:00", "2026-03-28T08:00:00Z"),
+        Some(utc("2026-03-30T06:00:00Z"))
+    );
+    assert_eq!(
+        next(6, "09:00", "2026-03-21T07:00:00Z"),
+        Some(utc("2026-03-28T07:00:00Z")),
+        "a run at the same time a week later"
+    );
+    assert_eq!(
+        next(6, "09:00", "2026-03-21T06:59:00Z"),
+        Some(utc("2026-03-21T07:00:00Z"))
+    );
+    // A skipped time runs after the gap; a repeated time once, at its first occurrence.
+    assert_eq!(
+        next(7, "03:30", "2026-03-28T12:00:00Z"),
+        Some(utc("2026-03-29T01:30:00Z"))
+    );
+    assert_eq!(
+        next(7, "03:30", "2026-10-24T12:00:00Z"),
+        Some(utc("2026-10-25T00:30:00Z"))
+    );
+    assert_eq!(
+        next(7, "03:30", "2026-10-25T00:30:00Z"),
+        Some(utc("2026-11-01T01:30:00Z"))
+    );
+    assert_eq!(next_weekly_run(0, "09:00", "UTC", at(0)), None);
+    assert_eq!(next_weekly_run(8, "09:00", "UTC", at(0)), None);
+    assert_eq!(next_weekly_run(1, "9:00", "UTC", at(0)), None);
+    // Immediate subscriptions have no scheduled run.
+    let schedule = Schedule {
+        cadence: DigestCadence::Immediate,
+        weekday: None,
+        time: "09:00",
+    };
+    assert_eq!(next_run(schedule, true, "UTC", at(0)), None);
+}
+
+#[test]
+fn weekly_downtime_sends_one_late_digest() {
+    // at(0) is Monday 2026-01-05, 00:00 UTC.
+    let f = Fixture::with(&weekly(3));
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    assert_eq!(schedule(&f.db, &f.config, at(0)).unwrap(), 0);
+    let first = at(2 * DAY + 8 * 3_600);
+    assert_eq!(f.subscription().next_run_at, Some(first));
+    assert!(f.tick(first - SignedDuration::from_secs(1)).is_empty());
+
+    // Down for three weeks: one batch for the first missed run, then the next future one.
+    let now = at(23 * DAY);
+    assert_eq!(schedule(&f.db, &f.config, now).unwrap(), 1);
+    assert_eq!(schedule(&f.db, &f.config, now).unwrap(), 0);
+    assert_eq!(f.batches()[0].due_at, first);
+    assert_eq!(f.subscription().next_run_at, Some(at(23 * DAY + 8 * 3_600)));
+    deliver(&f.db, &f.config, &f.mailer, now).unwrap();
+    assert_eq!(f.mailer.take().len(), 1);
+    // The next week has nothing new.
+    assert!(f.tick(at(30 * DAY + 8 * 3_600)).is_empty());
+    assert_eq!(f.batches()[0].note.as_deref(), Some("Nothing new."));
+}
+
+#[test]
+fn immediate_digests_coalesce_items_and_are_rate_limited() {
+    let f = Fixture::with(&immediately());
+    let minutes = |n: i64| at(n * 60);
+    assert!(f.tick(minutes(0)).is_empty());
+    assert_eq!(f.subscription().next_run_at, None);
+
+    // Something new opens a five-minute wait; items arriving meanwhile share the message.
+    f.db.apply_attention(&[decision("source:a", 0)], minutes(1))
+        .unwrap();
+    assert!(f.tick(minutes(1)).is_empty());
+    assert_eq!(f.subscription().next_run_at, Some(minutes(6)));
+    let two = [decision("source:a", 0), decision("source:b", 0)];
+    f.db.apply_attention(&two, minutes(3)).unwrap();
+    assert!(f.tick(minutes(3)).is_empty());
+    assert_eq!(f.subscription().next_run_at, Some(minutes(6)));
+    assert!(f.tick(minutes(6) - SignedDuration::from_secs(1)).is_empty());
+    let sent = f.tick(minutes(6));
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].subject.starts_with("2 decisions needed"));
+    assert!(sent[0].text.contains("[New] Review needed: source:a"));
+    assert!(sent[0].text.contains("[New] Review needed: source:b"));
+    assert_eq!(f.subscription().next_run_at, None);
+    assert!(f.tick(minutes(7)).is_empty());
+
+    // A burst after a message waits for the rate limit and is sent as one batch.
+    let four = [
+        decision("source:a", 0),
+        decision("source:b", 0),
+        decision("source:c", 0),
+        decision("source:d", 0),
+    ];
+    f.db.apply_attention(&four[..3], minutes(8)).unwrap();
+    assert!(f.tick(minutes(8)).is_empty());
+    assert_eq!(f.subscription().next_run_at, Some(minutes(36)));
+    f.db.apply_attention(&four, minutes(20)).unwrap();
+    assert!(f.tick(minutes(20)).is_empty());
+    assert!(f.tick(minutes(35)).is_empty());
+    let sent = f.tick(minutes(36));
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].text.contains("- Review needed: source:a"));
+    assert!(sent[0].text.contains("[New] Review needed: source:c"));
+    assert!(sent[0].text.contains("[New] Review needed: source:d"));
+
+    // What was new goes away during the wait: nothing is sent.
+    let mut five = four.to_vec();
+    five.push(decision("source:e", 0));
+    f.db.apply_attention(&five, minutes(40)).unwrap();
+    assert!(f.tick(minutes(40)).is_empty());
+    assert_eq!(f.subscription().next_run_at, Some(minutes(66)));
+    f.db.apply_attention(&four, minutes(50)).unwrap();
+    assert!(f.tick(minutes(50)).is_empty());
+    assert_eq!(f.subscription().next_run_at, None);
+    assert!(f.tick(minutes(70)).is_empty());
+    assert_eq!(f.batches().len(), 2);
+}
+
+#[test]
+fn an_immediate_wait_survives_a_restart_and_failures_count_for_the_rate_limit() {
+    let f = Fixture::with(&immediately());
+    let minutes = |n: i64| at(n * 60);
+    f.db.apply_attention(&[decision("source:a", 0)], minutes(1))
+        .unwrap();
+    assert!(f.tick(minutes(1)).is_empty());
+    // The wait is stored: a controller started again after it ended queues one batch at once.
+    let reopened = Fixture {
+        db: f.db.clone(),
+        config: f.config.clone(),
+        mailer: Recorder::default(),
+        subscription: f.subscription.clone(),
+    };
+    assert_eq!(
+        schedule(&reopened.db, &reopened.config, minutes(90)).unwrap(),
+        1
+    );
+    assert_eq!(
+        schedule(&reopened.db, &reopened.config, minutes(90)).unwrap(),
+        0
+    );
+    assert_eq!(reopened.batches()[0].due_at, minutes(6));
+
+    // A refused message holds the next one back like a sent one.
+    reopened.mailer.failures.lock().unwrap().push(SendError {
+        message: "550 no".into(),
+        permanent: true,
+    });
+    deliver(
+        &reopened.db,
+        &reopened.config,
+        &reopened.mailer,
+        minutes(90),
+    )
+    .unwrap();
+    assert_eq!(reopened.batches()[0].state, DigestState::Failed);
+    assert!(reopened.tick(minutes(91)).is_empty());
+    assert_eq!(reopened.subscription().next_run_at, Some(minutes(120)));
+    assert_eq!(reopened.tick(minutes(120)).len(), 1);
+}
+
+#[test]
+fn scheduled_reminders_list_what_stays_open_every_few_days() {
+    let f = Fixture::with(&reminding(settings(&[AttentionKind::Decision]), 2));
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    let sent = f.run(at(DAY));
+    assert!(!sent[0].subject.starts_with("Reminder:"));
+    assert!(!f.batches()[0].reminder);
+
+    // Not due after one day; due at the run two days after the last digest.
+    assert!(f.run(at(2 * DAY)).is_empty());
+    let sent = f.run(at(3 * DAY));
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0]
+            .subject
+            .starts_with("Reminder: 1 decision needed · ArtiDezi"),
+        "{}",
+        sent[0].subject
+    );
+    assert!(
+        sent[0]
+            .text
+            .contains("Still open, nothing new since your last digest")
+    );
+    assert!(sent[0].text.contains("- Review needed: source:a label"));
+    assert!(!sent[0].text.contains("[New]") && !sent[0].html.contains(">New</span>"));
+    let batch = &f.batches()[0];
+    assert!(batch.reminder && batch.state == DigestState::Sent);
+    assert_eq!(batch.new_items, 0);
+    // The reminder counts as the last digest.
+    assert!(f.run(at(4 * DAY)).is_empty());
+
+    // A digest for something new resets the reminder clock.
+    f.db.apply_attention(
+        &[decision("source:a", 0), decision("source:b", 0)],
+        at(4 * DAY + 10),
+    )
+    .unwrap();
+    let sent = f.run(at(5 * DAY));
+    assert!(sent[0].subject.starts_with("2 decisions needed"));
+    assert!(sent[0].text.contains("[New] Review needed: source:b"));
+    assert!(f.run(at(6 * DAY)).is_empty());
+    let sent = f.run(at(7 * DAY));
+    assert!(sent[0].subject.starts_with("Reminder: 2 decisions needed"));
+
+    // Snoozed items are not reminded about; with nothing else open, nothing is sent.
+    f.db.snooze_attention("ann", "source:a", 1, 1, None, at(7 * DAY + 10))
+        .unwrap();
+    let sent = f.run(at(9 * DAY));
+    assert!(sent[0].text.contains("source:b") && !sent[0].text.contains("source:a"));
+    f.db.snooze_attention("ann", "source:b", 1, 1, None, at(9 * DAY + 10))
+        .unwrap();
+    assert!(f.run(at(11 * DAY)).is_empty());
+    assert_eq!(f.batches()[0].note.as_deref(), Some("Nothing new."));
+
+    // Nothing open: nothing is sent.
+    f.db.apply_attention(&[], at(12 * DAY)).unwrap();
+    assert!(f.run(at(13 * DAY)).is_empty());
+
+    // Without reminders, a subscription stays quiet while nothing is new.
+    let quiet = Fixture::new(&[AttentionKind::Decision]);
+    quiet
+        .db
+        .apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    assert_eq!(quiet.run(at(DAY)).len(), 1);
+    for day in 2..10 {
+        assert!(quiet.run(at(day * DAY)).is_empty());
+    }
+}
+
+#[test]
+fn immediate_reminders_are_queued_when_due_and_only_when_something_is_open() {
+    let f = Fixture::with(&reminding(immediately(), 1));
+    let minutes = |n: i64| at(n * 60);
+    f.db.apply_attention(&[decision("source:a", 0)], minutes(1))
+        .unwrap();
+    f.tick(minutes(1));
+    assert_eq!(f.tick(minutes(6)).len(), 1);
+    assert!(
+        f.tick(minutes(6) + SignedDuration::from_secs(DAY - 1))
+            .is_empty()
+    );
+    let sent = f.tick(minutes(6) + SignedDuration::from_secs(DAY));
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].subject.starts_with("Reminder: 1 decision needed"));
+
+    // Nothing open: no batch is even queued.
+    f.db.apply_attention(&[], minutes(7) + SignedDuration::from_secs(DAY))
+        .unwrap();
+    let batches = f.batches().len();
+    assert!(
+        f.tick(minutes(6) + SignedDuration::from_secs(3 * DAY))
+            .is_empty()
+    );
+    assert_eq!(f.batches().len(), batches);
+}
+
+#[test]
+fn reminders_and_cadences_are_checked_again_before_every_attempt() {
+    // A reminder turned off after its batch was queued: nothing is sent.
+    let f = Fixture::with(&reminding(settings(&[AttentionKind::Decision]), 1));
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    assert_eq!(f.run(at(DAY)).len(), 1);
+    f.enqueue(at(2 * DAY));
+    deliver_racing(&f, at(2 * DAY), |f| {
+        f.edit(|s| s.reminder_days = None, at(2 * DAY));
+    });
+    assert!(f.mailer.take().is_empty());
+    assert_eq!(f.batches()[0].note.as_deref(), Some("Nothing new."));
+
+    // An immediate batch, paused while it is prepared, sends nothing.
+    let f = Fixture::with(&immediately());
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    f.tick(at(10));
+    assert_eq!(schedule(&f.db, &f.config, at(400)).unwrap(), 1);
+    let report = deliver_racing(&f, at(400), |f| {
+        let sub = f.subscription();
+        f.db.set_attention_subscription_enabled(
+            "ann",
+            &sub.id,
+            sub.version,
+            false,
+            (None, None),
+            at(400),
+        )
+        .unwrap();
+    });
+    assert_eq!(report.cancelled, 1);
+    assert!(f.mailer.take().is_empty());
+
+    // A weekly subscription switched to immediate while prepared is built again and sent.
+    let f = Fixture::with(&weekly(1));
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    f.enqueue(at(DAY));
+    deliver_racing(&f, at(DAY), |f| {
+        f.edit(
+            |s| {
+                s.cadence = DigestCadence::Immediate;
+                s.weekday = None;
+                s.name = "Now".into();
+            },
+            at(DAY),
+        );
+    });
+    let sent = f.mailer.take();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].text.contains("Now"));
+    assert_eq!(
+        f.batches()[0].subscription_version,
+        f.subscription().version
+    );
+    // Switching cadence drops the old scheduled run.
+    assert_eq!(f.subscription().next_run_at, None);
+}
+
+#[test]
+fn scheduled_runs_remind_even_if_the_last_digest_went_out_late() {
+    let f = Fixture::with(&reminding(settings(&[AttentionKind::Decision]), 1));
+    let mut sub = f.subscription();
+    assert!(
+        !reminder_due(&sub, at(10 * DAY)),
+        "never sent: nothing to remind of"
+    );
+    // Sent a few minutes, or after downtime some hours, after the 08:00 run.
+    sub.last_sent_at = Some(at(8 * 3_600 + 300));
+    assert!(reminder_due(&sub, at(DAY + 8 * 3_600)));
+    sub.last_sent_at = Some(at(15 * 3_600));
+    assert!(reminder_due(&sub, at(DAY + 8 * 3_600)));
+    assert!(!reminder_due(&sub, at(8 * 3_600 + 12 * 3_600)));
+    // Immediate subscriptions remind exactly when the interval has passed.
+    sub.cadence = DigestCadence::Immediate;
+    assert!(!reminder_due(&sub, at(DAY + 15 * 3_600 - 1)));
+    assert!(reminder_due(&sub, at(DAY + 15 * 3_600)));
+    sub.reminder_days = None;
+    assert!(!reminder_due(&sub, at(30 * DAY)));
 }

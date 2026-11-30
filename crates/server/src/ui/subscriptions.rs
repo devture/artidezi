@@ -135,9 +135,11 @@ pub(super) fn parse(
             name: name.clone(),
             cadence: DigestCadence::Daily,
             time: time.strftime("%H:%M").to_string(),
+            weekday: None,
             scope,
             projects,
             kinds: kinds.clone(),
+            reminder_days: None,
         })
     };
     let settings = check();
@@ -167,7 +169,7 @@ pub(super) async fn save(
             Err(error) => return Ok(Err(view(o, &access, Some(form), Some(error))?)),
         };
         let now = Timestamp::now();
-        let next = digests::next_run(&settings.time, true, &access.timezone, now);
+        let next = digests::next_run((&settings).into(), true, &access.timezone, now);
         let saved = match &form.id {
             None => {
                 let next_enabled = (next, Some(access.timezone.as_str()));
@@ -246,7 +248,8 @@ pub(super) async fn change_state(
         let changed = match form.action.as_str() {
             "pause" | "resume" => {
                 let enabled = form.action == "resume";
-                let next = digests::next_run(&subscription.time, enabled, &access.timezone, now);
+                let next =
+                    digests::next_run((&subscription).into(), enabled, &access.timezone, now);
                 o.db.set_attention_subscription_enabled(
                     &access.id,
                     &form.id,

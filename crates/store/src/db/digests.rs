@@ -12,10 +12,11 @@ const DIGEST_HISTORY_SECONDS: i64 = 90 * 86_400;
 
 const SUBSCRIPTION_COLUMNS: &str = "id, user_id, name, cadence, time, scope, projects, kinds,
     enabled, version, created_at, updated_at, next_run_at, next_run_timezone, last_sent_at,
-    last_error, last_error_at";
+    last_error, last_error_at, weekday, reminder_days";
 
 const DIGEST_COLUMNS: &str = "id, subscription_id, user_id, subscription_version, destination,
-    due_at, state, attempts, next_attempt_at, note, items, new_items, created_at, finished_at";
+    due_at, state, attempts, next_attempt_at, note, items, new_items, created_at, finished_at,
+    reminder";
 
 fn json_column<T: serde::de::DeserializeOwned + Default>(text: &str) -> T {
     // Written by this or a newer controller; an unreadable list counts as empty.
@@ -33,9 +34,11 @@ fn subscription_from_row(row: &Row<'_>) -> rusqlite::Result<AttentionSubscriptio
         name: row.get(2)?,
         cadence: enum_from_str(&row.get::<_, String>(3)?)?,
         time: row.get(4)?,
+        weekday: row.get(17)?,
         scope: enum_from_str(&row.get::<_, String>(5)?)?,
         projects: json_column(&row.get::<_, String>(6)?),
         kinds: json_column(&row.get::<_, String>(7)?),
+        reminder_days: row.get(18)?,
         enabled: row.get(8)?,
         version: row.get(9)?,
         created_at: parse_ts(&row.get::<_, String>(10)?)?,
@@ -62,6 +65,7 @@ fn digest_from_row(row: &Row<'_>) -> rusqlite::Result<DigestBatch> {
         note: row.get(9)?,
         items: row.get(10)?,
         new_items: row.get(11)?,
+        reminder: row.get(14)?,
         created_at: parse_ts(&row.get::<_, String>(12)?)?,
         finished_at: optional_ts(row.get(13)?)?,
     })
@@ -92,6 +96,7 @@ pub struct DigestClaim<'a> {
     pub destination: &'a str,
     pub items: u32,
     pub new_items: u32,
+    pub reminder: bool,
 }
 
 impl ConnectionDb {
@@ -143,8 +148,9 @@ impl ConnectionDb {
         let id = crate::new_id("subscription");
         tx.execute(
             "INSERT INTO attention_subscriptions (id, user_id, name, cadence, time, scope, projects,
-             kinds, enabled, version, created_at, updated_at, next_run_at, next_run_timezone)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?9, ?10, ?11)",
+             kinds, enabled, version, created_at, updated_at, next_run_at, next_run_timezone,
+             weekday, reminder_days)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 user_id,
@@ -156,7 +162,9 @@ impl ConnectionDb {
                 serde_json::to_string(&settings.kinds)?,
                 ts(now),
                 next.0.map(ts),
-                next.1
+                next.1,
+                settings.weekday,
+                settings.reminder_days
             ],
         )?;
         tx.commit()?;
@@ -176,7 +184,7 @@ impl ConnectionDb {
         Ok(self.conn.execute(
             "UPDATE attention_subscriptions SET name = ?4, cadence = ?5, time = ?6, scope = ?7,
              projects = ?8, kinds = ?9, version = version + 1, updated_at = ?10,
-             next_run_at = ?11, next_run_timezone = ?12
+             next_run_at = ?11, next_run_timezone = ?12, weekday = ?13, reminder_days = ?14
              WHERE id = ?1 AND user_id = ?2 AND version = ?3",
             params![
                 id,
@@ -190,7 +198,9 @@ impl ConnectionDb {
                 serde_json::to_string(&settings.kinds)?,
                 ts(now),
                 next.0.map(ts),
-                next.1
+                next.1,
+                settings.weekday,
+                settings.reminder_days
             ],
         )? > 0)
     }
@@ -309,6 +319,18 @@ impl ConnectionDb {
         Ok(id)
     }
 
+    /// Subscriptions with a pending batch.
+    pub fn pending_attention_digest_subscriptions(
+        &self,
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT subscription_id FROM attention_digests WHERE state = 'pending'",
+        )?;
+        Ok(stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Pending batches whose next attempt is due, oldest first.
     pub fn due_attention_digests(&self, now: Timestamp) -> Result<Vec<DigestBatch>> {
         let mut stmt = self.conn.prepare_cached(&format!(
@@ -387,7 +409,7 @@ impl ConnectionDb {
     pub fn claim_attention_digest(&self, id: &str, claim: &DigestClaim<'_>) -> Result<bool> {
         Ok(self.conn.execute(
             "UPDATE attention_digests SET subscription_version = ?2, destination = ?3, items = ?4,
-             new_items = ?5
+             new_items = ?5, reminder = ?7
              WHERE id = ?1 AND state = 'pending'
              AND EXISTS (SELECT 1 FROM attention_subscriptions s
                  WHERE s.id = attention_digests.subscription_id
@@ -400,7 +422,8 @@ impl ConnectionDb {
                 claim.destination,
                 claim.items,
                 claim.new_items,
-                claim.user_revision
+                claim.user_revision,
+                claim.reminder
             ],
         )? > 0)
     }
@@ -500,5 +523,48 @@ impl ConnectionDb {
             [],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Db;
+    use crate::model::*;
+
+    #[test]
+    fn daily_subscriptions_and_batches_stored_before_schedules_existed_are_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("digests.sqlite");
+        let legacy = rusqlite::Connection::open(&path).unwrap();
+        for sql in &super::super::MIGRATIONS[..19] {
+            legacy.execute_batch(sql).unwrap();
+        }
+        legacy
+            .execute_batch(
+                "INSERT INTO attention_subscriptions (id, user_id, name, cadence, time, scope,
+                 projects, kinds, enabled, version, created_at, updated_at, next_run_at,
+                 next_run_timezone, last_sent_at)
+                 VALUES ('s', 'ann', 'Daily', 'daily', '08:00', 'all', '[]', '[\"decision\"]', 1, 3,
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T08:00:00Z', 'UTC',
+                 '2026-01-01T08:00:00Z');
+                 INSERT INTO attention_digests (id, subscription_id, user_id, subscription_version,
+                 destination, due_at, state, attempts, items, new_items, created_at, finished_at)
+                 VALUES ('d', 's', 'ann', 3, 'ann@example.com', '2026-01-01T08:00:00Z', 'sent', 1,
+                 2, 1, '2026-01-01T08:00:00Z', '2026-01-01T08:00:00Z');",
+            )
+            .unwrap();
+        legacy.pragma_update(None, "user_version", 19).unwrap();
+        drop(legacy);
+
+        let db = Db::open(&path).unwrap();
+        let sub = db.get_attention_subscription("s").unwrap().unwrap();
+        assert_eq!(sub.cadence, DigestCadence::Daily);
+        assert_eq!((sub.time.as_str(), sub.version), ("08:00", 3));
+        assert_eq!((sub.weekday, sub.reminder_days), (None, None));
+        assert!(sub.next_run_at.is_some() && sub.last_sent_at.is_some());
+        let batch = db.get_attention_digest("d").unwrap().unwrap();
+        assert_eq!(batch.state, DigestState::Sent);
+        assert!(!batch.reminder);
+        assert_eq!((batch.items, batch.new_items), (2, 1));
     }
 }
