@@ -5,6 +5,7 @@
 //! Digest subscriptions, their scheduled batches and what each subscription delivered.
 
 use super::*;
+use crate::db::UiUser;
 
 /// Finished batches are kept this long as delivery history.
 const DIGEST_HISTORY_SECONDS: i64 = 90 * 86_400;
@@ -68,6 +69,30 @@ fn digest_from_row(row: &Row<'_>) -> rusqlite::Result<DigestBatch> {
 
 /// The next run of a subscription and the time zone it was computed in.
 pub type NextRun<'a> = (Option<Timestamp>, Option<&'a str>);
+
+/// Everything one attempt of a pending batch is built from, read in one transaction.
+#[derive(Clone, Debug)]
+pub struct DigestSnapshot {
+    pub batch: DigestBatch,
+    pub subscription: Option<AttentionSubscription>,
+    pub user: Option<UiUser>,
+    /// Unresolved items, oldest first.
+    pub items: Vec<AttentionItem>,
+    /// The user's snoozes.
+    pub snoozes: Vec<AttentionSnooze>,
+    /// What the subscription's accepted digests listed.
+    pub delivered: Vec<DeliveredItem>,
+}
+
+/// What a claimed batch was built for and contains.
+#[derive(Clone, Copy, Debug)]
+pub struct DigestClaim<'a> {
+    pub subscription_version: i64,
+    pub user_revision: i64,
+    pub destination: &'a str,
+    pub items: u32,
+    pub new_items: u32,
+}
 
 impl ConnectionDb {
     /// Subscriptions of one user, or of everyone, oldest first.
@@ -333,19 +358,50 @@ impl ConnectionDb {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Records that a pending batch was built again for the current subscription and address.
-    pub fn rebuild_attention_digest(
-        &self,
-        id: &str,
-        version: i64,
-        destination: &str,
-        items: u32,
-        new_items: u32,
-    ) -> Result<bool> {
+    /// Reads a pending batch with everything its next attempt is built from, in one transaction,
+    /// or none when the batch is no longer pending.
+    pub fn attention_digest_snapshot(&self, id: &str) -> Result<Option<DigestSnapshot>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let batch = self
+            .get_attention_digest(id)?
+            .filter(|batch| batch.state == DigestState::Pending);
+        let Some(batch) = batch else {
+            return Ok(None);
+        };
+        let snapshot = DigestSnapshot {
+            subscription: self.get_attention_subscription(&batch.subscription_id)?,
+            user: self.get_ui_user(&batch.user_id)?,
+            items: self.list_attention_items()?,
+            snoozes: self.list_attention_snoozes(&batch.user_id)?,
+            delivered: self.attention_deliveries(&batch.subscription_id)?,
+            batch,
+        };
+        tx.commit()?;
+        Ok(Some(snapshot))
+    }
+
+    /// Releases a pending batch for sending if what it was built from is still current: the
+    /// subscription exists, is enabled and has the given version, and the account is enabled with
+    /// the given revision. Records the build on the batch. Returns false, changing nothing, when
+    /// any of it changed in the meantime.
+    pub fn claim_attention_digest(&self, id: &str, claim: &DigestClaim<'_>) -> Result<bool> {
         Ok(self.conn.execute(
             "UPDATE attention_digests SET subscription_version = ?2, destination = ?3, items = ?4,
-             new_items = ?5 WHERE id = ?1 AND state = 'pending'",
-            params![id, version, destination, items, new_items],
+             new_items = ?5
+             WHERE id = ?1 AND state = 'pending'
+             AND EXISTS (SELECT 1 FROM attention_subscriptions s
+                 WHERE s.id = attention_digests.subscription_id
+                 AND s.user_id = attention_digests.user_id AND s.enabled AND s.version = ?2)
+             AND EXISTS (SELECT 1 FROM ui_users u
+                 WHERE u.id = attention_digests.user_id AND NOT u.disabled AND u.revision = ?6)",
+            params![
+                id,
+                claim.subscription_version,
+                claim.destination,
+                claim.items,
+                claim.new_items,
+                claim.user_revision
+            ],
         )? > 0)
     }
 

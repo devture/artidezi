@@ -511,6 +511,127 @@ fn batches_are_checked_again_before_every_attempt() {
     assert!(f.db.attention_deliveries(&sub.id).unwrap().is_empty());
 }
 
+/// Attempts a queued batch, running `change` once between reading and releasing the first build.
+fn deliver_racing(f: &Fixture, now: Timestamp, change: impl FnOnce(&Fixture)) -> DeliveryReport {
+    let mut change = Some(change);
+    deliver_with(&f.db, &f.config, &f.mailer, now, &mut || {
+        if let Some(change) = change.take() {
+            change(f);
+        }
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_subscription_deleted_while_a_digest_is_prepared_sends_nothing() {
+    let f = Fixture::new(&[AttentionKind::Decision]);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    f.enqueue(at(DAY));
+    let report = deliver_racing(&f, at(DAY), |f| {
+        let sub = f.subscription();
+        assert!(
+            f.db.delete_attention_subscription("ann", &sub.id, sub.version)
+                .unwrap()
+        );
+    });
+    assert!(f.mailer.take().is_empty());
+    assert_eq!(report, DeliveryReport::default());
+    assert!(f.batches().is_empty());
+}
+
+#[test]
+fn a_subscription_paused_while_a_digest_is_prepared_sends_nothing() {
+    let f = Fixture::new(&[AttentionKind::Decision]);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    f.enqueue(at(DAY));
+    let report = deliver_racing(&f, at(DAY), |f| {
+        let sub = f.subscription();
+        assert!(
+            f.db.set_attention_subscription_enabled(
+                "ann",
+                &sub.id,
+                sub.version,
+                false,
+                (None, None),
+                at(DAY),
+            )
+            .unwrap()
+        );
+    });
+    assert!(f.mailer.take().is_empty());
+    assert_eq!(report.cancelled, 1);
+    assert_eq!(
+        f.batches()[0].note.as_deref(),
+        Some("The subscription is paused.")
+    );
+    assert!(
+        f.db.attention_deliveries(&f.subscription)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_subscription_edited_while_a_digest_is_prepared_is_built_again() {
+    let f = Fixture::new(&[AttentionKind::Decision]);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+
+    // Renamed: the message sent is built from the current version.
+    f.enqueue(at(DAY));
+    deliver_racing(&f, at(DAY), |f| {
+        let sub = f.subscription();
+        let mut renamed = settings(&[AttentionKind::Decision]);
+        renamed.name = "Mornings".into();
+        assert!(
+            f.db.update_attention_subscription(
+                "ann",
+                &sub.id,
+                sub.version,
+                &renamed,
+                (None, None),
+                at(DAY),
+            )
+            .unwrap()
+        );
+    });
+    let sent = f.mailer.take();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].text.contains("Mornings"));
+    let batch = &f.batches()[0];
+    assert_eq!(batch.state, DigestState::Sent);
+    assert_eq!(batch.subscription_version, f.subscription().version);
+
+    // Narrowed to another project: the rebuilt batch has nothing to say.
+    f.db.apply_attention(
+        &[decision("source:a", 0), decision("source:b", 0)],
+        at(DAY + 10),
+    )
+    .unwrap();
+    f.enqueue(at(2 * DAY));
+    deliver_racing(&f, at(2 * DAY), |f| {
+        let sub = f.subscription();
+        let mut narrowed = settings(&[AttentionKind::Decision]);
+        narrowed.scope = SubscriptionScope::Only;
+        narrowed.projects = vec!["other".into()];
+        assert!(
+            f.db.update_attention_subscription(
+                "ann",
+                &sub.id,
+                sub.version,
+                &narrowed,
+                (None, None),
+                at(2 * DAY),
+            )
+            .unwrap()
+        );
+    });
+    assert!(f.mailer.take().is_empty());
+    assert_eq!(f.batches()[0].note.as_deref(), Some("Nothing new."));
+}
+
 #[test]
 fn the_cap_leaves_items_undelivered_and_they_lead_the_next_digest() {
     let mut f = Fixture::new(&[AttentionKind::Decision]);

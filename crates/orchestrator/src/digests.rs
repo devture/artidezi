@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use artidezi_config::Config;
 use artidezi_contract::time::{SignedDuration, Timestamp};
 use artidezi_store::Db;
-use artidezi_store::db::UiUser;
+use artidezi_store::db::{DigestClaim, DigestSnapshot, UiUser};
 use artidezi_store::model::*;
 use jiff::tz::TimeZone;
 
@@ -297,55 +297,115 @@ pub enum Prepared {
         delivered: Vec<DeliveredItem>,
     },
     Cancel(&'static str),
+    /// The batch is no longer pending, or kept changing while it was built: nothing to do now.
+    Skip,
 }
 
+/// Builds attempts again when what they were built from changed before they were released.
+const PREPARE_ROUNDS: usize = 3;
+
 /// Rebuilds a pending batch from current state: subscription, account, grants, address, items,
-/// snoozes and deliveries are all read again.
-pub fn prepare(db: &Db, config: &Config, batch: &DigestBatch, now: Timestamp) -> Result<Prepared> {
-    let Some(subscription) = db.get_attention_subscription(&batch.subscription_id)? else {
-        return Ok(Prepared::Cancel("The subscription was deleted."));
-    };
-    if !subscription.enabled {
-        return Ok(Prepared::Cancel("The subscription is paused."));
+/// snoozes and deliveries are all read again, in one transaction. The message is released only if
+/// the batch is still pending and the subscription and account still match what it was built from;
+/// otherwise it is built again, so a deletion, pause or change during preparation is never missed.
+pub fn prepare(db: &Db, config: &Config, batch_id: &str, now: Timestamp) -> Result<Prepared> {
+    prepare_with(db, config, batch_id, now, &mut || {})
+}
+
+/// [`prepare`], running `before_claim` between reading and releasing each build.
+fn prepare_with(
+    db: &Db,
+    config: &Config,
+    batch_id: &str,
+    now: Timestamp,
+    before_claim: &mut dyn FnMut(),
+) -> Result<Prepared> {
+    for _ in 0..PREPARE_ROUNDS {
+        let Some(snapshot) = db.attention_digest_snapshot(batch_id)? else {
+            return Ok(Prepared::Skip);
+        };
+        let built = match build(config, &snapshot, now) {
+            Ok(built) => built,
+            Err(reason) => return Ok(Prepared::Cancel(reason)),
+        };
+        before_claim();
+        if db.claim_attention_digest(batch_id, &built.claim())? {
+            return Ok(Prepared::Send {
+                email: built.email,
+                delivered: built.delivered,
+            });
+        }
     }
-    let Some(user) = db
-        .get_ui_user(&batch.user_id)?
+    Ok(Prepared::Skip)
+}
+
+/// One build of a batch, before it is released.
+struct Built {
+    email: Box<DigestEmail>,
+    delivered: Vec<DeliveredItem>,
+    subscription_version: i64,
+    user_revision: i64,
+    items: u32,
+    new_items: u32,
+}
+
+impl Built {
+    fn claim(&self) -> DigestClaim<'_> {
+        DigestClaim {
+            subscription_version: self.subscription_version,
+            user_revision: self.user_revision,
+            destination: &self.email.to,
+            items: self.items,
+            new_items: self.new_items,
+        }
+    }
+}
+
+/// Builds a batch's message from one snapshot, or says why it is cancelled.
+fn build(
+    config: &Config,
+    snapshot: &DigestSnapshot,
+    now: Timestamp,
+) -> std::result::Result<Built, &'static str> {
+    let subscription = snapshot
+        .subscription
+        .as_ref()
+        .ok_or("The subscription was deleted.")?;
+    if !subscription.enabled {
+        return Err("The subscription is paused.");
+    }
+    let user = snapshot
+        .user
+        .as_ref()
         .filter(|user| !user.disabled && user.id == subscription.user_id)
-    else {
-        return Ok(Prepared::Cancel("The account is disabled."));
-    };
-    let Some(settings) = config
+        .ok_or("The account is disabled.")?;
+    let settings = config
         .instance
         .notifications
         .as_ref()
         .and_then(|n| n.email.as_ref())
-    else {
-        return Ok(Prepared::Cancel(
-            "Email is not configured on this instance.",
-        ));
-    };
-    let Some(address) = destination(config, &user.id) else {
-        return Ok(Prepared::Cancel("The account has no email address."));
-    };
-    let items = db.list_attention_items()?;
-    let snoozes = db.list_attention_snoozes(&user.id)?;
-    let delivered = db.attention_deliveries(&subscription.id)?;
+        .ok_or("Email is not configured on this instance.")?;
+    let address = destination(config, &user.id).ok_or("The account has no email address.")?;
     let cap = settings.max_items_per_message as usize;
-    let selection = select(&items, &snoozes, &delivered, &user, &subscription, cap, now);
+    let selection = select(
+        &snapshot.items,
+        &snapshot.snoozes,
+        &snapshot.delivered,
+        user,
+        subscription,
+        cap,
+        now,
+    );
     if selection.new == 0 {
-        return Ok(Prepared::Cancel("Nothing new."));
+        return Err("Nothing new.");
     }
-    db.rebuild_attention_digest(
-        &batch.id,
-        subscription.version,
-        address,
-        selection.listed.len() as u32,
-        selection.new as u32,
-    )?;
-    let email = render(config, &user, &subscription, address, &selection, now);
-    Ok(Prepared::Send {
-        email: Box::new(email),
+    Ok(Built {
+        email: Box::new(render(config, user, subscription, address, &selection, now)),
         delivered: selection.delivered(),
+        subscription_version: subscription.version,
+        user_revision: user.revision,
+        items: selection.listed.len() as u32,
+        new_items: selection.new as u32,
     })
 }
 
@@ -358,14 +418,26 @@ pub fn deliver(
     mailer: &dyn Mailer,
     now: Timestamp,
 ) -> Result<DeliveryReport> {
+    deliver_with(db, config, mailer, now, &mut || {})
+}
+
+fn deliver_with(
+    db: &Db,
+    config: &Config,
+    mailer: &dyn Mailer,
+    now: Timestamp,
+    before_claim: &mut dyn FnMut(),
+) -> Result<DeliveryReport> {
     let mut report = DeliveryReport::default();
     for batch in db.due_attention_digests(now)? {
-        let (email, delivered) = match prepare(db, config, &batch, now)? {
+        let (email, delivered) = match prepare_with(db, config, &batch.id, now, before_claim)? {
             Prepared::Cancel(reason) => {
-                db.cancel_attention_digest(&batch.id, reason, now)?;
-                report.cancelled += 1;
+                if db.cancel_attention_digest(&batch.id, reason, now)? {
+                    report.cancelled += 1;
+                }
                 continue;
             }
+            Prepared::Skip => continue,
             Prepared::Send { email, delivered } => (email, delivered),
         };
         match mailer.send(&email) {

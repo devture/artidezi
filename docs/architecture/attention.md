@@ -256,9 +256,13 @@ reschedules without sending. Times skipped by daylight saving run after the gap;
 at their first occurrence.
 
 [`digests::deliver`](../../crates/orchestrator/src/digests.rs) attempts due batches. Each attempt
-rebuilds the message: it cancels the batch if the subscription was deleted or paused, the account
-disabled, email unconfigured or the address removed, and records a changed version or address on
-the batch otherwise. The items are those eligible and unresolved, visible to the account's current
+rebuilds the message from one read transaction: it cancels the batch if the subscription was
+deleted or paused, the account disabled, email unconfigured or the address removed. Before the
+message goes to the mail server, a conditional update releases the batch only if it is still
+pending, its subscription still exists, is enabled and has the version the message was built from,
+and the account is still enabled at the same revision; it records that version and the address on
+the batch. If anything changed in the meantime, the attempt is built again, so a deletion, pause or
+edit during preparation is never missed. The items are those eligible and unresolved, visible to the account's current
 grants (System and instance items for administrators only), in the subscription's kinds and scope,
 and not snoozed by the user. An item is new when `attention_deliveries` has no row for its subject
 and episode in this subscription, or one with an older revision. No new item cancels the batch as
