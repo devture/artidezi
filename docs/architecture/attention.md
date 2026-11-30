@@ -4,10 +4,12 @@ SPDX-FileCopyrightText: 2026 Slavi Pantaleev
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Attention and notifications — proposal
+# Attention and notifications
 
-Status: design proposal, not implemented. ArtiDezi has no outbound messaging today, accounts have no
-delivery addresses, issues are not observed, and `/` redirects to the task list.
+Status: phase 1 is implemented: attention items of the first kinds, per-user snoozes and the
+Attention page ([user guide](../user-guide/attention.md)). Everything else on this page remains a
+proposal: ArtiDezi has no outbound messaging, accounts have no delivery addresses and issues are not
+observed.
 
 ## Goal
 
@@ -67,8 +69,48 @@ Each item has:
 
 Grace periods have per-kind instance defaults with project overrides. Automatic waits get longer
 defaults. Observation and projection keep running while automatic work is paused: pausing
-maintenance does not mute attention. Today [`tick_at`](../../crates/orchestrator/src/maintenance.rs)
-returns early while paused, so this needs a separate step.
+maintenance does not silence attention.
+
+### Implementation
+
+[`project_attention_at`](../../crates/orchestrator/src/attention.rs) runs on every maintenance tick,
+before [`tick_at`](../../crates/orchestrator/src/maintenance.rs) returns early for a paused instance.
+It reads only SQLite and the configuration: tracked sources with their holds and reevaluations,
+tasks, task holds, merge-request states, merge events of done source tasks, queued attempts and
+workers. It makes no forge request. Subjects are `source:<tracking id>` for an incoming change,
+`task:<id>` for a manual task and `pool:<name>` for a worker pool; a superseded source task is not a
+subject of its own, so its source's item continues.
+
+[`apply_attention`](../../crates/store/src/db/attention.rs) replaces the open items in one
+transaction ([`attention_items`](../../crates/store/src/migrations/0017_attention.sql)). A subject
+observed again keeps its episode, opening time and episode number; one no longer observed is
+resolved; one observed later opens the next episode. A new episode opens when its evidence says the
+problem began (the hold's `since`, the task's last state change or the oldest waiting attempt), never
+in the future, so existing problems are not delayed by an upgrade. `eligible_at` is recomputed from
+the current grace period on every pass. The semantic revision is the pair of kind and reason: it does
+not change with titles, heads, counts or ages. A kind change keeps the episode, so a stuck retry that
+runs out continues as a decision with the decision grace counted from the original opening. Resolved
+episodes are kept for 30 days. A database error leaves the previous items unchanged and is reported
+with the tick's other errors.
+
+Classification of a source follows this order: an operator's pause, or a confirmed closed source,
+gives no item; a hold decides next (question, budget, stopped delivery, intake and unclassified holds
+need a decision; delivery retries, failed runs and blockers with a scheduled retry, and failed checks
+that green checks or a new head release, are stuck; the same failures without an automatic release
+need a decision); then a recorded target conflict is stuck; then the latest task's state:
+`needs_human` without a hold is a decision, CI waits and waiting retries are stuck, `awaiting_review`
+is a decision unless the task's frozen `adaptation_action` merges automatically, a running retry
+(counted `failed`, `target_change` or `retry_later` reevaluations) continues as stuck, and a `done`
+task whose source is still open needs a merge unless ArtiDezi merged the source
+(`source.merge_accepted`/`source.merge_observed`) or one of its adaptations. Manual tasks use their
+`task_holds` entry the same way, and `merge_request_with_automerge` delivery makes review a wait.
+Decisions and system items have severity `action`; stuck items are `info`, since automation still
+owns them.
+
+A pool item opens when attempts in the pool are due and no configured worker is available: seen
+within five minutes, not quarantined, drained or cooling down. One available worker is enough, and a
+pool whose workers are all drained is a deliberate stop with no item. Durable forge and discovery
+failure outcomes are not recorded yet, so persisting failures are not yet System items.
 
 ### Kinds
 
@@ -133,9 +175,12 @@ receive decisions needed daily for most projects and everything else weekly, and
 they no longer care about. Reducing update volume at the source remains the updater's job, for
 example its schedule.
 
-A user can **mute** a single item from the Attention page, keyed by user, subject and episode: until
-it changes (a new semantic revision or a new episode ends the mute) or for a number of days (expiry
-makes it eligible again without a forge event). Muted items stay visible on the page. Subscriptions
+A user can **snooze** a single item from the Attention page (implemented), keyed by user, subject and
+episode ([`attention_snoozes`](../../crates/store/src/migrations/0017_attention.sql)): for 1, 7 or 30
+days, or until it changes. Every snooze records the revision it was given for and also ends early
+when that revision changes or a new episode starts; an expired snooze makes the item visible again
+without a forge event. Snoozed items stay listed on the page's Snoozed tab, and digests will skip
+them. Subscriptions
 do not filter on titles or dependency names: those come from untrusted forge text.
 
 Defined behavior for daylight-saving changes and downtime: a missed run sends one late message, not
@@ -143,7 +188,7 @@ several. No general cron expressions or heartbeat messages.
 
 ### Storage and authority
 
-Subscriptions, schedules, mutes and prompts are personal preferences: stored in SQLite, edited on
+Subscriptions, schedules, snoozes and prompts are personal preferences: stored in SQLite, edited on
 the Account page and kept across [account reconciliation](web-access.md). Identity, grants and
 destinations remain configuration. Email addresses and [ntfy](https://ntfy.sh/) topics are set by
 the operator: a self-chosen topic may be publicly readable or belong to someone else. Topics must be
@@ -170,7 +215,7 @@ outside the serialized controller operation and continues while automatic work i
 
 - Subscriptions and destinations are versioned. Before every attempt, a batch whose subscription,
   scope or destination changed, or was disabled, is cancelled or rebuilt. Item eligibility is
-  checked again too: resolved or muted items are dropped, and a batch left with nothing to say is
+  checked again too: resolved or snoozed items are dropped, and a batch left with nothing to say is
   cancelled.
 - An item counts as delivered only after the channel accepts the batch. A message has a cap; items
   beyond it ("N more") are not marked delivered, and the next run shows never-shown items first.
@@ -195,14 +240,20 @@ factual list is sent alone. It may skip a message only when the message has no `
 
 ## Attention page
 
-`/` becomes **Attention**: the user's items, filtered by grants, with ages, links and mutes; delivery
-status of the user's subscriptions; and a short system summary (tasks in flight, holds by reason,
-oldest hold) linking to the existing Workers page.
+Implemented: `/` redirects to **Attention**, the first navigation entry. Its badge counts eligible,
+unsnoozed items the user can see. The page shows a summary strip (tasks working, waiting for CI and
+waiting to retry, the oldest automatic wait, and workers online linking to the Workers page), tabs for
+Needs a decision, Stuck, System (administrators only) and Snoozed, and items grouped by project with a
+controller-built link, a status pill, the escaped untrusted title, the age and a snooze control. The
+snooze control works without JavaScript. Grants are applied when the page and badge are built and
+again when a snooze is posted; posting requires the session's CSRF token and read access. Later,
+the page also shows the delivery status of the user's subscriptions.
 
 ## Phases
 
 1. Items of the first kinds and the Attention page. Everyone can see what would be sent.
-2. Subscriptions: daily email digests with the factual renderer and per-item mutes. Then weekly and
+   **Implemented**, except durable forge and discovery failure outcomes for System items.
+2. Subscriptions: daily email digests with the factual renderer and per-item snoozes. Then weekly and
    immediate schedules, reminders and ntfy, one at a time.
 3. Observation-only human activity and updater health, with the coverage preview. After that, users
    can stop watching repositories one at a time.

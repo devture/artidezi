@@ -18,7 +18,7 @@ the selected project and search. Pagination shows 50 tasks per page and retains 
 Times follow your **Account** time zone.
 When a worker reports token use, task rows and details show input and output tokens.
 
-The Tasks badge in the navigation counts tasks awaiting review or human attention. The Incoming changes badge counts open, unpaused tracked changes. Both follow your project access.
+The [Attention](attention.md) page, which `/` opens, lists what needs a person across your projects. The Tasks badge in the navigation counts tasks awaiting review or human attention. The Incoming changes badge counts open, unpaused tracked changes. Both follow your project access.
 
 Agent names link to **Agent profiles**, which shows current configuration; existing tasks keep their frozen settings.
 

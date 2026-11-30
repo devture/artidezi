@@ -17,6 +17,7 @@ Start with the [user guide](user-guide/README.md) to operate an instance, the
 | Operators | [Tasks and reviews](user-guide/tasks.md) | Manual work, revisions, evidence and dry-run evaluations |
 | Operators | [GitHub enrollment](user-guide/github-enrollment.md) | App setup, dry runs and scoped publication |
 | Operators | [Incoming changes](user-guide/pr-discovery.md) | Optional matching, polling, reactivation and holds |
+| Operators | [Attention](user-guide/attention.md) | What needs a person, grace periods and per-user snoozes |
 | Operators | [Configuration and operation](user-guide/operations.md) | Configuration, credentials, UI authentication and durable state |
 | Operators | [Artifact retention](user-guide/artifact-retention.md) | Completed-task input expiry, orphan cleanup and preserved evidence |
 | Developers | [Architecture](architecture/README.md) | Boundaries, data flow and source map |
@@ -24,7 +25,7 @@ Start with the [user guide](user-guide/README.md) to operate an instance, the
 | Developers | [Worker contract](architecture/worker-contract.md) | Immutable inputs, execution, collection and validation |
 | Developers | [PR discovery internals](architecture/pr-discovery.md) | Routing, scheduling, source tracking and freshness |
 | Design | [Project composition proposal](architecture/project-composition.md) | Reusable repository definitions and adaptations across components and consumers |
-| Design | [Attention and notifications proposal](architecture/attention.md) | What needs a person, the Attention page and per-user digests instead of forge notification noise |
+| Design | [Attention and notifications](architecture/attention.md) | Attention items and the Attention page (implemented); per-user digests instead of forge notification noise (proposal) |
 | Operators and developers | [Web access](architecture/web-access.md) | Local user identities, project permissions and future SSO |
 | Developers | [Security and storage](architecture/security-and-storage.md) | Trust assumptions, credentials, persistence and verification limits |
 | Maintainers | [Development and local stack](maintainers/README.md) | Builds, test layers, UI iteration and documentation maintenance |

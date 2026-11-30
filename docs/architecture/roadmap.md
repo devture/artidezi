@@ -27,8 +27,8 @@ The [current architecture](README.md) and user guide describe what works today.
    follow the [enrollment guide](../user-guide/github-enrollment.md). Live installation preflight and
    independently reviewed pilot outcomes precede enabling publication. Local tests do not
    validate an operator's App setup or turn visible CI into automatic merge authorization.
-5. Replace forge notification noise with [attention items and per-user digests](attention.md),
-   starting with an Attention page that shows what would be sent.
+5. Replace forge notification noise with [per-user digests](attention.md#subscriptions), built on
+   the implemented attention items and Attention page.
 
 ## Later, when actual use needs them
 

@@ -40,11 +40,15 @@ The server resolves the user from an opaque SQLite-backed session. Only a sessio
 selects its current database grants; no browser actor field is trusted. Lists, search and counters are
 filtered before rendering. Exact task, event, log and patch URLs check project access before
 loading related data. Mutations check write access inside the serialized controller operation.
-The authenticated session also loads project-filtered Tasks and Incoming changes navigation counts;
+The authenticated session also loads project-filtered Attention, Tasks and Incoming changes navigation counts;
 the shared page shell renders those counts on every signed-in page. Counts refresh on the next
 request rather than relying on each page controller to supply them.
 The global discovery scan requires an instance administrator; project writers can scan a selected
 project. Worker views show only attempts and pools used by visible projects.
+
+[Attention](attention.md) items follow the same grants; instance items are shown to administrators
+only. Snoozing an item is a personal preference stored in SQLite under the user ID, so it needs only
+read access and survives account reconciliation.
 
 Browser actions use `user:<id> (<display name at the time>)` as their durable actor string.
 The stable ID and display snapshot remain in that string if a user is renamed or removed later.

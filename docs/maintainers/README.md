@@ -62,7 +62,7 @@ Browser checks use Chromium's debugging protocol directly, with no npm dependenc
 screenshots under `var/screenshots/`. Set `CHROMIUM=/path/to/chromium` if needed. The test starts
 an isolated headless browser with its sandbox disabled, visits only the loopback demo, and shuts
 it down afterward. Both test commands create demo tasks you can explore in the UI. Browser checks
-cover task creation/revision, failed checks, search/counters, stale search responses, draft and
+cover task creation/revision, failed checks, search/counters, Attention tabs and the snooze menu's keyboard use, stale search responses, draft and
 attempt selection and draft preservation, keyboard focus, a 1rem (16px) text minimum and widths from 320px to desktop.
 
 To iterate, edit the Rust UI or its CSS/JavaScript under `crates/server/src/ui/`, then run
