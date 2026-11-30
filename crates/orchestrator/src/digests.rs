@@ -140,8 +140,9 @@ impl Selection<'_> {
 }
 
 /// Selects the items of one subscription: eligible, unresolved, visible to the user, in scope and
-/// kinds, and not snoozed by the user. New items come first, so items left out by the cap (never
-/// marked delivered) lead the next digest.
+/// kinds, and not snoozed by the user. Episodes never delivered come first, then items revised since
+/// they were delivered, then unchanged ones, each oldest first: items left out by the cap (never
+/// marked delivered) lead the next digest, and an often revised item cannot crowd out a new one.
 pub fn select<'a>(
     items: &'a [AttentionItem],
     snoozes: &[AttentionSnooze],
@@ -155,25 +156,32 @@ pub fn select<'a>(
         .iter()
         .map(|item| ((item.subject.as_str(), item.episode), item.revision))
         .collect();
-    let mut included: Vec<(&AttentionItem, bool)> = items
+    // Rank 0: never delivered to this subscription; 1: delivered at an older revision; 2: unchanged.
+    let mut included: Vec<(&AttentionItem, u8)> = items
         .iter()
         .filter(|item| item.eligible(now) && visible(user, item))
         .filter(|item| subscription.kinds.contains(&item.kind))
         .filter(|item| subscription.covers(item.project.as_deref()))
         .filter(|item| !snoozes.iter().any(|snooze| snooze.hides(item, now)))
         .map(|item| {
-            let new = delivered
-                .get(&(item.subject.as_str(), item.episode))
-                .is_none_or(|revision| *revision < item.revision);
-            (item, new)
+            let rank = match delivered.get(&(item.subject.as_str(), item.episode)) {
+                None => 0,
+                Some(revision) if *revision < item.revision => 1,
+                Some(_) => 2,
+            };
+            (item, rank)
         })
         .collect();
-    included.sort_by(|(a, a_new), (b, b_new)| {
-        b_new
-            .cmp(a_new)
+    included.sort_by(|(a, a_rank), (b, b_rank)| {
+        a_rank
+            .cmp(b_rank)
             .then(a.opened_at.cmp(&b.opened_at))
             .then(a.subject.cmp(&b.subject))
     });
+    let mut included: Vec<(&AttentionItem, bool)> = included
+        .into_iter()
+        .map(|(item, rank)| (item, rank < 2))
+        .collect();
     let mut selection = Selection::default();
     for (item, new) in &included {
         match item.kind {

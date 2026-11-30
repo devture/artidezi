@@ -262,8 +262,9 @@ the batch otherwise. The items are those eligible and unresolved, visible to the
 grants (System and instance items for administrators only), in the subscription's kinds and scope,
 and not snoozed by the user. An item is new when `attention_deliveries` has no row for its subject
 and episode in this subscription, or one with an older revision. No new item cancels the batch as
-"Nothing new." New items sort first, then by age; the per-message cap cuts the rest, which are not
-recorded as delivered. Only after the SMTP server accepts the message does one transaction mark the
+"Nothing new." Episodes never delivered sort first, then revised items, then unchanged ones, each by
+age, so a daily revised item cannot crowd out a never-delivered one; the per-message cap cuts the
+rest, which are not recorded as delivered. Only after the SMTP server accepts the message does one transaction mark the
 batch sent and record the listed items' revisions. Delivery rows of items forgotten after 30 days
 are removed.
 

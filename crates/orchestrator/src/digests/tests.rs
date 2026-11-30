@@ -543,6 +543,36 @@ fn the_cap_leaves_items_undelivered_and_they_lead_the_next_digest() {
 }
 
 #[test]
+fn never_delivered_items_come_before_revised_ones_under_a_small_cap() {
+    let mut f = Fixture::new(&[AttentionKind::Decision]);
+    f.config = config(1);
+    // An old item is delivered, then revised every day; a younger one never fits otherwise.
+    f.db.apply_attention(&[decision("source:old", 0)], at(10))
+        .unwrap();
+    assert_eq!(f.run(at(DAY)).len(), 1);
+    let mut revised = decision("source:old", 0);
+    revised.reason = "question".into();
+    f.db.apply_attention(&[revised, decision("source:young", 50)], at(DAY + 10))
+        .unwrap();
+    let sent = f.run(at(2 * DAY));
+    assert!(
+        sent[0]
+            .text
+            .contains("- [New] Review needed: source:young label"),
+        "{}",
+        sent[0].text
+    );
+    assert!(!sent[0].text.contains("source:old label"));
+    // The revised item follows the next day.
+    let sent = f.run(at(3 * DAY));
+    assert!(
+        sent[0]
+            .text
+            .contains("- [New] Answer needed: source:old label")
+    );
+}
+
+#[test]
 fn failed_attempts_retry_with_backoff_then_fail_and_are_recorded() {
     let f = Fixture::new(&[AttentionKind::Decision]);
     f.db.apply_attention(&[decision("source:a", 0)], at(10))
