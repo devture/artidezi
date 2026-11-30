@@ -112,7 +112,18 @@ document.addEventListener('submit', (event) => {
   }
   if (form.method === 'post' && !form.matches('.scan-incoming')) {
     const button = event.submitter;
-    if (button) { button.disabled = true; button.textContent = 'Working…'; }
+    if (button) {
+      // A disabled button is left out of the submitted form, so keep its value, such as a snooze duration.
+      if (button.name) {
+        const carried = document.createElement('input');
+        carried.type = 'hidden';
+        carried.name = button.name;
+        carried.value = button.value;
+        form.append(carried);
+      }
+      button.disabled = true;
+      button.textContent = 'Working…';
+    }
     document.body.classList.add('busy');
   }
 });
