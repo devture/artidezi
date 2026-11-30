@@ -627,9 +627,9 @@ textarea.auto-grow { overflow-y: hidden; }
 .button.soft:hover { background: #e1eee7; border-color: #9fbfae; }
 .danger-text { color: #9e3535; }
 .danger-text:hover { background: #fff2f2; }
-.digest-note { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: -8px 0 20px; }
+.digest-note { margin: -8px 0 20px; overflow-wrap: anywhere; }
 .digest-note.failing { padding: 10px 14px; color: #8e382a; background: #fff0ec; border: 1px solid #eac5ba; border-radius: 8px; }
-.digest-note .icon { width: 18px; height: 18px; }
+.digest-note .icon { width: 18px; height: 18px; margin-right: 6px; vertical-align: -3px; }
 .notifications-intro { margin-bottom: 16px; }
 .subscriptions-empty { padding: 28px 16px; border: 1px dashed #c6d3da; border-radius: 10px; }
 .subscriptions-empty h3 { font-size: 1.125rem; margin: 0 0 6px; }
@@ -640,7 +640,7 @@ textarea.auto-grow { overflow-y: hidden; }
 .subscription-main { min-width: 0; flex: 1; }
 .subscription-main h3 { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; font-size: 1.125rem; overflow-wrap: anywhere; }
 .chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
-.chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: #edf2f4; color: #3d5262; font-size: .95rem; overflow-wrap: anywhere; }
+.chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: #edf2f4; color: #3d5262; font-size: 1rem; overflow-wrap: anywhere; }
 .chip .icon { width: 16px; height: 16px; }
 .subscription-status { margin: 10px 0 0; color: var(--muted); }
 .subscription-error { display: flex; align-items: center; gap: 6px; margin: 8px 0 0; color: #8e382a; overflow-wrap: anywhere; }
@@ -653,8 +653,9 @@ textarea.auto-grow { overflow-y: hidden; }
 .subscription-form legend { font-weight: 600; margin-bottom: 8px; padding: 0; }
 .subscription-form .form-actions { margin-top: 20px; }
 .when-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.when-row select { width: auto; min-width: 120px; }
-.when-row input { width: auto; min-width: 130px; }
+.when-cadence { font-weight: 600; }
+.when-at { margin: 0; font-weight: 400; color: var(--muted); }
+.when-row input { width: auto; min-width: 140px; }
 .choice-row { display: flex; flex-wrap: wrap; gap: 6px 20px; }
 .choice { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; font-weight: 500; margin: 0 0 8px; min-height: 28px; }
 .choice input { width: auto; margin: 0; accent-color: var(--accent); }
