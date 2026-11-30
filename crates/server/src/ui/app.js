@@ -77,7 +77,9 @@ updateWaitingTimes();
 setInterval(updateWaitingTimes, 60_000);
 
 // A page answering a form with a problem focuses it: the error or the confirmation to answer.
-document.querySelector('[data-focus]')?.focus();
+// After load, so that scrolling to the URL's fragment does not move focus away again.
+const focusTarget = document.querySelector('[data-focus]');
+if (focusTarget) addEventListener('load', () => requestAnimationFrame(() => focusTarget.focus()));
 
 const passwordToggle = document.querySelector('.password-toggle');
 passwordToggle?.addEventListener('click', () => {
