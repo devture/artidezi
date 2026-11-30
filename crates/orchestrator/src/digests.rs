@@ -606,9 +606,9 @@ fn build(
         now,
     );
     // Without anything new, a due reminder lists what is open; without that, nothing is sent.
-    selection.reminder = selection.new == 0
-        && !selection.listed.is_empty()
-        && reminder_due(subscription, snapshot.batch.due_at);
+    // It is due by the time of this attempt, so a run caught up after downtime still reminds.
+    selection.reminder =
+        selection.new == 0 && !selection.listed.is_empty() && reminder_due(subscription, now);
     if selection.new == 0 && !selection.reminder {
         return Err("Nothing new.");
     }

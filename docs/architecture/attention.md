@@ -266,7 +266,8 @@ nothing is new by then, the run is cleared without a batch.
 
 `reminder_days` sets an optional reminder, counted from `last_sent_at`, the last accepted digest of
 the subscription. A batch built with nothing new is sent as a reminder instead of being cancelled
-when the reminder is due at its run and the selection lists at least one item. Daily and weekly
+when the reminder is due at the attempt (not the missed run time, so a run caught up after downtime
+still reminds) and the selection lists at least one item. Daily and weekly
 runs allow 12 hours of slack, so a digest sent late does not push a daily reminder to the next
 day. Immediate subscriptions queue a reminder batch when it is due, something is open and the rate
 limit allows it, and check again on later passes otherwise, so an expired snooze is picked up

@@ -148,7 +148,7 @@ ArtiDezi production".
 - Nothing is sent when nothing is open; snoozed items are left out.
 - Daily and weekly subscriptions remind at a scheduled run: the first one at least N days after the
   last digest (allowing a few hours for a late one). A weekly subscription therefore reminds weekly
-  at most. Immediate subscriptions remind once N days have passed, within the 30-minute limit.
+  at most. The late run after downtime reminds when one is due by the time it runs. Immediate subscriptions remind once N days have passed, within the 30-minute limit.
 
 ### Delivery status
 

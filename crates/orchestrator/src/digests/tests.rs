@@ -1370,6 +1370,32 @@ fn scheduled_reminders_list_what_stays_open_every_few_days() {
 }
 
 #[test]
+fn a_run_caught_up_after_downtime_sends_an_overdue_reminder() {
+    // at(0) is Monday 2026-01-05; reminders every 14 days on a Monday 08:00 weekly digest.
+    let f = Fixture::with(&reminding(weekly(1), 14));
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    schedule(&f.db, &f.config, at(10)).unwrap();
+    assert_eq!(f.tick(at(8 * 3_600)).len(), 1);
+    assert_eq!(f.subscription().next_run_at, Some(at(7 * DAY + 8 * 3_600)));
+
+    // Down from before the January 12 run until Tuesday February 3: the late run reminds.
+    let sent = f.tick(at(29 * DAY));
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].subject.starts_with("Reminder:"),
+        "{}",
+        sent[0].subject
+    );
+    assert_eq!(f.batches()[0].due_at, at(7 * DAY + 8 * 3_600));
+    assert_eq!(f.subscription().next_run_at, Some(at(35 * DAY + 8 * 3_600)));
+    // The reminder counts as the last digest: the next is due at the first run 14 days on.
+    assert!(f.tick(at(35 * DAY + 8 * 3_600)).is_empty());
+    assert!(f.tick(at(42 * DAY + 8 * 3_600)).is_empty());
+    assert_eq!(f.tick(at(49 * DAY + 8 * 3_600)).len(), 1);
+}
+
+#[test]
 fn immediate_reminders_are_queued_when_due_and_only_when_something_is_open() {
     let f = Fixture::with(&reminding(immediately(), 1));
     let minutes = |n: i64| at(n * 60);
