@@ -17,6 +17,9 @@ artidezi-forge.workspace = true
 artidezi-git.workspace = true
 artidezi-store.workspace = true
 hex.workspace = true
+jiff.workspace = true
+# SMTP for attention digests: rustls with the platform's certificate verifier, like ureq.
+lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls", "ring", "rustls-platform-verifier"] }
 sha2.workspace = true
 git2.workspace = true
 serde_json.workspace = true

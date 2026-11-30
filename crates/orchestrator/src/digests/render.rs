@@ -1,0 +1,252 @@
+// SPDX-FileCopyrightText: 2026 Slavi Pantaleev
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! The factual digest message: plain-text and HTML parts built by the controller.
+//!
+//! Every link and label is built from trusted identifiers. Untrusted text (forge titles, the first
+//! line of a task) is quoted, stripped of control and formatting characters, defanged so mail
+//! clients do not turn it into links, capped and, in the HTML part, escaped. Headers are never
+//! built from untrusted text.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use artidezi_config::Config;
+use artidezi_contract::time::Timestamp;
+use artidezi_store::db::UiUser;
+use artidezi_store::model::*;
+
+use super::{Selection, time_zone};
+
+/// The longest untrusted title shown, in characters.
+pub const TITLE_LIMIT: usize = 120;
+
+/// A rendered digest, ready for any mail transport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DigestEmail {
+    pub to: String,
+    pub subject: String,
+    pub text: String,
+    pub html: String,
+}
+
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Trusted text for one line: control and formatting characters become spaces.
+pub fn plain(text: &str) -> String {
+    text.chars()
+        .map(|c| if invisible(c) { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Untrusted text for one line: [`plain`], defanged and capped.
+pub fn untrusted(text: &str, limit: usize) -> String {
+    let text = plain(text)
+        .replace("://", "[:]//")
+        .replace("www.", "www[.]")
+        .replace("WWW.", "WWW[.]");
+    if text.chars().count() > limit {
+        let mut short: String = text.chars().take(limit).collect();
+        short.push('…');
+        short
+    } else {
+        text
+    }
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// `2 decisions needed, 1 stuck`.
+pub fn summary(selection: &Selection<'_>) -> String {
+    let mut parts = Vec::new();
+    if selection.decisions > 0 {
+        parts.push(count(
+            selection.decisions,
+            "decision needed",
+            "decisions needed",
+        ));
+    }
+    if selection.stuck > 0 {
+        parts.push(format!("{} stuck", selection.stuck));
+    }
+    if selection.system > 0 {
+        parts.push(count(selection.system, "system problem", "system problems"));
+    }
+    parts.join(", ")
+}
+
+fn pill_colors(kind: AttentionKind) -> (&'static str, &'static str) {
+    match kind {
+        AttentionKind::Decision => ("#fbeade", "#934922"),
+        AttentionKind::Stuck => ("#e9f0fb", "#345c91"),
+        _ => ("#fff0d4", "#83570e"),
+    }
+}
+
+/// Renders the factual message of one subscription for one user.
+pub fn render(
+    config: &Config,
+    user: &UiUser,
+    subscription: &AttentionSubscription,
+    to: &str,
+    selection: &Selection<'_>,
+    now: Timestamp,
+) -> DigestEmail {
+    let base = config
+        .instance
+        .web_base_url
+        .as_deref()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let instance: String = plain(&config.instance.name).chars().take(80).collect();
+    let summary = summary(selection);
+    let subject = format!("{summary} · ArtiDezi {instance}");
+    let name = plain(&subscription.name);
+    let zone = time_zone(&user.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+    let as_of = now
+        .as_jiff()
+        .to_zoned_datetime(zone)
+        .strftime("%b %-d, %H:%M %Z")
+        .to_string();
+    let new_line = format!(
+        "{} since your last digest · {name} · {as_of}",
+        count(selection.new, "new", "new")
+    );
+    let attention = format!("{base}/attention");
+    let settings = format!("{base}/account#notifications");
+
+    let mut groups: BTreeMap<(bool, &str), Vec<(&AttentionItem, bool)>> = BTreeMap::new();
+    for (item, new) in &selection.listed {
+        let project = item.project.as_deref();
+        groups
+            .entry((project.is_none(), project.unwrap_or("")))
+            .or_default()
+            .push((item, *new));
+    }
+
+    let mut text = format!("{summary} · ArtiDezi {instance}\n{new_line}\n");
+    let mut html = String::new();
+    write!(
+        html,
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title></head><body style="margin:0;padding:0;background:#f5f7f8"><div style="max-width:640px;margin:0 auto;padding:24px 16px;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.5;color:#1c2c3a"><p style="margin:0 0 4px;color:#5c6d7b">ArtiDezi · {}</p><h1 style="margin:0 0 4px;font-size:21px;line-height:1.3">{}</h1><p style="margin:0 0 20px;color:#5c6d7b">{}</p><div style="background:#ffffff;border:1px solid #dde4e8;border-radius:12px;overflow:hidden">"#,
+        escape(&subject),
+        escape(&instance),
+        escape(&summary),
+        escape(&new_line)
+    )
+    .unwrap();
+    for (index, ((_, project), items)) in groups.iter().enumerate() {
+        let heading = if project.is_empty() {
+            "Instance".to_owned()
+        } else {
+            plain(project)
+        };
+        write!(text, "\n{heading}\n").unwrap();
+        write!(
+            html,
+            r#"<h2 style="margin:0;padding:14px 18px 4px;font-size:15px;{}">{}</h2>"#,
+            if index > 0 {
+                "border-top:1px solid #dde4e8"
+            } else {
+                ""
+            },
+            escape(&heading)
+        )
+        .unwrap();
+        for (item, new) in items {
+            let link = format!("{base}{}", item.page_path());
+            let label = plain(&item.details.label);
+            let title = untrusted(&item.details.untrusted_title, TITLE_LIMIT);
+            let age = attention_age(item.opened_at, now);
+            let marker = if *new { "[New] " } else { "" };
+            let quoted = if title.is_empty() {
+                String::new()
+            } else {
+                format!(" “{title}”")
+            };
+            write!(
+                text,
+                "- {marker}{}: {label}{quoted} · open {age}\n  {link}\n",
+                item.needed()
+            )
+            .unwrap();
+            let (background, color) = pill_colors(item.kind);
+            let new_badge = if *new {
+                r#"<span style="display:inline-block;margin-right:6px;padding:0 6px;border-radius:5px;background:#246555;color:#ffffff;font-size:12px;font-weight:600">New</span>"#
+            } else {
+                ""
+            };
+            let quoted = if title.is_empty() {
+                String::new()
+            } else {
+                format!("<em>“{}”</em> · ", escape(&title))
+            };
+            write!(
+                html,
+                r#"<div style="padding:8px 18px 12px"><div>{new_badge}<a href="{}" style="color:#246555;font-weight:600">{}</a> <span style="display:inline-block;padding:0 7px;border-radius:5px;background:{background};color:{color};font-size:13px">{}</span></div><div style="color:#5c6d7b">{quoted}open {}</div></div>"#,
+                escape(&link),
+                escape(&label),
+                item.needed(),
+                escape(&age)
+            )
+            .unwrap();
+        }
+    }
+    html.push_str("</div>");
+    if selection.more > 0 {
+        let more = format!("…and {} more on the Attention page.", selection.more);
+        write!(text, "\n{more}\n").unwrap();
+        write!(
+            html,
+            r#"<p style="margin:16px 0 0"><a href="{}" style="color:#246555">{}</a></p>"#,
+            escape(&attention),
+            escape(&more)
+        )
+        .unwrap();
+    }
+    write!(
+        text,
+        "\n--\nAttention page: {attention}\nNotification settings: {settings}\nSnooze an item on the page to leave it out of digests.\n"
+    )
+    .unwrap();
+    write!(
+        html,
+        r#"<p style="margin:24px 0 0;font-size:13px;color:#5c6d7b"><a href="{}" style="color:#246555">Attention page</a> · <a href="{}" style="color:#246555">Notification settings</a><br>Snooze an item on the page to leave it out of digests.</p></div></body></html>"#,
+        escape(&attention),
+        escape(&settings)
+    )
+    .unwrap();
+    DigestEmail {
+        to: to.to_owned(),
+        subject,
+        text,
+        html,
+    }
+}

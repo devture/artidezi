@@ -7,6 +7,7 @@
 
 mod adaptation_merge;
 pub mod attention;
+pub mod digests;
 pub mod discovery;
 pub mod forges;
 mod holds;

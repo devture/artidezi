@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: 2026 Slavi Pantaleev
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sends digests through the operator's SMTP server (lettre, rustls).
+
+use std::time::Duration;
+
+use artidezi_config::model::{EmailNotifications, SmtpTls};
+use lettre::message::header::{ContentType, Header, HeaderName, HeaderValue};
+use lettre::message::{Mailbox, MultiPart, SinglePart};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::Tls;
+use lettre::{Address, Message, SmtpTransport, Transport};
+
+use super::{DigestEmail, Mailer, SendError};
+use crate::{OrchestratorError, Result};
+
+/// `Auto-Submitted: auto-generated` (RFC 3834), so that auto-responders stay quiet.
+#[derive(Clone)]
+struct AutoSubmitted;
+
+impl Header for AutoSubmitted {
+    fn name() -> HeaderName {
+        HeaderName::new_from_ascii_str("Auto-Submitted")
+    }
+
+    fn parse(_: &str) -> std::result::Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self)
+    }
+
+    fn display(&self) -> HeaderValue {
+        HeaderValue::new(Self::name(), "auto-generated".to_owned())
+    }
+}
+
+pub struct SmtpMailer {
+    transport: SmtpTransport,
+    from: Mailbox,
+}
+
+impl SmtpMailer {
+    /// Builds the transport from validated configuration. `password` comes from the secret
+    /// named by `password_ref`.
+    pub fn new(settings: &EmailNotifications, password: Option<String>) -> Result<Self> {
+        let smtp = &settings.smtp;
+        let invalid = |error: lettre::transport::smtp::Error| {
+            OrchestratorError::Invalid(format!("SMTP settings: {error}"))
+        };
+        let builder = match smtp.tls {
+            SmtpTls::Tls => SmtpTransport::relay(&smtp.host).map_err(invalid)?,
+            SmtpTls::Starttls => SmtpTransport::starttls_relay(&smtp.host).map_err(invalid)?,
+            SmtpTls::None => SmtpTransport::builder_dangerous(&smtp.host).tls(Tls::None),
+        };
+        let mut builder = builder
+            .port(smtp.port)
+            .timeout(Some(Duration::from_secs(u64::from(smtp.timeout_seconds))));
+        if let (Some(username), Some(password)) = (&smtp.username, password) {
+            builder = builder.credentials(Credentials::new(username.clone(), password));
+        }
+        let address: Address = settings
+            .from_address
+            .parse()
+            .map_err(|error| OrchestratorError::Invalid(format!("from_address: {error}")))?;
+        let name = settings
+            .from_name
+            .clone()
+            .unwrap_or_else(|| "ArtiDezi".to_owned());
+        Ok(Self {
+            transport: builder.build(),
+            from: Mailbox::new(Some(name), address),
+        })
+    }
+}
+
+/// Builds the MIME message. Header values come from trusted text only, and lettre encodes them.
+pub fn message(from: &Mailbox, email: &DigestEmail) -> std::result::Result<Message, SendError> {
+    let permanent = |message: String| SendError {
+        message,
+        permanent: true,
+    };
+    let to: Address = email
+        .to
+        .parse()
+        .map_err(|error| permanent(format!("invalid recipient address: {error}")))?;
+    Message::builder()
+        .from(from.clone())
+        .to(Mailbox::new(None, to))
+        .subject(email.subject.clone())
+        .header(AutoSubmitted)
+        .multipart(
+            MultiPart::alternative()
+                .singlepart(
+                    SinglePart::builder()
+                        .header(ContentType::TEXT_PLAIN)
+                        .body(email.text.clone()),
+                )
+                .singlepart(
+                    SinglePart::builder()
+                        .header(ContentType::TEXT_HTML)
+                        .body(email.html.clone()),
+                ),
+        )
+        .map_err(|error| permanent(format!("cannot build the message: {error}")))
+}
+
+impl Mailer for SmtpMailer {
+    fn send(&self, email: &DigestEmail) -> std::result::Result<(), SendError> {
+        let message = message(&self.from, email)?;
+        self.transport
+            .send(&message)
+            .map(|_| ())
+            .map_err(|error| SendError {
+                message: format!("the mail server did not accept the digest: {error}"),
+                permanent: error.is_permanent(),
+            })
+    }
+}
