@@ -6,7 +6,7 @@
 # file runs in this image and on any Linux worker VM. The runtime
 # image adds only ca-certificates and the git binary the orchestrator uses for bundles.
 
-FROM docker.io/rust:1.100.0-alpine3.24@sha256:de1e0058543a81ed7b046629167db587c67a94bdf37cce14eb27f0ec83baaffb AS build
+FROM docker.io/rust:1.100.1-alpine3.24@sha256:58c0847f0a3b39cdc40cfa54ee50ae7e28a0ca255a61dc4879229c8c2da7ab72 AS build
 RUN apk add --no-cache musl-dev build-base cmake perl pkgconfig linux-headers git
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
