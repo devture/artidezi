@@ -1,0 +1,448 @@
+// SPDX-FileCopyrightText: 2026 Slavi Pantaleev
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Digest subscriptions, their scheduled batches and what each subscription delivered.
+
+use super::*;
+
+/// Finished batches are kept this long as delivery history.
+const DIGEST_HISTORY_SECONDS: i64 = 90 * 86_400;
+
+const SUBSCRIPTION_COLUMNS: &str = "id, user_id, name, cadence, time, scope, projects, kinds,
+    enabled, version, created_at, updated_at, next_run_at, next_run_timezone, last_sent_at,
+    last_error, last_error_at";
+
+const DIGEST_COLUMNS: &str = "id, subscription_id, user_id, subscription_version, destination,
+    due_at, state, attempts, next_attempt_at, note, items, new_items, created_at, finished_at";
+
+fn json_column<T: serde::de::DeserializeOwned + Default>(text: &str) -> T {
+    // Written by this or a newer controller; an unreadable list counts as empty.
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+fn optional_ts(value: Option<String>) -> rusqlite::Result<Option<Timestamp>> {
+    value.as_deref().map(parse_ts).transpose()
+}
+
+fn subscription_from_row(row: &Row<'_>) -> rusqlite::Result<AttentionSubscription> {
+    Ok(AttentionSubscription {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        name: row.get(2)?,
+        cadence: enum_from_str(&row.get::<_, String>(3)?)?,
+        time: row.get(4)?,
+        scope: enum_from_str(&row.get::<_, String>(5)?)?,
+        projects: json_column(&row.get::<_, String>(6)?),
+        kinds: json_column(&row.get::<_, String>(7)?),
+        enabled: row.get(8)?,
+        version: row.get(9)?,
+        created_at: parse_ts(&row.get::<_, String>(10)?)?,
+        updated_at: parse_ts(&row.get::<_, String>(11)?)?,
+        next_run_at: optional_ts(row.get(12)?)?,
+        next_run_timezone: row.get(13)?,
+        last_sent_at: optional_ts(row.get(14)?)?,
+        last_error: row.get(15)?,
+        last_error_at: optional_ts(row.get(16)?)?,
+    })
+}
+
+fn digest_from_row(row: &Row<'_>) -> rusqlite::Result<DigestBatch> {
+    Ok(DigestBatch {
+        id: row.get(0)?,
+        subscription_id: row.get(1)?,
+        user_id: row.get(2)?,
+        subscription_version: row.get(3)?,
+        destination: row.get(4)?,
+        due_at: parse_ts(&row.get::<_, String>(5)?)?,
+        state: enum_from_str(&row.get::<_, String>(6)?)?,
+        attempts: row.get(7)?,
+        next_attempt_at: optional_ts(row.get(8)?)?,
+        note: row.get(9)?,
+        items: row.get(10)?,
+        new_items: row.get(11)?,
+        created_at: parse_ts(&row.get::<_, String>(12)?)?,
+        finished_at: optional_ts(row.get(13)?)?,
+    })
+}
+
+/// The next run of a subscription and the time zone it was computed in.
+pub type NextRun<'a> = (Option<Timestamp>, Option<&'a str>);
+
+impl ConnectionDb {
+    /// Subscriptions of one user, or of everyone, oldest first.
+    pub fn list_attention_subscriptions(
+        &self,
+        user_id: Option<&str>,
+    ) -> Result<Vec<AttentionSubscription>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {SUBSCRIPTION_COLUMNS} FROM attention_subscriptions
+             WHERE ?1 IS NULL OR user_id = ?1 ORDER BY created_at, id"
+        ))?;
+        Ok(stmt
+            .query_map([user_id], subscription_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_attention_subscription(&self, id: &str) -> Result<Option<AttentionSubscription>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {SUBSCRIPTION_COLUMNS} FROM attention_subscriptions WHERE id = ?1"
+                ),
+                [id],
+                subscription_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Adds a subscription unless the user already has `limit` of them.
+    pub fn create_attention_subscription(
+        &mut self,
+        user_id: &str,
+        settings: &SubscriptionSettings,
+        next: NextRun<'_>,
+        limit: usize,
+        now: Timestamp,
+    ) -> Result<Option<String>> {
+        let tx = self.conn.transaction()?;
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM attention_subscriptions WHERE user_id = ?1",
+            [user_id],
+            |row| row.get(0),
+        )?;
+        if count as usize >= limit {
+            return Ok(None);
+        }
+        let id = crate::new_id("subscription");
+        tx.execute(
+            "INSERT INTO attention_subscriptions (id, user_id, name, cadence, time, scope, projects,
+             kinds, enabled, version, created_at, updated_at, next_run_at, next_run_timezone)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?9, ?10, ?11)",
+            params![
+                id,
+                user_id,
+                settings.name,
+                enum_to_str(&settings.cadence),
+                settings.time,
+                enum_to_str(&settings.scope),
+                serde_json::to_string(&settings.projects)?,
+                serde_json::to_string(&settings.kinds)?,
+                ts(now),
+                next.0.map(ts),
+                next.1
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    /// Changes a subscription the user owns, if it still has `version`.
+    pub fn update_attention_subscription(
+        &self,
+        user_id: &str,
+        id: &str,
+        version: i64,
+        settings: &SubscriptionSettings,
+        next: NextRun<'_>,
+        now: Timestamp,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE attention_subscriptions SET name = ?4, cadence = ?5, time = ?6, scope = ?7,
+             projects = ?8, kinds = ?9, version = version + 1, updated_at = ?10,
+             next_run_at = ?11, next_run_timezone = ?12
+             WHERE id = ?1 AND user_id = ?2 AND version = ?3",
+            params![
+                id,
+                user_id,
+                version,
+                settings.name,
+                enum_to_str(&settings.cadence),
+                settings.time,
+                enum_to_str(&settings.scope),
+                serde_json::to_string(&settings.projects)?,
+                serde_json::to_string(&settings.kinds)?,
+                ts(now),
+                next.0.map(ts),
+                next.1
+            ],
+        )? > 0)
+    }
+
+    /// Pauses or resumes a subscription the user owns, if it still has `version`.
+    pub fn set_attention_subscription_enabled(
+        &self,
+        user_id: &str,
+        id: &str,
+        version: i64,
+        enabled: bool,
+        next: NextRun<'_>,
+        now: Timestamp,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE attention_subscriptions SET enabled = ?4, version = version + 1,
+             updated_at = ?5, next_run_at = ?6, next_run_timezone = ?7
+             WHERE id = ?1 AND user_id = ?2 AND version = ?3",
+            params![
+                id,
+                user_id,
+                version,
+                enabled,
+                ts(now),
+                next.0.map(ts),
+                next.1
+            ],
+        )? > 0)
+    }
+
+    /// Deletes a subscription the user owns with its history, if it still has `version`.
+    pub fn delete_attention_subscription(
+        &mut self,
+        user_id: &str,
+        id: &str,
+        version: i64,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM attention_subscriptions WHERE id = ?1 AND user_id = ?2 AND version = ?3",
+            params![id, user_id, version],
+        )? > 0;
+        if deleted {
+            tx.execute(
+                "DELETE FROM attention_digests WHERE subscription_id = ?1",
+                [id],
+            )?;
+            tx.execute(
+                "DELETE FROM attention_deliveries WHERE subscription_id = ?1",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Records a recomputed next run without counting as a change of the subscription.
+    pub fn reschedule_attention_subscription(
+        &self,
+        id: &str,
+        version: i64,
+        next: NextRun<'_>,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE attention_subscriptions SET next_run_at = ?3, next_run_timezone = ?4
+             WHERE id = ?1 AND version = ?2",
+            params![id, version, next.0.map(ts), next.1],
+        )? > 0)
+    }
+
+    /// Moves a due subscription to its next run and queues a batch for the run that came due,
+    /// unless one is still pending. Returns the new batch's ID.
+    pub fn enqueue_attention_digest(
+        &mut self,
+        subscription: &AttentionSubscription,
+        due_at: Timestamp,
+        next: NextRun<'_>,
+        destination: &str,
+        now: Timestamp,
+    ) -> Result<Option<String>> {
+        let tx = self.conn.transaction()?;
+        let current = tx.execute(
+            "UPDATE attention_subscriptions SET next_run_at = ?3, next_run_timezone = ?4
+             WHERE id = ?1 AND version = ?2 AND enabled",
+            params![
+                subscription.id,
+                subscription.version,
+                next.0.map(ts),
+                next.1
+            ],
+        )? > 0;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM attention_digests
+             WHERE subscription_id = ?1 AND state = 'pending')",
+            [&subscription.id],
+            |row| row.get(0),
+        )?;
+        let id = (current && !pending).then(|| crate::new_id("digest"));
+        if let Some(id) = &id {
+            tx.execute(
+                "INSERT INTO attention_digests (id, subscription_id, user_id, subscription_version,
+                 destination, due_at, state, attempts, next_attempt_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 0, ?7, ?7)",
+                params![
+                    id,
+                    subscription.id,
+                    subscription.user_id,
+                    subscription.version,
+                    destination,
+                    ts(due_at),
+                    ts(now)
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Pending batches whose next attempt is due, oldest first.
+    pub fn due_attention_digests(&self, now: Timestamp) -> Result<Vec<DigestBatch>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {DIGEST_COLUMNS} FROM attention_digests
+             WHERE state = 'pending' AND next_attempt_at <= ?1 ORDER BY next_attempt_at, id"
+        ))?;
+        Ok(stmt
+            .query_map([ts(now)], digest_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_attention_digest(&self, id: &str) -> Result<Option<DigestBatch>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {DIGEST_COLUMNS} FROM attention_digests WHERE id = ?1"),
+                [id],
+                digest_from_row,
+            )
+            .optional()?)
+    }
+
+    /// A user's batches, newest first.
+    pub fn list_attention_digests(&self, user_id: &str, limit: u32) -> Result<Vec<DigestBatch>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {DIGEST_COLUMNS} FROM attention_digests WHERE user_id = ?1
+             ORDER BY created_at DESC, id DESC LIMIT ?2"
+        ))?;
+        Ok(stmt
+            .query_map(params![user_id, limit], digest_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What a subscription's accepted digests listed.
+    pub fn attention_deliveries(&self, subscription_id: &str) -> Result<Vec<DeliveredItem>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT subject, episode, revision FROM attention_deliveries WHERE subscription_id = ?1",
+        )?;
+        Ok(stmt
+            .query_map([subscription_id], |row| {
+                Ok(DeliveredItem {
+                    subject: row.get(0)?,
+                    episode: row.get(1)?,
+                    revision: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Records that a pending batch was built again for the current subscription and address.
+    pub fn rebuild_attention_digest(
+        &self,
+        id: &str,
+        version: i64,
+        destination: &str,
+        items: u32,
+        new_items: u32,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE attention_digests SET subscription_version = ?2, destination = ?3, items = ?4,
+             new_items = ?5 WHERE id = ?1 AND state = 'pending'",
+            params![id, version, destination, items, new_items],
+        )? > 0)
+    }
+
+    pub fn cancel_attention_digest(&self, id: &str, note: &str, now: Timestamp) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE attention_digests SET state = 'cancelled', note = ?2, next_attempt_at = NULL,
+             finished_at = ?3 WHERE id = ?1 AND state = 'pending'",
+            params![id, note, ts(now)],
+        )? > 0)
+    }
+
+    /// The mail server accepted the batch: its listed items count as delivered.
+    pub fn attention_digest_sent(
+        &mut self,
+        id: &str,
+        listed: &[DeliveredItem],
+        now: Timestamp,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let subscription: Option<String> = tx
+            .query_row(
+                "UPDATE attention_digests SET state = 'sent', attempts = attempts + 1,
+                 next_attempt_at = NULL, note = NULL, finished_at = ?2
+                 WHERE id = ?1 AND state = 'pending' RETURNING subscription_id",
+                params![id, ts(now)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(subscription) = subscription else {
+            return Ok(false);
+        };
+        for item in listed {
+            tx.prepare_cached(
+                "INSERT INTO attention_deliveries (subscription_id, subject, episode, revision,
+                 delivered_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (subscription_id, subject, episode) DO UPDATE SET
+                 revision = excluded.revision, delivered_at = excluded.delivered_at",
+            )?
+            .execute(params![
+                subscription,
+                item.subject,
+                item.episode,
+                item.revision,
+                ts(now)
+            ])?;
+        }
+        tx.execute(
+            "UPDATE attention_subscriptions SET last_sent_at = ?2, last_error = NULL,
+             last_error_at = NULL WHERE id = ?1",
+            params![subscription, ts(now)],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// A failed attempt: retried at `retry_at`, or failed for good without one.
+    pub fn attention_digest_failed(
+        &mut self,
+        id: &str,
+        error: &str,
+        retry_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let subscription: Option<String> = tx
+            .query_row(
+                "UPDATE attention_digests SET attempts = attempts + 1, note = ?2,
+                 state = CASE WHEN ?3 IS NULL THEN 'failed' ELSE 'pending' END,
+                 next_attempt_at = ?3, finished_at = CASE WHEN ?3 IS NULL THEN ?4 END
+                 WHERE id = ?1 AND state = 'pending' RETURNING subscription_id",
+                params![id, error, retry_at.map(ts), ts(now)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(subscription) = &subscription {
+            tx.execute(
+                "UPDATE attention_subscriptions SET last_error = ?2, last_error_at = ?3
+                 WHERE id = ?1",
+                params![subscription, error, ts(now)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(subscription.is_some())
+    }
+
+    /// Forgets old finished batches, and deliveries of items that were forgotten themselves.
+    pub fn prune_attention_digests(&self, now: Timestamp) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM attention_digests WHERE state != 'pending' AND finished_at < ?1",
+            [ts(now - SignedDuration::from_secs(DIGEST_HISTORY_SECONDS))],
+        )?;
+        self.conn.execute(
+            "DELETE FROM attention_deliveries WHERE NOT EXISTS (SELECT 1 FROM attention_items i
+             WHERE i.subject = attention_deliveries.subject
+             AND i.episode = attention_deliveries.episode)",
+            [],
+        )?;
+        Ok(())
+    }
+}

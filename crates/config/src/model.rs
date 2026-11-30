@@ -54,6 +54,9 @@ pub struct UiAccountConfig {
     pub instance_admin: bool,
     #[serde(default)]
     pub grants: BTreeMap<String, UiProjectGrant>,
+    /// Where this account's attention digests go. Set by the operator, never by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 impl std::fmt::Debug for UiAccountConfig {
@@ -64,6 +67,7 @@ impl std::fmt::Debug for UiAccountConfig {
             .field("disabled", &self.disabled)
             .field("instance_admin", &self.instance_admin)
             .field("grants", &self.grants)
+            .field("email", &self.email)
             .finish()
     }
 }
@@ -95,6 +99,76 @@ pub struct Instance {
     /// When problems appear on the Attention page.
     #[serde(default, skip_serializing_if = "InstanceAttention::is_default")]
     pub attention: InstanceAttention,
+    /// Browser-facing root URL of the web UI, such as `https://artidezi.example.com`. Messages
+    /// link to it; email notifications require it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_base_url: Option<String>,
+    /// Outbound messages about attention items. Absent: nothing is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<Notifications>,
+}
+
+/// Channels that deliver attention digests.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Notifications {
+    /// Email digests through an SMTP server. Recipients are each account's `email` in `ui_access`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<EmailNotifications>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EmailNotifications {
+    pub smtp: Smtp,
+    /// Sender address of every digest.
+    pub from_address: String,
+    /// Sender display name; defaults to `ArtiDezi`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
+    /// Items listed in one message; the rest are summarized as "N more on the Attention page".
+    #[serde(default = "default_max_items_per_message")]
+    pub max_items_per_message: u32,
+}
+
+fn default_max_items_per_message() -> u32 {
+    50
+}
+
+/// The most items one message may list.
+pub const MAX_ITEMS_PER_MESSAGE: u32 = 500;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Smtp {
+    pub host: String,
+    pub port: u16,
+    pub tls: SmtpTls,
+    /// Login for SMTP authentication; requires `password_ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Opaque secret-file name holding the SMTP password; requires `username`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_ref: Option<String>,
+    /// Limit for connecting and each SMTP command.
+    #[serde(default = "default_smtp_timeout_seconds")]
+    pub timeout_seconds: u32,
+}
+
+fn default_smtp_timeout_seconds() -> u32 {
+    30
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTls {
+    /// TLS from the first byte, usually port 465.
+    Tls,
+    /// Plain connection upgraded with STARTTLS, which is required; usually port 587.
+    Starttls,
+    /// No encryption. Only for a relay on the same host; credentials are refused unless the host
+    /// is a loopback address.
+    None,
 }
 
 /// Attention page settings of the instance.

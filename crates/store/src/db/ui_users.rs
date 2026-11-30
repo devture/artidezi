@@ -29,6 +29,13 @@ pub struct UiUser {
     pub timezone_initialized: bool,
 }
 
+impl UiUser {
+    /// Read access: administrators, or an exact or `*` grant.
+    pub fn can_read(&self, project: &str) -> bool {
+        self.instance_admin || self.grants.contains_key(project) || self.grants.contains_key("*")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UiAccountDeclaration {
     pub id: String,

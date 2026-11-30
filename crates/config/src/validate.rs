@@ -11,7 +11,7 @@ use regex::Regex;
 
 use crate::model::{
     CONFIG_SCHEMA_VERSION, Config, DeliveryMode, ForgeProvider, MAX_ATTENTION_GRACE_SECONDS,
-    ModelProvider,
+    MAX_ITEMS_PER_MESSAGE, ModelProvider, Notifications, SmtpTls,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -28,6 +28,128 @@ fn is_plain_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
         && !name.starts_with('.')
+}
+
+/// A plain `local@domain` address: no display name, comments, quoting, whitespace or control
+/// characters, so it can never carry another header or recipient.
+pub fn valid_email_address(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    let allowed =
+        |byte: u8| byte.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&byte);
+    value.len() <= 254
+        && !local.is_empty()
+        && local.len() <= 64
+        && local.bytes().all(allowed)
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && valid_host_name(domain)
+        && domain.contains('.')
+}
+
+fn valid_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// An absolute `http(s)` root URL without credentials, query or fragment.
+pub fn valid_web_base_url(value: &str) -> bool {
+    let rest = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    !host.is_empty()
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "?#@\\\"<>'`".contains(c))
+}
+
+fn validate_notifications(
+    config: &Config,
+    notifications: &Notifications,
+    problems: &mut Vec<Problem>,
+) {
+    let Some(email) = &notifications.email else {
+        return;
+    };
+    if config.instance.web_base_url.is_none() {
+        problems.push(problem(
+            "instance.notifications.email requires instance.web_base_url for links",
+        ));
+    }
+    if !valid_email_address(&email.from_address) {
+        problems.push(problem(
+            "instance.notifications.email.from_address must be a plain address such as artidezi@example.com",
+        ));
+    }
+    if let Some(name) = &email.from_name
+        && (name.trim().is_empty()
+            || name.chars().count() > 128
+            || name.chars().any(char::is_control))
+    {
+        problems.push(problem(
+            "instance.notifications.email.from_name must be 1 to 128 characters without control characters",
+        ));
+    }
+    if email.max_items_per_message == 0 || email.max_items_per_message > MAX_ITEMS_PER_MESSAGE {
+        problems.push(problem(format!(
+            "instance.notifications.email.max_items_per_message must be between 1 and {MAX_ITEMS_PER_MESSAGE}"
+        )));
+    }
+    let smtp = &email.smtp;
+    let loopback = matches!(smtp.host.as_str(), "localhost" | "127.0.0.1" | "::1");
+    if !(valid_host_name(&smtp.host) || smtp.host.parse::<std::net::IpAddr>().is_ok()) {
+        problems.push(problem(
+            "instance.notifications.email.smtp.host must be a host name or IP address",
+        ));
+    }
+    if smtp.port == 0 {
+        problems.push(problem(
+            "instance.notifications.email.smtp.port must be positive",
+        ));
+    }
+    if smtp.timeout_seconds == 0 || smtp.timeout_seconds > 600 {
+        problems.push(problem(
+            "instance.notifications.email.smtp.timeout_seconds must be between 1 and 600",
+        ));
+    }
+    match (&smtp.username, &smtp.password_ref) {
+        (Some(username), Some(password_ref)) => {
+            if username.is_empty() || username.chars().any(char::is_control) {
+                problems.push(problem(
+                    "instance.notifications.email.smtp.username must not be empty or contain control characters",
+                ));
+            }
+            if !is_plain_name(password_ref) {
+                problems.push(problem(
+                    "instance.notifications.email.smtp.password_ref must be a plain secret name",
+                ));
+            }
+            if smtp.tls == SmtpTls::None && !loopback {
+                problems.push(problem(
+                    "instance.notifications.email.smtp: credentials need tls or starttls unless the host is a loopback address",
+                ));
+            }
+        }
+        (None, None) => {}
+        _ => problems.push(problem(
+            "instance.notifications.email.smtp.username and password_ref go together",
+        )),
+    }
 }
 
 /// Accept only the bounded Argon2id profile used for new browser credentials.
@@ -98,6 +220,16 @@ pub fn validate(config: &Config) -> Vec<Problem> {
                 "project {name}: attention.grace periods must be at most 90 days (7776000 seconds)"
             )));
         }
+    }
+    if let Some(url) = &config.instance.web_base_url
+        && !valid_web_base_url(url)
+    {
+        problems.push(problem(
+            "instance.web_base_url must be an http(s) URL without credentials, query or fragment",
+        ));
+    }
+    if let Some(notifications) = &config.instance.notifications {
+        validate_notifications(config, notifications, &mut problems);
     }
     let limits = &config.instance.limits;
     if limits.max_upload_bytes == 0
@@ -337,6 +469,13 @@ pub fn validate(config: &Config) -> Vec<Problem> {
                         "ui_access account {id:?} grants unknown project {project:?}"
                     )));
                 }
+            }
+            if let Some(email) = &account.email
+                && !valid_email_address(email)
+            {
+                problems.push(problem(format!(
+                    "ui_access account {id:?} has an invalid email; use a plain address such as alice@example.com"
+                )));
             }
         }
     }

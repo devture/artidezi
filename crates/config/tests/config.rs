@@ -1245,3 +1245,58 @@ fn attention_grace_has_defaults_project_overrides_and_bounds() {
     );
     assert!(parse(&unknown).is_err());
 }
+
+#[test]
+fn email_notifications_need_a_base_url_valid_addresses_and_safe_credentials() {
+    let hash = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let text = format!(
+        "{VALID}\nui_access:\n  schema_version: 1\n  accounts:\n    alice:\n      display_name: Alice\n      initial_password_hash: '{hash}'\n      instance_admin: true\n      email: alice@example.com\n"
+    )
+    .replace(
+        "  admin_token_ref: admin-token\n",
+        "  admin_token_ref: admin-token\n  web_base_url: https://artidezi.example.com\n  notifications:\n    email:\n      from_address: artidezi@example.com\n      smtp: {host: smtp.example.com, port: 587, tls: starttls, username: artidezi, password_ref: smtp-password}\n",
+    );
+    let config = parse(&text).unwrap();
+    let email = config.instance.notifications.unwrap().email.unwrap();
+    assert_eq!(email.max_items_per_message, 50);
+    assert_eq!(email.smtp.timeout_seconds, 30);
+
+    let fails = |from: &str, to: &str, needle: &str| {
+        let problems = problems_of(&text.replace(from, to));
+        assert!(
+            problems.iter().any(|p| p.contains(needle)),
+            "{to:?}: {problems:?}"
+        );
+    };
+    fails(
+        "  web_base_url: https://artidezi.example.com\n",
+        "",
+        "requires instance.web_base_url",
+    );
+    fails(
+        "https://artidezi.example.com",
+        "https://artidezi.example.com/?next=x",
+        "instance.web_base_url",
+    );
+    fails(
+        "alice@example.com",
+        "Alice <alice@example.com>",
+        "invalid email",
+    );
+    fails(
+        "alice@example.com",
+        "\"alice@example.com\\r\\nBcc: x@y.z\"",
+        "invalid email",
+    );
+    fails("artidezi@example.com", "artidezi", "from_address");
+    fails("tls: starttls", "tls: none", "credentials need tls");
+    fails(", password_ref: smtp-password", "", "go together");
+    assert!(
+        problems_of(
+            &text
+                .replace("tls: starttls", "tls: none")
+                .replace("smtp.example.com", "localhost")
+        )
+        .is_empty()
+    );
+}

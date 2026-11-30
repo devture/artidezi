@@ -13,6 +13,7 @@ use crate::model::*;
 
 mod connection;
 use connection::ConnectionDb;
+pub use connection::digests::NextRun;
 pub use connection::sessions::UiSession;
 pub use connection::ui_users::{UiAccountDeclaration, UiGrant, UiUser};
 
@@ -536,5 +537,142 @@ impl Db {
 
     pub fn task_has_event(&self, task_id: &str, kinds: &[&str]) -> Result<bool> {
         self.connection().task_has_event(task_id, kinds)
+    }
+
+    pub fn list_attention_subscriptions(
+        &self,
+        user_id: Option<&str>,
+    ) -> Result<Vec<AttentionSubscription>> {
+        self.connection().list_attention_subscriptions(user_id)
+    }
+
+    pub fn get_attention_subscription(&self, id: &str) -> Result<Option<AttentionSubscription>> {
+        self.connection().get_attention_subscription(id)
+    }
+
+    pub fn create_attention_subscription(
+        &self,
+        user_id: &str,
+        settings: &SubscriptionSettings,
+        next: NextRun<'_>,
+        limit: usize,
+        now: Timestamp,
+    ) -> Result<Option<String>> {
+        self.connection()
+            .create_attention_subscription(user_id, settings, next, limit, now)
+    }
+
+    pub fn update_attention_subscription(
+        &self,
+        user_id: &str,
+        id: &str,
+        version: i64,
+        settings: &SubscriptionSettings,
+        next: NextRun<'_>,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .update_attention_subscription(user_id, id, version, settings, next, now)
+    }
+
+    pub fn set_attention_subscription_enabled(
+        &self,
+        user_id: &str,
+        id: &str,
+        version: i64,
+        enabled: bool,
+        next: NextRun<'_>,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .set_attention_subscription_enabled(user_id, id, version, enabled, next, now)
+    }
+
+    pub fn delete_attention_subscription(
+        &self,
+        user_id: &str,
+        id: &str,
+        version: i64,
+    ) -> Result<bool> {
+        self.connection()
+            .delete_attention_subscription(user_id, id, version)
+    }
+
+    pub fn reschedule_attention_subscription(
+        &self,
+        id: &str,
+        version: i64,
+        next: NextRun<'_>,
+    ) -> Result<bool> {
+        self.connection()
+            .reschedule_attention_subscription(id, version, next)
+    }
+
+    pub fn enqueue_attention_digest(
+        &self,
+        subscription: &AttentionSubscription,
+        due_at: Timestamp,
+        next: NextRun<'_>,
+        destination: &str,
+        now: Timestamp,
+    ) -> Result<Option<String>> {
+        self.connection()
+            .enqueue_attention_digest(subscription, due_at, next, destination, now)
+    }
+
+    pub fn due_attention_digests(&self, now: Timestamp) -> Result<Vec<DigestBatch>> {
+        self.connection().due_attention_digests(now)
+    }
+
+    pub fn get_attention_digest(&self, id: &str) -> Result<Option<DigestBatch>> {
+        self.connection().get_attention_digest(id)
+    }
+
+    pub fn list_attention_digests(&self, user_id: &str, limit: u32) -> Result<Vec<DigestBatch>> {
+        self.connection().list_attention_digests(user_id, limit)
+    }
+
+    pub fn attention_deliveries(&self, subscription_id: &str) -> Result<Vec<DeliveredItem>> {
+        self.connection().attention_deliveries(subscription_id)
+    }
+
+    pub fn rebuild_attention_digest(
+        &self,
+        id: &str,
+        version: i64,
+        destination: &str,
+        items: u32,
+        new_items: u32,
+    ) -> Result<bool> {
+        self.connection()
+            .rebuild_attention_digest(id, version, destination, items, new_items)
+    }
+
+    pub fn cancel_attention_digest(&self, id: &str, note: &str, now: Timestamp) -> Result<bool> {
+        self.connection().cancel_attention_digest(id, note, now)
+    }
+
+    pub fn attention_digest_sent(
+        &self,
+        id: &str,
+        listed: &[DeliveredItem],
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.connection().attention_digest_sent(id, listed, now)
+    }
+
+    pub fn attention_digest_failed(
+        &self,
+        id: &str,
+        error: &str,
+        retry_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .attention_digest_failed(id, error, retry_at, now)
+    }
+
+    pub fn prune_attention_digests(&self, now: Timestamp) -> Result<()> {
+        self.connection().prune_attention_digests(now)
     }
 }

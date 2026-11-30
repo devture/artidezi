@@ -649,6 +649,74 @@ impl AttentionItem {
     pub fn eligible(&self, now: Timestamp) -> bool {
         self.resolved_at.is_none() && self.eligible_at <= now
     }
+
+    /// What is needed, in a few words, such as `Review needed`.
+    pub fn needed(&self) -> &'static str {
+        match (self.kind, self.reason.as_str()) {
+            (AttentionKind::Decision, "question") => "Answer needed",
+            (AttentionKind::Decision, "review_needed") => "Review needed",
+            (AttentionKind::Decision, "merge_needed") => "Merge needed",
+            (AttentionKind::Decision, "delivery_stopped") => "Retry or close",
+            (AttentionKind::Decision, "intake") => "Check configuration",
+            (AttentionKind::Decision, "unclassified") => "Check the hold",
+            (AttentionKind::Decision, "failed_checks") => "Checks failed",
+            (AttentionKind::Decision, "budget" | "failed_run" | "blocker") => "Resume or close",
+            (AttentionKind::Decision, _) => "Decision needed",
+            (AttentionKind::Stuck, "delivery_retry") => "Retrying delivery",
+            (AttentionKind::Stuck, "failed_checks") => "Checks failing",
+            (AttentionKind::Stuck, "run_retry") => "Run failed, retrying",
+            (AttentionKind::Stuck, "blocker") => "Waiting on a blocker",
+            (AttentionKind::Stuck, "target_conflict") => "Waiting for rebase",
+            (AttentionKind::Stuck, "waiting_for_ci") => "Waiting for CI",
+            (AttentionKind::Stuck, "automatic_merge") => "Waiting to merge",
+            (AttentionKind::Stuck, _) => "Waiting to retry",
+            (AttentionKind::System, "no_worker") => "No worker available",
+            _ => "Needs attention",
+        }
+    }
+
+    /// The web UI path that shows the subject: its task, its incoming change or the workers.
+    /// Built from trusted identifiers only.
+    pub fn page_path(&self) -> String {
+        let details = &self.details;
+        if let Some(number) = details.task_number {
+            return format!("/tasks/{number}");
+        }
+        if let (Some(source), Some(project)) = (&details.source_id, &self.project) {
+            return format!(
+                "/incoming-changes?project={}&filter=&q={}&page=1#source-{}",
+                percent_encode(project),
+                percent_encode(&details.label),
+                percent_encode(source)
+            );
+        }
+        "/workers".to_owned()
+    }
+}
+
+/// Percent-encodes everything except unreserved URL characters.
+pub fn percent_encode(value: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            write!(out, "%{byte:02X}").unwrap();
+        }
+    }
+    out
+}
+
+/// How long an item has been open, in words: `25 minutes`, `5 hours`, `1 day`, `3 days`.
+pub fn attention_age(opened: Timestamp, now: Timestamp) -> String {
+    let seconds = (now - opened).as_secs().max(0);
+    let plural = |n: i64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    match seconds {
+        0..3_600 => plural((seconds / 60).max(1), "minute"),
+        3_600..86_400 => plural(seconds / 3_600, "hour"),
+        _ => plural(seconds / 86_400, "day"),
+    }
 }
 
 /// A user's snooze of one item episode.
@@ -673,4 +741,126 @@ impl AttentionSnooze {
             && item.resolved_at.is_none()
             && self.until.is_none_or(|until| until > now)
     }
+}
+
+/// How often a subscription's digest runs. Only daily digests exist so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestCadence {
+    Daily,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which projects a subscription covers. Instance items (System) are not tied to a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionScope {
+    /// Every project the user can read, now and later.
+    All,
+    /// Only the listed projects.
+    Only,
+    /// Every readable project except the listed ones.
+    Except,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A user's digest subscription: a personal preference, kept across account reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttentionSubscription {
+    pub id: String,
+    pub user_id: String,
+    pub name: String,
+    pub cadence: DigestCadence,
+    /// Local time of day in the user's time zone, `HH:MM`.
+    pub time: String,
+    pub scope: SubscriptionScope,
+    pub projects: Vec<String>,
+    pub kinds: Vec<AttentionKind>,
+    pub enabled: bool,
+    /// Increases with every change, so a stale form or batch can tell.
+    pub version: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    /// The next scheduled run, computed in `next_run_timezone`.
+    pub next_run_at: Option<Timestamp>,
+    pub next_run_timezone: Option<String>,
+    pub last_sent_at: Option<Timestamp>,
+    /// The latest delivery failure, cleared by the next accepted message.
+    pub last_error: Option<String>,
+    pub last_error_at: Option<Timestamp>,
+}
+
+impl AttentionSubscription {
+    /// Whether the subscription covers a project, before grants are applied.
+    pub fn covers(&self, project: Option<&str>) -> bool {
+        let Some(project) = project else {
+            return true;
+        };
+        let listed = self.projects.iter().any(|p| p == project);
+        match self.scope {
+            SubscriptionScope::All => true,
+            SubscriptionScope::Only => listed,
+            SubscriptionScope::Except => !listed,
+            SubscriptionScope::Unknown => false,
+        }
+    }
+}
+
+/// The fields a user edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscriptionSettings {
+    pub name: String,
+    pub cadence: DigestCadence,
+    pub time: String,
+    pub scope: SubscriptionScope,
+    pub projects: Vec<String>,
+    pub kinds: Vec<AttentionKind>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestState {
+    /// Waiting for its first or next attempt.
+    Pending,
+    /// The mail server accepted the message.
+    Sent,
+    /// Retries ran out or the server refused for good.
+    Failed,
+    /// Nothing new to say, or the subscription, account or address went away.
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One scheduled digest of a subscription. Its content is built again before every attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DigestBatch {
+    pub id: String,
+    pub subscription_id: String,
+    pub user_id: String,
+    /// The subscription version and address of the latest build.
+    pub subscription_version: i64,
+    pub destination: String,
+    /// The scheduled run this batch serves.
+    pub due_at: Timestamp,
+    pub state: DigestState,
+    pub attempts: u32,
+    pub next_attempt_at: Option<Timestamp>,
+    /// The latest failure, or why the batch was cancelled.
+    pub note: Option<String>,
+    /// Items listed and how many of them were new, in the latest build.
+    pub items: u32,
+    pub new_items: u32,
+    pub created_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
+}
+
+/// The revision of an item that a subscription delivered last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveredItem {
+    pub subject: String,
+    pub episode: i64,
+    pub revision: i64,
 }
