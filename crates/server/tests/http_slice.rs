@@ -3665,6 +3665,9 @@ async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
     assert!(page.contains(r#"<option value="5" selected>Fridays</option>"#));
     assert!(page.contains(r#"name="weekly_time" value="16:30""#));
     assert!(page.contains(r#"<option value="3" selected>After 3 quiet days</option>"#));
+    for name in ["Daily time", "Weekly day", "Weekly time", "Reminders"] {
+        assert!(page.contains(&format!(r#"aria-label="{name}""#)), "{name}");
+    }
 
     // Switching to daily drops the weekday; a one-day reminder reads naturally.
     let version = weekly_sub.version.to_string();
