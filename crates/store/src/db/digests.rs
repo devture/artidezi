@@ -428,6 +428,15 @@ impl ConnectionDb {
         )? > 0)
     }
 
+    /// Moves a pending batch's next attempt later, without counting an attempt.
+    pub fn defer_attention_digest(&self, id: &str, until: Timestamp) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE attention_digests SET next_attempt_at = ?2
+             WHERE id = ?1 AND state = 'pending' AND next_attempt_at < ?2",
+            params![id, ts(until)],
+        )? > 0)
+    }
+
     pub fn cancel_attention_digest(&self, id: &str, note: &str, now: Timestamp) -> Result<bool> {
         Ok(self.conn.execute(
             "UPDATE attention_digests SET state = 'cancelled', note = ?2, next_attempt_at = NULL,

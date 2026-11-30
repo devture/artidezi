@@ -1504,3 +1504,43 @@ fn scheduled_runs_remind_even_if_the_last_digest_went_out_late() {
     sub.reminder_days = None;
     assert!(!reminder_due(&sub, at(30 * DAY)));
 }
+
+#[test]
+fn a_retry_queued_before_switching_to_immediate_waits_for_the_rate_limit() {
+    for before in [settings(&[AttentionKind::Decision]), weekly(1)] {
+        let f = Fixture::with(&before);
+        f.db.apply_attention(&[decision("source:a", 0)], at(10))
+            .unwrap();
+        *f.mailer.failures.lock().unwrap() = vec![SendError {
+            message: "connection refused".into(),
+            permanent: false,
+        }];
+        // A scheduled digest fails and queues its retry a minute later.
+        assert!(f.run(at(DAY)).is_empty());
+        let retry = f.batches()[0].next_attempt_at.unwrap();
+        assert_eq!(retry, at(DAY) + SignedDuration::from_secs(60));
+
+        f.edit(
+            |s| {
+                s.cadence = DigestCadence::Immediate;
+                s.weekday = None;
+            },
+            at(DAY + 30),
+        );
+        // The retry now waits until 30 minutes after the failure, then sends.
+        deliver(&f.db, &f.config, &f.mailer, retry).unwrap();
+        assert!(f.mailer.take().is_empty());
+        let allowed = at(DAY) + SignedDuration::from_secs(IMMEDIATE_INTERVAL_SECONDS);
+        assert_eq!(f.batches()[0].next_attempt_at, Some(allowed));
+        deliver(
+            &f.db,
+            &f.config,
+            &f.mailer,
+            allowed - SignedDuration::from_secs(1),
+        )
+        .unwrap();
+        assert!(f.mailer.take().is_empty());
+        deliver(&f.db, &f.config, &f.mailer, allowed).unwrap();
+        assert_eq!(f.mailer.take().len(), 1);
+    }
+}

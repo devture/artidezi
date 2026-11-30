@@ -650,6 +650,10 @@ impl Db {
         self.connection().claim_attention_digest(id, claim)
     }
 
+    pub fn defer_attention_digest(&self, id: &str, until: Timestamp) -> Result<bool> {
+        self.connection().defer_attention_digest(id, until)
+    }
+
     pub fn cancel_attention_digest(&self, id: &str, note: &str, now: Timestamp) -> Result<bool> {
         self.connection().cancel_attention_digest(id, note, now)
     }

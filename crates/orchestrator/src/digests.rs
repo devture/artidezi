@@ -529,6 +529,21 @@ fn prepare_with(
         let Some(snapshot) = db.attention_digest_snapshot(batch_id)? else {
             return Ok(Prepared::Skip);
         };
+        // An immediate subscription keeps its rate limit on every attempt, including a retry
+        // queued while it had another cadence.
+        if let Some(subscription) = &snapshot.subscription
+            && subscription.cadence == DigestCadence::Immediate
+            && let Some(last) = [subscription.last_sent_at, subscription.last_error_at]
+                .into_iter()
+                .flatten()
+                .max()
+        {
+            let allowed = last + SignedDuration::from_secs(IMMEDIATE_INTERVAL_SECONDS);
+            if allowed > now {
+                db.defer_attention_digest(batch_id, allowed)?;
+                return Ok(Prepared::Skip);
+            }
+        }
         let built = match build(config, &snapshot, now) {
             Ok(built) => built,
             Err(reason) => return Ok(Prepared::Cancel(reason)),
