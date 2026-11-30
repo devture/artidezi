@@ -1262,6 +1262,41 @@ fn an_immediate_wait_survives_a_restart_and_failures_count_for_the_rate_limit() 
 }
 
 #[test]
+fn immediate_retries_wait_for_the_rate_limit() {
+    let f = Fixture::with(&immediately());
+    let minutes = |n: i64| at(n * 60);
+    f.db.apply_attention(&[decision("source:a", 0)], minutes(1))
+        .unwrap();
+    f.tick(minutes(1));
+    *f.mailer.failures.lock().unwrap() = vec![
+        SendError {
+            message: "connection refused".into(),
+            permanent: false,
+        };
+        4
+    ];
+    // Every attempt, retries included, is at least 30 minutes after the previous one; the
+    // longer backoff still applies.
+    let mut now = minutes(6);
+    for wait in [30, 30, 30, 60] {
+        assert!(f.tick(now).is_empty());
+        let next = f.batches()[0].next_attempt_at.unwrap();
+        assert_eq!(next, now + SignedDuration::from_secs(wait * 60));
+        assert!(f.tick(next - SignedDuration::from_secs(1)).is_empty());
+        now = next;
+    }
+    assert_eq!(f.tick(now).len(), 1);
+    assert_eq!(
+        retry_delay(4, DigestCadence::Immediate),
+        Some(SignedDuration::from_secs(3_600))
+    );
+    assert_eq!(
+        retry_delay(1, DigestCadence::Daily),
+        Some(SignedDuration::from_secs(60))
+    );
+}
+
+#[test]
 fn scheduled_reminders_list_what_stays_open_every_few_days() {
     let f = Fixture::with(&reminding(settings(&[AttentionKind::Decision]), 2));
     f.db.apply_attention(&[decision("source:a", 0)], at(10))

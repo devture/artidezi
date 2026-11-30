@@ -236,6 +236,7 @@ outside the serialized controller operation and continues while automatic work i
   cancelled.
 - An item counts as delivered only after the channel accepts the batch. A message has a cap; items
   beyond it ("N more") are not marked delivered, and the next run shows never-shown items first.
+- An immediate subscription's rate limit covers every attempt: its retries wait at least as long.
 - A crash after the mail server accepts a message can cause a duplicate.
 - Delivery failures show on the Account and Attention pages, not through the failing channel.
 

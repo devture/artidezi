@@ -481,11 +481,16 @@ pub struct DeliveryReport {
 }
 
 /// The wait before the next attempt after `attempts` failed ones, or none when they ran out.
-pub fn retry_delay(attempts: u32) -> Option<SignedDuration> {
+/// An immediate subscription's rate limit covers retries too, so it never waits less than that.
+pub fn retry_delay(attempts: u32, cadence: DigestCadence) -> Option<SignedDuration> {
+    let floor = match cadence {
+        DigestCadence::Immediate => IMMEDIATE_INTERVAL_SECONDS,
+        _ => 0,
+    };
     (attempts < MAX_ATTEMPTS)
         .then(|| RETRY_DELAYS_SECONDS.get(attempts as usize - 1).copied())
         .flatten()
-        .map(SignedDuration::from_secs)
+        .map(|delay| SignedDuration::from_secs(delay.max(floor)))
 }
 
 /// What one attempt of a batch would send now, or why it is cancelled.
@@ -493,6 +498,8 @@ pub enum Prepared {
     Send {
         email: Box<DigestEmail>,
         delivered: Vec<DeliveredItem>,
+        /// The subscription's cadence as built, which decides how soon a failure is retried.
+        cadence: DigestCadence,
     },
     Cancel(&'static str),
     /// The batch is no longer pending, or kept changing while it was built: nothing to do now.
@@ -531,6 +538,7 @@ fn prepare_with(
             return Ok(Prepared::Send {
                 email: built.email,
                 delivered: built.delivered,
+                cadence: built.cadence,
             });
         }
     }
@@ -541,6 +549,7 @@ fn prepare_with(
 struct Built {
     email: Box<DigestEmail>,
     delivered: Vec<DeliveredItem>,
+    cadence: DigestCadence,
     subscription_version: i64,
     user_revision: i64,
     items: u32,
@@ -606,6 +615,7 @@ fn build(
     Ok(Built {
         email: Box::new(render(config, user, subscription, address, &selection, now)),
         delivered: selection.delivered(),
+        cadence: subscription.cadence,
         subscription_version: subscription.version,
         user_revision: user.revision,
         items: selection.listed.len() as u32,
@@ -635,16 +645,21 @@ fn deliver_with(
 ) -> Result<DeliveryReport> {
     let mut report = DeliveryReport::default();
     for batch in db.due_attention_digests(now)? {
-        let (email, delivered) = match prepare_with(db, config, &batch.id, now, before_claim)? {
-            Prepared::Cancel(reason) => {
-                if db.cancel_attention_digest(&batch.id, reason, now)? {
-                    report.cancelled += 1;
+        let (email, delivered, cadence) =
+            match prepare_with(db, config, &batch.id, now, before_claim)? {
+                Prepared::Cancel(reason) => {
+                    if db.cancel_attention_digest(&batch.id, reason, now)? {
+                        report.cancelled += 1;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Prepared::Skip => continue,
-            Prepared::Send { email, delivered } => (email, delivered),
-        };
+                Prepared::Skip => continue,
+                Prepared::Send {
+                    email,
+                    delivered,
+                    cadence,
+                } => (email, delivered, cadence),
+            };
         match mailer.send(&email) {
             Ok(()) => {
                 db.attention_digest_sent(&batch.id, &delivered, now)?;
@@ -653,7 +668,7 @@ fn deliver_with(
             Err(error) => {
                 let attempts = batch.attempts + 1;
                 let retry = (!error.permanent)
-                    .then(|| retry_delay(attempts))
+                    .then(|| retry_delay(attempts, cadence))
                     .flatten()
                     .map(|delay| now + delay);
                 let message: String = error.message.chars().take(300).collect();

@@ -159,5 +159,6 @@ and "Sends when something new appears" otherwise. Paused subscriptions are marke
 **Paused**. When digests cannot be sent at all, because email is not configured or your account has
 no address, cards and the **Attention** page say "Digests are not sent" instead of a next run. The
 **Attention** page also notes when your last digest could not be sent. ArtiDezi retries a failed delivery a few times over about an hour and
-a half, then gives up until the next run; a refusal by the mail server, such as an unknown
+a half, then gives up until the next run; an immediate subscription's retries also keep to its
+30-minute limit. A refusal by the mail server, such as an unknown
 recipient, is not retried. Failures are never reported by email.
