@@ -56,14 +56,18 @@ impl Orchestrator {
     }
 
     /// Whether automation still merges the task's open adaptations without a person: the task and
-    /// the current configuration authorize it, no adaptation was closed, and no open adaptation's
-    /// merge was refused or ran out of tries at its recorded head. Reads only stored state.
+    /// the current configuration authorize it and the source's publication, no adaptation was
+    /// closed, and no open adaptation's merge was refused or ran out of tries at its recorded head.
+    /// Reads only stored state and configuration.
     pub(crate) fn adaptation_merge_continues(&self, task: &Task) -> Result<bool> {
         let Ok(policy) = serde_json::from_str::<ResolvedProjectPolicy>(&task.policy_snapshot)
         else {
             return Ok(false);
         };
-        if !self.adaptation_merge_authorized(task, &policy)? {
+        // The reconcile pass refuses the merge when the source's authority no longer stands.
+        if !self.source_authority_stands(task, &policy)
+            || !self.adaptation_merge_authorized(task, &policy)?
+        {
             return Ok(false);
         }
         let limits = self.delivery_retries(task);

@@ -195,6 +195,12 @@ impl Orchestrator {
             }
             .into());
         }
+        self.forge_adapter(name)
+    }
+
+    /// The forge's adapter, for its configured properties only: it ignores any backoff, so use
+    /// [`Self::forge`] to call the forge.
+    pub(crate) fn forge_adapter(&self, name: &str) -> Result<&dyn ForgeAdapter> {
         self.forges
             .get(name)
             .map(|f| f.as_ref())

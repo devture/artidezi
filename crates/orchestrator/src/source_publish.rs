@@ -358,6 +358,27 @@ impl Orchestrator {
         task: &Task,
         policy: &ResolvedProjectPolicy,
     ) -> Result<()> {
+        self.check_source_authority(task, policy, true)
+    }
+
+    /// Whether the task and the current configuration still grant the source's authority. Reads
+    /// only stored state and configuration, also while a forge backs off.
+    pub(crate) fn source_authority_stands(
+        &self,
+        task: &Task,
+        policy: &ResolvedProjectPolicy,
+    ) -> bool {
+        self.check_source_authority(task, policy, false).is_ok()
+    }
+
+    /// Checks the source's authority without calling the forge. With `backoff`, a forge that is
+    /// backing off fails the check with its temporary error.
+    fn check_source_authority(
+        &self,
+        task: &Task,
+        policy: &ResolvedProjectPolicy,
+        backoff: bool,
+    ) -> Result<()> {
         let source = policy
             .source_pull_request
             .as_ref()
@@ -439,7 +460,12 @@ impl Orchestrator {
                 || current.allowed_paths != repo.allowed_paths
                 || (repo.access == RepositoryAccess::ReadWrite
                     && (current.agent_access != RepositoryAccess::ReadWrite
-                        || !self.forge(&repo.forge)?.writes_allowed_for(&repo.remote)))
+                        || !(if backoff {
+                            self.forge(&repo.forge)?
+                        } else {
+                            self.forge_adapter(&repo.forge)?
+                        })
+                        .writes_allowed_for(&repo.remote)))
             {
                 return Err(invalid(
                     "repository identity or publication permission changed",

@@ -2075,6 +2075,50 @@ fn adaptation_merge_leaves_failed_objected_moved_revoked_or_refused_adaptations_
 }
 
 #[test]
+fn adaptations_need_a_review_once_the_source_authority_changes_while_paused() {
+    for gate in ["identity", "allowed_paths", "routing"] {
+        let (mut w, f) = adaptation_merge_world();
+        let id = scan(&mut w).remove(0);
+        assert_eq!(w.work(&proposal(&w)), AttemptState::Valid, "{gate}");
+        f.state.lock().unwrap().conclusion = "running".into();
+        assert_eq!(
+            source_attention(&mut w),
+            Some((AttentionKind::Stuck, "automatic_merge".into())),
+            "{gate}"
+        );
+        w.orchestrator
+            .db
+            .set_discovery_paused(true, "operator")
+            .unwrap();
+        let p = w.orchestrator.config.projects.get_mut("roles").unwrap();
+        match gate {
+            "identity" => p.repositories.get_mut("role").unwrap().branch = "release".into(),
+            "allowed_paths" => {
+                p.repositories.get_mut("role").unwrap().allowed_paths = Some(vec!["docs".into()])
+            }
+            "routing" => {
+                p.pull_requests.as_mut().unwrap().handlers[0].authors =
+                    Some(vec!["dependabot[bot]".into()])
+            }
+            _ => unreachable!(),
+        }
+        // The merge setting itself is unchanged.
+        assert_eq!(
+            p.pull_requests.as_ref().unwrap().handlers[0].adaptation_action,
+            artidezi_config::model::AdaptationAction::Merge
+        );
+        reopen(&mut w, &f);
+        w.orchestrator.tick_at(Timestamp::now()).unwrap();
+        assert_eq!(task_state(&w, &id), TaskState::AwaitingReview, "{gate}");
+        assert_eq!(
+            source_attention(&mut w),
+            Some((AttentionKind::Decision, "review_needed".into())),
+            "{gate}"
+        );
+    }
+}
+
+#[test]
 fn a_lost_adaptation_merge_response_is_observed_without_a_second_merge() {
     let (mut w, f) = adaptation_merge_world();
     let id = scan(&mut w).remove(0);
