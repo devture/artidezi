@@ -34,6 +34,24 @@ impl Header for AutoSubmitted {
     }
 }
 
+/// `List-Id` (RFC 2919); the value is built from operator configuration only.
+#[derive(Clone)]
+struct ListId(String);
+
+impl Header for ListId {
+    fn name() -> HeaderName {
+        HeaderName::new_from_ascii_str("List-Id")
+    }
+
+    fn parse(value: &str) -> std::result::Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self(value.to_owned()))
+    }
+
+    fn display(&self) -> HeaderValue {
+        HeaderValue::new(Self::name(), self.0.clone())
+    }
+}
+
 pub struct SmtpMailer {
     transport: SmtpTransport,
     from: Mailbox,
@@ -83,11 +101,15 @@ pub fn message(from: &Mailbox, email: &DigestEmail) -> std::result::Result<Messa
         .to
         .parse()
         .map_err(|error| permanent(format!("invalid recipient address: {error}")))?;
-    Message::builder()
+    let mut builder = Message::builder()
         .from(from.clone())
         .to(Mailbox::new(None, to))
         .subject(email.subject.clone())
-        .header(AutoSubmitted)
+        .header(AutoSubmitted);
+    if let Some(list_id) = &email.list_id {
+        builder = builder.header(ListId(list_id.clone()));
+    }
+    builder
         .multipart(
             MultiPart::alternative()
                 .singlepart(

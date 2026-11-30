@@ -29,6 +29,32 @@ pub struct DigestEmail {
     pub subject: String,
     pub text: String,
     pub html: String,
+    /// `List-Id` (RFC 2919) naming this instance, so mail clients can filter or group its digests.
+    pub list_id: Option<String>,
+}
+
+/// `<instance-label.artidezi.sender-domain>`, from operator configuration only.
+pub fn list_id(instance: &str, from_address: &str) -> Option<String> {
+    let domain = from_address.rsplit_once('@')?.1.to_ascii_lowercase();
+    if domain.is_empty()
+        || !domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return None;
+    }
+    let mut label = String::new();
+    for c in instance.chars() {
+        if c.is_ascii_alphanumeric() {
+            label.push(c.to_ascii_lowercase());
+        } else if !label.ends_with('-') {
+            label.push('-');
+        }
+    }
+    let label: String = label.trim_matches('-').chars().take(60).collect();
+    let label = label.trim_end_matches('-');
+    let label = if label.is_empty() { "instance" } else { label };
+    Some(format!("<{label}.artidezi.{domain}>"))
 }
 
 fn invisible(c: char) -> bool {
@@ -243,10 +269,17 @@ pub fn render(
         escape(&settings)
     )
     .unwrap();
+    let list_id = config
+        .instance
+        .notifications
+        .as_ref()
+        .and_then(|notifications| notifications.email.as_ref())
+        .and_then(|email| list_id(&config.instance.name, &email.from_address));
     DigestEmail {
         to: to.to_owned(),
         subject,
         text,
         html,
+        list_id,
     }
 }

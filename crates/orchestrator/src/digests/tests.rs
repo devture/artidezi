@@ -796,7 +796,34 @@ fn sample() -> DigestEmail {
         subject: "1 decision needed · ArtiDezi test".into(),
         text: "plain part".into(),
         html: "<p>html part</p>".into(),
+        list_id: Some("<test.artidezi.example.com>".into()),
     }
+}
+
+#[test]
+fn the_list_id_names_the_instance_under_the_sender_domain() {
+    assert_eq!(
+        render::list_id("Main Instance (prod)", "artidezi@Example.com").as_deref(),
+        Some("<main-instance-prod.artidezi.example.com>")
+    );
+    assert_eq!(
+        render::list_id("--", "a@example.com").as_deref(),
+        Some("<instance.artidezi.example.com>")
+    );
+    assert_eq!(render::list_id("x", "no-at-sign"), None);
+    let raw = String::from_utf8(
+        smtp::message(
+            &lettre::message::Mailbox::new(None, "artidezi@example.com".parse().unwrap()),
+            &sample(),
+        )
+        .unwrap()
+        .formatted(),
+    )
+    .unwrap();
+    assert!(
+        raw.contains("List-Id: <test.artidezi.example.com>"),
+        "{raw}"
+    );
 }
 
 #[test]

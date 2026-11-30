@@ -166,6 +166,11 @@ upgrade; `tls: none` is meant for a relay on the same host and refuses credentia
 store. Digests need `--ui-enabled`, since accounts and subscriptions live in the UI; without it the
 orchestrator logs a warning and sends nothing. Changes apply at restart.
 
+Each digest carries a `List-Id` header built from the instance name and the sender's domain, for
+example `<main.artidezi.example.com>` for an instance named `main`. Operators who run several
+instances can share one sender address and set a distinct `from_name` per instance; mail clients can
+filter or group each instance's digests by its `List-Id`.
+
 Delivery runs every 30 seconds beside the maintenance loop, independently of forge operations and of
 the automatic-work pause, and reads only the database. Each scheduled digest is stored as a batch
 (pending, sent, failed or cancelled) and kept for 90 days. Before every attempt, ArtiDezi builds
