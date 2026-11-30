@@ -141,7 +141,7 @@ pub(super) fn parse(
         };
         let Ok(reminder_days) = reminder else {
             return Err(format!(
-                "Choose reminders every 1 to {} days, or Off.",
+                "Choose a reminder after 1 to {} quiet days, or Off.",
                 digests::MAX_REMINDER_DAYS
             ));
         };

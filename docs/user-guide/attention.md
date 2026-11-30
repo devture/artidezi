@@ -137,18 +137,19 @@ only when something is new, and lists everything open. A pending wait survives a
 
 ### Reminders
 
-Without reminders, an item that stays open is mentioned again only alongside something new. A
-reminder, **Also remind me about open items every N days**, lists everything still open in the
-subscription's scope when its last digest was sent at least N days ago. A reminder has no **New**
-markers, and its subject starts with "Reminder:", for example "Reminder: 2 decisions needed ·
-ArtiDezi production".
+Without reminders, an item that stays open is mentioned again only alongside something new. With
+**Reminders** set to **After N quiet days**, open items are sent again once N days have passed
+without a digest: a reminder lists everything still open in the subscription's scope. A reminder
+has no **New** markers, and its subject starts with "Reminder:", for example "Reminder: 2 decisions
+needed · ArtiDezi production".
 
 - Every digest, a reminder included, restarts the count, so a digest for something new pushes the
   next reminder back.
 - Nothing is sent when nothing is open; snoozed items are left out.
 - Daily and weekly subscriptions remind at a scheduled run: the first one at least N days after the
   last digest (allowing a few hours for a late one). A weekly subscription therefore reminds weekly
-  at most. The late run after downtime reminds when one is due by the time it runs. Immediate subscriptions remind once N days have passed, within the 30-minute limit.
+  at most. The late run after downtime reminds when one is due by the time it runs. Immediate
+  subscriptions remind once N days have passed, within the 30-minute limit.
 
 ### Delivery status
 

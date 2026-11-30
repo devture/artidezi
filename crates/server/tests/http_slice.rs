@@ -3536,7 +3536,9 @@ async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
     assert!(page.contains(r#"<option value="1" selected>Mondays</option>"#));
     assert!(page.contains(r#"name="weekly_time" value="09:00""#));
     assert!(page.contains(r#"<option value="off" selected>Off</option>"#));
-    assert!(page.contains(r#"<option value="30">Every 30 days</option>"#));
+    assert!(page.contains(r#"<option value="30">After 30 quiet days</option>"#));
+    assert!(page.contains("unless you turn on reminders for items still open"));
+    assert!(page.contains("with the next scheduled digest once this long has passed without one"));
     assert!(!page.contains(r#"value="31""#));
 
     let save = |fields: &[(&str, &str)]| {
@@ -3575,15 +3577,15 @@ async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
         ),
         (
             with("reminder", "31"),
-            "Choose reminders every 1 to 30 days, or Off.",
+            "Choose a reminder after 1 to 30 quiet days, or Off.",
         ),
         (
             with("reminder", "0"),
-            "Choose reminders every 1 to 30 days, or Off.",
+            "Choose a reminder after 1 to 30 quiet days, or Off.",
         ),
         (
             with("reminder", "<x>"),
-            "Choose reminders every 1 to 30 days, or Off.",
+            "Choose a reminder after 1 to 30 quiet days, or Off.",
         ),
     ] {
         let (code, _, page) = save(&fields);
@@ -3647,7 +3649,7 @@ async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
 
     let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
     assert!(page.contains("Weekly, Fridays at 16:30"), "{page}");
-    assert!(page.contains("Reminder every 3 days"));
+    assert!(page.contains("Reminder after 3 quiet days"));
     assert!(page.contains(">Immediately</span>"));
     assert!(page.contains("No digest yet · Sends when something new appears"));
 
@@ -3662,9 +3664,9 @@ async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
     assert!(page.contains(r#"value="weekly" checked"#));
     assert!(page.contains(r#"<option value="5" selected>Fridays</option>"#));
     assert!(page.contains(r#"name="weekly_time" value="16:30""#));
-    assert!(page.contains(r#"<option value="3" selected>Every 3 days</option>"#));
+    assert!(page.contains(r#"<option value="3" selected>After 3 quiet days</option>"#));
 
-    // Switching to daily drops the weekday; a reminder every day reads naturally.
+    // Switching to daily drops the weekday; a one-day reminder reads naturally.
     let version = weekly_sub.version.to_string();
     let mut daily: Vec<(&str, &str)> = weekly
         .iter()
@@ -3679,7 +3681,7 @@ async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
     ]);
     assert_eq!(save(&daily).0, 303);
     let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
-    assert!(page.contains("Daily at 09:00") && page.contains("Reminder every day"));
+    assert!(page.contains("Daily at 09:00") && page.contains("Reminder after 1 quiet day"));
     let edited = {
         let o = w.state.orchestrator.lock().unwrap();
         o.db.get_attention_subscription(&weekly_sub.id)

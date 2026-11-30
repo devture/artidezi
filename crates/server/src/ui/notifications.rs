@@ -151,9 +151,9 @@ fn schedule_chip(subscription: &AttentionSubscription) -> String {
 
 fn reminder_text(days: u32) -> String {
     if days == 1 {
-        "Reminder every day".into()
+        "Reminder after 1 quiet day".into()
     } else {
-        format!("Reminder every {days} days")
+        format!("Reminder after {days} quiet days")
     }
 }
 
@@ -412,9 +412,9 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
                 ""
             },
             if days == 1 {
-                "Every day".to_owned()
+                "After 1 quiet day".to_owned()
             } else {
-                format!("Every {days} days")
+                format!("After {days} quiet days")
             }
         )
         .unwrap();
@@ -436,7 +436,7 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
         .unwrap();
     }
     format!(
-        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required><fieldset><legend>When</legend>{when}<p class="field-help">Times are in your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><fieldset><legend>Reminders</legend><div class="when-row"><label class="when-at" for="subscription-reminder">Also remind me about open items</label><select id="subscription-reminder" name="reminder">{reminders}</select></div><p class="field-help">When nothing new was sent for that long, a reminder lists everything still open. Snoozed items are left out, and nothing is sent when nothing is open.</p></fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a><button class="button primary" type="submit">{}Save subscription</button></div></form>"##,
+        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required><fieldset><legend>When</legend>{when}<p class="field-help">Times are in your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><fieldset><legend>Reminders</legend><div class="when-row"><select id="subscription-reminder" name="reminder" aria-label="Reminders">{reminders}</select></div><p class="field-help reminder-help-scheduled">Open items are sent again with the next scheduled digest once this long has passed without one.</p><p class="field-help reminder-help-immediate">Open items are sent again once this long has passed without a digest.</p><p class="field-help">Snoozed items are left out, and nothing is sent when nothing is open.</p></fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a><button class="button primary" type="submit">{}Save subscription</button></div></form>"##,
         csrf(token),
         e(form.id.as_deref().unwrap_or("")),
         form.version,
@@ -489,7 +489,7 @@ pub(in super::super) fn section(token: &Session, view: &NotificationsView) -> St
         ),
         (Some(address), true) => write!(
             body,
-            r#"<p class="muted notifications-intro">Digests of what needs a person, sent to <strong>{}</strong> (set by the operator). Nothing is sent when there is nothing new.</p>"#,
+            r#"<p class="muted notifications-intro">Digests of what needs a person, sent to <strong>{}</strong> (set by the operator). A digest is sent only when something is new, unless you turn on reminders for items still open.</p>"#,
             e(address)
         )
         .unwrap(),
