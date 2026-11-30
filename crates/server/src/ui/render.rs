@@ -150,6 +150,7 @@ fn icon(name: &str) -> String {
         "stderr" => r#"<path d="m12 3 10 17H2Z"/><path d="M12 9v4m0 3v1"/>"#,
         "file" => r#"<path d="M14 3H5v18h14V8Zm0 0v5h5M8 12h8m-8 4h6"/>"#,
         "clock" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
+        "bell" => r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4Z"/><path d="M10 21h4"/>"#,
         "minus" => r#"<path d="M5 12h14"/>"#,
         "closed" => r#"<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>"#,
         "check" => r#"<path d="m5 12 4 4L19 6"/>"#,

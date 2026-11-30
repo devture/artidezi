@@ -657,10 +657,11 @@ textarea.auto-grow { overflow-y: hidden; }
 .subscription-form fieldset { border: 0; margin: 20px 0 0; padding: 0; min-width: 0; }
 .subscription-form legend { font-weight: 600; margin-bottom: 8px; padding: 0; }
 .subscription-form .form-actions { margin-top: 20px; }
+.when-options { display: flex; flex-direction: column; gap: 12px; }
 .when-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.when-cadence { font-weight: 600; }
+.when-choice { margin: 0; min-width: 6.5rem; }
 .when-at { margin: 0; font-weight: 400; color: var(--muted); }
-.when-row input { width: auto; min-width: 140px; }
+.when-row input, .when-row select { width: auto; min-width: 140px; }
 .choice-row { display: flex; flex-wrap: wrap; gap: 6px 20px; }
 .choice { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; font-weight: 500; margin: 0 0 8px; min-height: 28px; }
 .choice input { width: auto; margin: 0; accent-color: var(--accent); }

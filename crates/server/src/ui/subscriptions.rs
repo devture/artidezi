@@ -81,14 +81,41 @@ pub(super) fn parse(
         .filter(|(_, value, ..)| all("kind").contains(value))
         .map(|(kind, ..)| *kind)
         .collect();
+    let cadence = match one("cadence") {
+        "daily" => Some(DigestCadence::Daily),
+        "weekly" => Some(DigestCadence::Weekly),
+        "immediate" => Some(DigestCadence::Immediate),
+        _ => None,
+    };
+    // Each choice has its own time field; the form shows the chosen one's value in both.
+    let time = match cadence {
+        Some(DigestCadence::Weekly) => one("weekly_time"),
+        _ => one("time"),
+    };
+    let weekday = one("weekday")
+        .parse::<u8>()
+        .ok()
+        .filter(|day| (1..=7).contains(day));
+    let reminder = match one("reminder") {
+        "" | "off" => Ok(None),
+        days => days
+            .parse::<u32>()
+            .ok()
+            .filter(|days| (1..=digests::MAX_REMINDER_DAYS).contains(days))
+            .map(Some)
+            .ok_or(()),
+    };
     let form = SubscriptionForm {
         id: Some(one("id").to_owned()).filter(|id| !id.is_empty()),
         version: one("version").parse().unwrap_or(0),
         name: one("name").trim().to_owned(),
-        time: one("time").trim().to_owned(),
+        cadence: cadence.unwrap_or(DigestCadence::Daily),
+        time: time.trim().to_owned(),
+        weekday: weekday.unwrap_or(1),
         scope,
         projects: projects.clone(),
         kinds: kinds.clone(),
+        reminder_days: reminder.ok().flatten(),
     };
     let check = || -> Result<SubscriptionSettings, String> {
         let name = &form.name;
@@ -98,11 +125,25 @@ pub(super) fn parse(
         {
             return Err(format!("Enter a name of 1 to {NAME_LIMIT} characters."));
         }
-        if one("cadence") != "daily" {
+        let Some(cadence) = cadence else {
             return Err("Choose when the digest is sent.".into());
-        }
-        let Some(time) = digests::parse_time(&form.time) else {
-            return Err("Enter a time of day, such as 09:00.".into());
+        };
+        let time = match (cadence, digests::parse_time(&form.time)) {
+            (_, Some(time)) => time.strftime("%H:%M").to_string(),
+            // Kept for a later switch back to a scheduled digest.
+            (DigestCadence::Immediate, None) => SubscriptionForm::daily().time,
+            (_, None) => return Err("Enter a time of day, such as 09:00.".into()),
+        };
+        let weekday = match (cadence, weekday) {
+            (DigestCadence::Weekly, None) => return Err("Choose a day of the week.".into()),
+            (DigestCadence::Weekly, day) => day,
+            _ => None,
+        };
+        let Ok(reminder_days) = reminder else {
+            return Err(format!(
+                "Choose reminders every 1 to {} days, or Off.",
+                digests::MAX_REMINDER_DAYS
+            ));
         };
         if !["decision", "stuck", "system"]
             .iter()
@@ -133,13 +174,13 @@ pub(super) fn parse(
         };
         Ok(SubscriptionSettings {
             name: name.clone(),
-            cadence: DigestCadence::Daily,
-            time: time.strftime("%H:%M").to_string(),
-            weekday: None,
+            cadence,
+            time,
+            weekday,
             scope,
             projects,
             kinds: kinds.clone(),
-            reminder_days: None,
+            reminder_days,
         })
     };
     let settings = check();

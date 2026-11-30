@@ -3503,6 +3503,218 @@ fn notifications_config(email: bool) -> artidezi_config::Config {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
+    use artidezi_store::model::DigestCadence;
+    let w = world_configured_with(
+        Some(UiConfig::new(false)),
+        Duration::from_secs(60),
+        notifications_config(true),
+        |_| {},
+    )
+    .await;
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.create_ui_user(&test_ui_user(
+            "reader",
+            "Reader",
+            false,
+            BTreeMap::from([("roles".into(), UiGrant::Read)]),
+        ))
+        .unwrap();
+    }
+    let base = &w.base_url;
+    let reader = login_named_browser(base, "reader", UI_PASSWORD);
+    let (_, _, page) =
+        browser_request(base, "/account?subscription=new", Some(&reader), None, None);
+    let csrf = page_csrf(&page);
+    // Each cadence is a radio button with its own fields; daily is preselected, reminders off.
+    assert!(page.contains(r#"<input type="radio" name="cadence" value="daily" checked>"#));
+    assert!(page.contains(r#"<input type="radio" name="cadence" value="weekly">"#));
+    assert!(page.contains(r#"<input type="radio" name="cadence" value="immediate">"#));
+    assert!(page.contains("As soon as something new appears"));
+    assert!(page.contains("Meant for “Needs a decision” and “System”"));
+    assert!(page.contains(r#"<option value="1" selected>Mondays</option>"#));
+    assert!(page.contains(r#"name="weekly_time" value="09:00""#));
+    assert!(page.contains(r#"<option value="off" selected>Off</option>"#));
+    assert!(page.contains(r#"<option value="30">Every 30 days</option>"#));
+    assert!(!page.contains(r#"value="31""#));
+
+    let save = |fields: &[(&str, &str)]| {
+        browser_request(
+            base,
+            "/account/notifications",
+            Some(&reader),
+            Some(base),
+            Some(fields),
+        )
+    };
+    let weekly: Vec<(&str, &str)> = vec![
+        ("csrf", &csrf),
+        ("id", ""),
+        ("version", "0"),
+        ("name", "Weekly <roundup>"),
+        ("cadence", "weekly"),
+        ("time", "09:00"),
+        ("weekday", "5"),
+        ("weekly_time", "16:30"),
+        ("scope", "all"),
+        ("kind", "stuck"),
+        ("reminder", "3"),
+    ];
+    let with = |key: &'static str, value: &'static str| -> Vec<(&str, &str)> {
+        let mut fields: Vec<_> = weekly.iter().filter(|(k, _)| *k != key).copied().collect();
+        fields.push((key, value));
+        fields
+    };
+    for (fields, message) in [
+        (with("weekday", "8"), "Choose a day of the week."),
+        (with("weekday", ""), "Choose a day of the week."),
+        (
+            with("weekly_time", "7pm"),
+            "Enter a time of day, such as 09:00.",
+        ),
+        (
+            with("reminder", "31"),
+            "Choose reminders every 1 to 30 days, or Off.",
+        ),
+        (
+            with("reminder", "0"),
+            "Choose reminders every 1 to 30 days, or Off.",
+        ),
+        (
+            with("reminder", "<x>"),
+            "Choose reminders every 1 to 30 days, or Off.",
+        ),
+    ] {
+        let (code, _, page) = save(&fields);
+        assert_eq!(code, 400, "{message}");
+        assert!(
+            page.contains(&format!(
+                r#"<div class="form-error" role="alert" tabindex="-1" data-focus>{message}"#
+            )),
+            "{message}"
+        );
+        // The form keeps the chosen cadence and what was entered, escaped.
+        assert!(page.contains(r#"value="weekly" checked"#), "{message}");
+        assert!(page.contains("Weekly &lt;roundup&gt;"));
+        assert!(!page.contains("<x>") && !page.contains("<roundup>"));
+    }
+    // Without the session's token nothing is saved.
+    assert_eq!(save(&with("csrf", "wrong")).0, 403);
+
+    assert_eq!(save(&weekly).0, 303);
+    let immediate: Vec<(&str, &str)> = vec![
+        ("csrf", &csrf),
+        ("id", ""),
+        ("version", "0"),
+        ("name", "Decisions"),
+        ("cadence", "immediate"),
+        // A scheduled time is not needed and an empty one is kept as the default.
+        ("time", ""),
+        ("weekday", "1"),
+        ("weekly_time", "09:00"),
+        ("scope", "all"),
+        ("kind", "decision"),
+        ("reminder", "off"),
+    ];
+    assert_eq!(save(&immediate).0, 303);
+
+    let subscriptions = {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.list_attention_subscriptions(Some("reader")).unwrap()
+    };
+    let (weekly_sub, immediate_sub) = (&subscriptions[0], &subscriptions[1]);
+    assert_eq!(
+        (
+            weekly_sub.cadence,
+            weekly_sub.weekday,
+            weekly_sub.time.as_str(),
+            weekly_sub.reminder_days
+        ),
+        (DigestCadence::Weekly, Some(5), "16:30", Some(3))
+    );
+    assert!(weekly_sub.next_run_at.is_some());
+    assert_eq!(
+        (
+            immediate_sub.cadence,
+            immediate_sub.weekday,
+            immediate_sub.time.as_str(),
+            immediate_sub.reminder_days,
+            immediate_sub.next_run_at
+        ),
+        (DigestCadence::Immediate, None, "09:00", None, None)
+    );
+
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(page.contains("Weekly, Fridays at 16:30"), "{page}");
+    assert!(page.contains("Reminder every 3 days"));
+    assert!(page.contains(">Immediately</span>"));
+    assert!(page.contains("No digest yet · Sends when something new appears"));
+
+    // The edit form shows the stored choices.
+    let (_, _, page) = browser_request(
+        base,
+        &format!("/account?subscription={}", weekly_sub.id),
+        Some(&reader),
+        None,
+        None,
+    );
+    assert!(page.contains(r#"value="weekly" checked"#));
+    assert!(page.contains(r#"<option value="5" selected>Fridays</option>"#));
+    assert!(page.contains(r#"name="weekly_time" value="16:30""#));
+    assert!(page.contains(r#"<option value="3" selected>Every 3 days</option>"#));
+
+    // Switching to daily drops the weekday; a reminder every day reads naturally.
+    let version = weekly_sub.version.to_string();
+    let mut daily: Vec<(&str, &str)> = weekly
+        .iter()
+        .filter(|(k, _)| !["id", "version", "cadence", "reminder"].contains(k))
+        .copied()
+        .collect();
+    daily.extend([
+        ("id", weekly_sub.id.as_str()),
+        ("version", version.as_str()),
+        ("cadence", "daily"),
+        ("reminder", "1"),
+    ]);
+    assert_eq!(save(&daily).0, 303);
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(page.contains("Daily at 09:00") && page.contains("Reminder every day"));
+    let edited = {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.get_attention_subscription(&weekly_sub.id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!((edited.weekday, edited.reminder_days), (None, Some(1)));
+
+    // A sent reminder says so on its card.
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        let now = Timestamp::now();
+        let user = o.db.get_ui_user("reader").unwrap().unwrap();
+        let id = o
+            .db
+            .enqueue_attention_digest(&edited, now, (None, Some("UTC")), "reader@example.com", now)
+            .unwrap()
+            .unwrap();
+        let claim = artidezi_store::db::DigestClaim {
+            subscription_version: edited.version,
+            user_revision: user.revision,
+            destination: "reader@example.com",
+            items: 2,
+            new_items: 0,
+            reminder: true,
+        };
+        assert!(o.db.claim_attention_digest(&id, &claim).unwrap());
+        assert!(o.db.attention_digest_sent(&id, &[], now).unwrap());
+    }
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(page.contains("Last reminder sent"), "{page}");
+    assert!(page.contains("(2 items)"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn account_notifications_manage_digest_subscriptions_without_javascript() {
     let w = world_configured_with(
         Some(UiConfig::new(false)),

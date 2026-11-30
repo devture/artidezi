@@ -50,10 +50,14 @@ pub(in super::super) struct SubscriptionForm {
     pub id: Option<String>,
     pub version: i64,
     pub name: String,
+    pub cadence: DigestCadence,
     pub time: String,
+    /// ISO weekday for weekly digests; shown preselected for the others.
+    pub weekday: u8,
     pub scope: SubscriptionScope,
     pub projects: Vec<String>,
     pub kinds: Vec<AttentionKind>,
+    pub reminder_days: Option<u32>,
 }
 
 impl SubscriptionForm {
@@ -63,10 +67,13 @@ impl SubscriptionForm {
             id: None,
             version: 0,
             name: "Daily".into(),
+            cadence: DigestCadence::Daily,
             time: "09:00".into(),
+            weekday: 1,
             scope: SubscriptionScope::All,
             projects: Vec::new(),
             kinds: vec![AttentionKind::Decision, AttentionKind::Stuck],
+            reminder_days: None,
         }
     }
 
@@ -75,10 +82,13 @@ impl SubscriptionForm {
             id: Some(subscription.id.clone()),
             version: subscription.version,
             name: subscription.name.clone(),
+            cadence: subscription.cadence,
             time: subscription.time.clone(),
+            weekday: subscription.weekday.unwrap_or(1),
             scope: subscription.scope,
             projects: subscription.projects.clone(),
             kinds: subscription.kinds.clone(),
+            reminder_days: subscription.reminder_days,
         }
     }
 }
@@ -113,12 +123,37 @@ fn local(at: Timestamp, timezone: &str) -> String {
         .to_string()
 }
 
+/// Weekday names, ISO order (1 is Monday), in the plural used by "Weekly, Mondays at 09:00".
+const WEEKDAYS: [&str; 7] = [
+    "Mondays",
+    "Tuesdays",
+    "Wednesdays",
+    "Thursdays",
+    "Fridays",
+    "Saturdays",
+    "Sundays",
+];
+
+fn weekday_name(weekday: Option<u8>) -> Option<&'static str> {
+    WEEKDAYS.get(usize::from(weekday?.checked_sub(1)?)).copied()
+}
+
 fn schedule_chip(subscription: &AttentionSubscription) -> String {
-    match subscription.cadence {
-        DigestCadence::Daily => format!("Daily at {}", e(&subscription.time)),
-        DigestCadence::Weekly | DigestCadence::Immediate | DigestCadence::Unknown => {
-            "Unknown schedule".into()
+    match (subscription.cadence, weekday_name(subscription.weekday)) {
+        (DigestCadence::Daily, _) => format!("Daily at {}", e(&subscription.time)),
+        (DigestCadence::Weekly, Some(day)) => {
+            format!("Weekly, {day} at {}", e(&subscription.time))
         }
+        (DigestCadence::Immediate, _) => "Immediately".into(),
+        (DigestCadence::Weekly, None) | (DigestCadence::Unknown, _) => "Unknown schedule".into(),
+    }
+}
+
+fn reminder_text(days: u32) -> String {
+    if days == 1 {
+        "Reminder every day".into()
+    } else {
+        format!("Reminder every {days} days")
     }
 }
 
@@ -161,6 +196,11 @@ fn status_line(
             let when = batch.finished_at.unwrap_or(batch.due_at);
             let at = time(&when, timezone);
             parts.push(match (batch.state, batch.note.as_deref()) {
+                (DigestState::Sent, _) if batch.reminder => format!(
+                    "Last reminder sent {at} ({} item{})",
+                    batch.items,
+                    if batch.items == 1 { "" } else { "s" },
+                ),
                 (DigestState::Sent, _) => format!(
                     "Last sent {at} ({} item{}, {} new)",
                     batch.items,
@@ -206,6 +246,8 @@ fn status_line(
             next.to_rfc3339(),
             e(&local(next, timezone))
         ));
+    } else if subscription.cadence == DigestCadence::Immediate {
+        parts.push("Sends when something new appears".into());
     }
     parts.join(" · ")
 }
@@ -233,13 +275,23 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
         e(&subscription.id),
         subscription.version
     );
+    let reminder = subscription
+        .reminder_days
+        .map(|days| {
+            format!(
+                r#"<span class="chip">{}{}</span>"#,
+                icon("bell"),
+                reminder_text(days)
+            )
+        })
+        .unwrap_or_default();
     let (toggle, toggle_label, toggle_icon) = if subscription.enabled {
         ("pause", "Pause", "pause")
     } else {
         ("resume", "Resume", "play")
     };
     format!(
-        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span><span class="chip">{}</span><span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
+        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span>{reminder}<span class="chip">{}</span><span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
         if subscription.enabled { "" } else { " paused" },
         e(&subscription.id),
         e(&subscription.name),
@@ -314,6 +366,59 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
     if projects.is_empty() {
         projects = r#"<p class="field-help">You cannot read any project yet.</p>"#.into();
     }
+    let checked = |cadence: DigestCadence| {
+        if form.cadence == cadence {
+            " checked"
+        } else {
+            ""
+        }
+    };
+    let mut weekdays = String::new();
+    for (index, day) in WEEKDAYS.iter().enumerate() {
+        let value = index + 1;
+        write!(
+            weekdays,
+            r#"<option value="{value}"{}>{day}</option>"#,
+            if usize::from(form.weekday) == value {
+                " selected"
+            } else {
+                ""
+            }
+        )
+        .unwrap();
+    }
+    let time = e(&form.time);
+    let when = format!(
+        r#"<div class="when-options"><div class="when-row"><label class="choice when-choice"><input type="radio" name="cadence" value="daily"{}> Daily</label><label class="when-at" for="subscription-time">at</label><input id="subscription-time" type="time" name="time" value="{time}"></div><div class="when-row"><label class="choice when-choice"><input type="radio" name="cadence" value="weekly"{}> Weekly</label><label class="when-at" for="subscription-weekday">on</label><select id="subscription-weekday" name="weekday">{weekdays}</select><label class="when-at" for="subscription-weekly-time">at</label><input id="subscription-weekly-time" type="time" name="weekly_time" value="{time}"></div><label class="choice when-choice"><input type="radio" name="cadence" value="immediate"{}> As soon as something new appears <span class="choice-help">Meant for “Needs a decision” and “System”. Items that arrive within a few minutes share one message; at most one message every 30 minutes.</span></label></div>"#,
+        checked(DigestCadence::Daily),
+        checked(DigestCadence::Weekly),
+        checked(DigestCadence::Immediate),
+    );
+    let mut reminders = format!(
+        r#"<option value="off"{}>Off</option>"#,
+        if form.reminder_days.is_none() {
+            " selected"
+        } else {
+            ""
+        }
+    );
+    for days in 1..=artidezi_orchestrator::digests::MAX_REMINDER_DAYS {
+        write!(
+            reminders,
+            r#"<option value="{days}"{}>{}</option>"#,
+            if form.reminder_days == Some(days) {
+                " selected"
+            } else {
+                ""
+            },
+            if days == 1 {
+                "Every day".to_owned()
+            } else {
+                format!("Every {days} days")
+            }
+        )
+        .unwrap();
+    }
     let mut kinds = String::new();
     for (kind, value, label, help) in KINDS {
         if *kind == AttentionKind::System && !token.access.is_admin() {
@@ -331,7 +436,7 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
         .unwrap();
     }
     format!(
-        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required><fieldset><legend>When</legend><div class="when-row"><input type="hidden" name="cadence" value="daily"><span class="when-cadence">Daily</span><label class="when-at" for="subscription-time">at</label><input id="subscription-time" type="time" name="time" value="{}" required></div><p class="field-help">In your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a><button class="button primary" type="submit">{}Save subscription</button></div></form>"##,
+        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required><fieldset><legend>When</legend>{when}<p class="field-help">Times are in your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><fieldset><legend>Reminders</legend><div class="when-row"><label class="when-at" for="subscription-reminder">Also remind me about open items</label><select id="subscription-reminder" name="reminder">{reminders}</select></div><p class="field-help">When nothing new was sent for that long, a reminder lists everything still open. Snoozed items are left out, and nothing is sent when nothing is open.</p></fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a><button class="button primary" type="submit">{}Save subscription</button></div></form>"##,
         csrf(token),
         e(form.id.as_deref().unwrap_or("")),
         form.version,
@@ -341,7 +446,6 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
             "New subscription"
         },
         e(&form.name),
-        e(&form.time),
         e(&token.access.timezone),
         scope(SubscriptionScope::All, "All my projects"),
         scope(SubscriptionScope::Only, "Only…"),
