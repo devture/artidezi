@@ -583,6 +583,9 @@ textarea.auto-grow { overflow-y: hidden; }
   .diff-file > .card-header { padding-inline: 20px; }
 }
 .attention-intro { margin-bottom: 20px; }
+/* Snooze menus open past the last row, so the board does not clip; its first child keeps the corners. */
+.task-board.attention-board { overflow: visible; }
+.attention-board > .attention-summary { border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0; }
 .attention-summary { display: flex; flex-wrap: wrap; gap: 8px 28px; margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--line); background: #f8fafb; }
 .attention-summary > div { display: flex; flex-direction: column; min-width: 0; }
 .attention-summary dt { color: var(--muted); }
@@ -596,6 +599,7 @@ textarea.auto-grow { overflow-y: hidden; }
 .attention-link { font-weight: 600; overflow-wrap: anywhere; }
 .untrusted-title { overflow-wrap: anywhere; }
 .status.attention-pill.decision { background: #fbeade; color: #934922; }
+.status.attention-pill.decision.review { background: #fff0d4; color: #83570e; }
 .status.attention-pill.stuck { background: #e9f0fb; color: #345c91; }
 .status.attention-pill.system { background: #fff0d4; color: #83570e; }
 .attention-actions { flex-shrink: 0; }

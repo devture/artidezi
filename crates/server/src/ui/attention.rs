@@ -151,6 +151,15 @@ fn unsnooze_control(
     )
 }
 
+/// The pill's colour classes: reviews and merges use the review amber of the Tasks page; other
+/// decisions are stopped work that needs intervention.
+fn pill_class(item: &AttentionItem) -> String {
+    match (item.kind, item.reason.as_str()) {
+        (AttentionKind::Decision, "review_needed" | "merge_needed") => "decision review".into(),
+        (kind, _) => kind.as_str().into(),
+    }
+}
+
 fn row(
     token: &Session,
     item: &AttentionItem,
@@ -172,10 +181,10 @@ fn row(
         None => snooze_control(token, item, tab),
     };
     format!(
-        r#"<div class="attention-row"><div class="attention-main"><h3 class="task-heading"><a class="text-link attention-link" href="{}">{}</a><span class="status attention-pill {}">{}</span></h3><div class="task-meta">{title}<time datetime="{}" title="Open since {} — {}">{}</time></div></div><div class="attention-actions">{action}</div></div>"#,
+        r#"<div class="attention-row"><div class="attention-main"><h3 class="task-heading"><a class="text-link attention-link" href="{}">{}</a><span class="status attention-pill {}">{}</span></h3><div class="task-meta">{title}<time datetime="{}" title="Open since {} — {}" data-waiting-time>{}</time></div></div><div class="attention-actions">{action}</div></div>"#,
         e(&link(item)),
         e(&item.details.label),
-        item.kind.as_str(),
+        pill_class(item),
         item.needed(),
         item.opened_at.to_rfc3339(),
         e(&opened),
@@ -190,7 +199,7 @@ fn summary(summary: &AttentionSummary, token: &Session, now: Timestamp) -> Strin
         |at| {
             let (_, title) = absolute(at, &token.access.timezone);
             format!(
-                r#"<time datetime="{}" title="{}">{}</time>"#,
+                r#"<time datetime="{}" title="{}" data-waiting-time="age">{}</time>"#,
                 at.to_rfc3339(),
                 e(&title),
                 e(&waiting(at, now).replacen("waiting ", "", 1))
@@ -328,5 +337,36 @@ mod tests {
         assert_eq!(ago(5 * 3_600), "waiting 5 hours");
         assert_eq!(ago(30 * 3_600), "since yesterday");
         assert_eq!(ago(2 * 86_400), "waiting 2 days");
+    }
+
+    #[test]
+    fn reviews_and_merges_use_the_review_colour() {
+        let now: Timestamp = "2026-03-10T12:00:00Z".parse().unwrap();
+        let item = |kind: AttentionKind, reason: &str| AttentionItem {
+            subject: "task:1".into(),
+            episode: 1,
+            project: Some("app".into()),
+            kind,
+            severity: AttentionSeverity::Action,
+            reason: reason.into(),
+            revision: 1,
+            opened_at: now,
+            eligible_at: now,
+            resolved_at: None,
+            details: AttentionDetails::default(),
+        };
+        let class = |kind, reason| pill_class(&item(kind, reason));
+        assert_eq!(
+            class(AttentionKind::Decision, "review_needed"),
+            "decision review"
+        );
+        assert_eq!(
+            class(AttentionKind::Decision, "merge_needed"),
+            "decision review"
+        );
+        for reason in ["question", "failed_run", "budget", "delivery_stopped"] {
+            assert_eq!(class(AttentionKind::Decision, reason), "decision");
+        }
+        assert_eq!(class(AttentionKind::Stuck, "waiting_for_ci"), "stuck");
     }
 }

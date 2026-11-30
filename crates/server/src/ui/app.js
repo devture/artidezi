@@ -53,6 +53,29 @@ function updateRelativeTimes() {
 updateRelativeTimes();
 setInterval(updateRelativeTimes, 60_000);
 
+// Attention ages, worded as the server words them ("waiting 3 hours", "since yesterday"), or only
+// the age for data-waiting-time="age".
+function updateWaitingTimes() {
+  const plural = (count, unit) => `${count} ${unit}${count === 1 ? '' : 's'}`;
+  const now = Date.now();
+  for (const element of document.querySelectorAll('time[data-waiting-time]')) {
+    const when = Date.parse(element.dateTime);
+    if (!Number.isFinite(when)) continue;
+    const seconds = Math.max(0, Math.floor((now - when) / 1000));
+    let text;
+    if (seconds >= 86400 && seconds < 172800) text = 'since yesterday';
+    else {
+      const age = seconds < 3600 ? plural(Math.max(1, Math.floor(seconds / 60)), 'minute')
+        : seconds < 86400 ? plural(Math.floor(seconds / 3600), 'hour')
+        : plural(Math.floor(seconds / 86400), 'day');
+      text = element.dataset.waitingTime === 'age' ? age : `waiting ${age}`;
+    }
+    element.textContent = text;
+  }
+}
+updateWaitingTimes();
+setInterval(updateWaitingTimes, 60_000);
+
 const passwordToggle = document.querySelector('.password-toggle');
 passwordToggle?.addEventListener('click', () => {
   const input = document.querySelector('#password');
