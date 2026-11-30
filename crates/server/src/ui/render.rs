@@ -12,6 +12,10 @@ pub(super) use incoming::{incoming_changes, incoming_url};
 mod attention;
 pub(super) use attention::{AttentionSummary, SNOOZES, TABS, attention};
 
+#[path = "notifications.rs"]
+mod notifications;
+pub(super) use notifications::{KINDS, NotificationsView, SubscriptionForm, attention_note};
+
 #[path = "diff.rs"]
 mod diff;
 #[path = "markdown.rs"]
@@ -557,6 +561,7 @@ pub(super) fn account(
     token: &Session,
     password_error: Option<&str>,
     timezone_error: Option<&str>,
+    notifications: &NotificationsView,
 ) -> String {
     let mut body = format!(
         r#"<section class="panel"><header class="card-header"><h1>{}</h1></header><p>Account ID: <code>{}</code></p><p>{}</p>"#,
@@ -614,7 +619,9 @@ pub(super) fn account(
         )
         .unwrap();
     }
-    write!(body, r#"</section><section class="panel" id="timezone"><header class="card-header"><h2>Time zone</h2></header>{timezone_error}<form method="post" action="/account/timezone"><input type="hidden" name="csrf" value="{}"><label for="account-timezone">Time zone</label><div class="timezone-control"><select id="account-timezone" name="timezone" required>{timezone_options}</select><div class="timezone-helper"><button class="button secondary" id="browser-timezone" type="button" disabled><span>Use browser time zone</span></button></div></div><button class="button primary" type="submit">Save time zone</button></form>"#, e(&token.csrf)).unwrap();
+    body.push_str("</section>");
+    body.push_str(&notifications::section(token, notifications));
+    write!(body, r#"<section class="panel" id="timezone"><header class="card-header"><h2>Time zone</h2></header>{timezone_error}<form method="post" action="/account/timezone"><input type="hidden" name="csrf" value="{}"><label for="account-timezone">Time zone</label><div class="timezone-control"><select id="account-timezone" name="timezone" required>{timezone_options}</select><div class="timezone-helper"><button class="button secondary" id="browser-timezone" type="button" disabled><span>Use browser time zone</span></button></div></div><button class="button primary" type="submit">Save time zone</button></form>"#, e(&token.csrf)).unwrap();
     let error = password_error
         .map(|message| {
             format!(

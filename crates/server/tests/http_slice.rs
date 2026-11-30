@@ -3454,3 +3454,267 @@ async fn attention_page_filters_by_grants_and_snoozes_per_user() {
     let (_, _, page) = browser_request(base, "/attention", Some(&reader), None, None);
     assert!(badge(&page, 0));
 }
+
+fn notifications_config(email: bool) -> artidezi_config::Config {
+    use artidezi_config::model::{
+        EmailNotifications, Notifications, Smtp, SmtpTls, UiAccessConfig, UiAccountConfig,
+    };
+    let mut config = artidezi_config::parse(CONFIG).unwrap();
+    let mut hidden = config.projects["roles"].clone();
+    hidden.description = "Hidden project".into();
+    config.projects.insert("other".into(), hidden);
+    config.instance.web_base_url = Some("https://artidezi.example.com".into());
+    if email {
+        config.instance.notifications = Some(Notifications {
+            email: Some(EmailNotifications {
+                smtp: Smtp {
+                    host: "localhost".into(),
+                    port: 25,
+                    tls: SmtpTls::None,
+                    username: None,
+                    password_ref: None,
+                    timeout_seconds: 5,
+                },
+                from_address: "artidezi@example.com".into(),
+                from_name: None,
+                max_items_per_message: 50,
+            }),
+        });
+    }
+    let account = |email: Option<&str>| UiAccountConfig {
+        display_name: "User".into(),
+        initial_password_hash: test_ui_hash(),
+        disabled: false,
+        instance_admin: false,
+        grants: BTreeMap::new(),
+        email: email.map(str::to_owned),
+    };
+    config.ui_access = Some(UiAccessConfig {
+        schema_version: 1,
+        accounts: BTreeMap::from([
+            ("reader".into(), account(Some("reader@example.com"))),
+            ("owner".into(), account(None)),
+        ]),
+    });
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_notifications_manage_digest_subscriptions_without_javascript() {
+    let w = world_configured_with(
+        Some(UiConfig::new(false)),
+        Duration::from_secs(60),
+        notifications_config(true),
+        |_| {},
+    )
+    .await;
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        for user in [
+            test_ui_user("owner", "Owner", true, BTreeMap::new()),
+            test_ui_user(
+                "reader",
+                "Reader",
+                false,
+                BTreeMap::from([("roles".into(), UiGrant::Read)]),
+            ),
+        ] {
+            o.db.create_ui_user(&user).unwrap();
+        }
+    }
+    let base = &w.base_url;
+    let reader = login_named_browser(base, "reader", UI_PASSWORD);
+    let (code, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert_eq!(code, 200);
+    assert!(page.contains("<h2>Notifications</h2>"));
+    assert!(page.contains("sent to <strong>reader@example.com</strong> (set by the operator)"));
+    assert!(page.contains("No digests yet") && page.contains("Add a daily digest"));
+    let csrf = page_csrf(&page);
+
+    let (_, _, page) =
+        browser_request(base, "/account?subscription=new", Some(&reader), None, None);
+    assert!(page.contains("New subscription") && page.contains("Save subscription"));
+    assert!(page.contains(r#"name="name" value="Daily""#));
+    assert!(page.contains(r#"value="roles""#) && !page.contains(r#"value="other""#));
+    assert!(
+        !page.contains(r#"value="system""#),
+        "System is for administrators"
+    );
+
+    let save = |cookie: &str, fields: &[(&str, &str)]| {
+        browser_request(
+            base,
+            "/account/notifications",
+            Some(cookie),
+            Some(base),
+            Some(fields),
+        )
+    };
+    let valid: Vec<(&str, &str)> = vec![
+        ("csrf", &csrf),
+        ("id", ""),
+        ("version", "0"),
+        ("name", "<b>Mornings</b>"),
+        ("cadence", "daily"),
+        ("time", "07:30"),
+        ("scope", "only"),
+        ("project", "roles"),
+        ("kind", "decision"),
+        ("kind", "stuck"),
+    ];
+    let with = |key: &'static str, value: &'static str| -> Vec<(&str, &str)> {
+        let mut fields: Vec<_> = valid.iter().filter(|(k, _)| *k != key).copied().collect();
+        fields.push((key, value));
+        fields
+    };
+    // Mutations need the session's CSRF token and the browser's Origin.
+    assert_eq!(save(&reader, &with("csrf", "wrong")).0, 403);
+    assert_eq!(
+        browser_request(
+            base,
+            "/account/notifications",
+            Some(&reader),
+            None,
+            Some(&valid)
+        )
+        .0,
+        403
+    );
+    for (fields, message) in [
+        (
+            with("kind", "system"),
+            "System items are for instance administrators.",
+        ),
+        (
+            with("project", "other"),
+            "Choose only projects you can read.",
+        ),
+        (with("time", "25:00"), "Enter a time of day, such as 09:00."),
+        (with("name", "  "), "Enter a name of 1 to 80 characters."),
+        (with("cadence", "hourly"), "Choose when the digest is sent."),
+    ] {
+        let (code, _, page) = save(&reader, &fields);
+        assert_eq!(code, 400, "{message}");
+        assert!(page.contains(message), "{message}: {page}");
+        // The form keeps what was entered, escaped.
+        assert!(page.contains("&lt;b&gt;Mornings&lt;/b&gt;") || message.contains("name"));
+    }
+    let (code, headers, _) = save(&reader, &valid);
+    assert_eq!(
+        (code, headers["location"].to_str().unwrap()),
+        (303, "/account#notifications")
+    );
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(page.contains("&lt;b&gt;Mornings&lt;/b&gt;") && !page.contains("<b>Mornings"));
+    assert!(page.contains("Daily at 07:30") && page.contains("Only roles"));
+    assert!(page.contains("Needs a decision · Stuck"));
+    assert!(page.contains("No digest yet · Next <time"));
+
+    let subscription = {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.list_attention_subscriptions(Some("reader")).unwrap()[0].clone()
+    };
+    assert_eq!(subscription.time, "07:30");
+    assert_eq!(subscription.projects, ["roles"]);
+    let version = subscription.version.to_string();
+    let state = |cookie: &str, action: &'static str, version: &str, confirmed: bool| {
+        let mut fields = vec![
+            ("csrf", csrf.as_str()),
+            ("id", subscription.id.as_str()),
+            ("version", version),
+            ("action", action),
+        ];
+        if confirmed {
+            fields.push(("confirmed", "true"));
+        }
+        browser_request(
+            base,
+            "/account/notifications/state",
+            Some(cookie),
+            Some(base),
+            Some(&fields),
+        )
+    };
+
+    // Another user's subscription, even for an administrator, cannot be changed.
+    let owner = login_named_browser(base, "owner", UI_PASSWORD);
+    let (_, _, owner_page) = browser_request(base, "/account", Some(&owner), None, None);
+    assert!(owner_page.contains("your account has no email address"));
+    assert!(!owner_page.contains("Add a daily digest"));
+    let owner_csrf = page_csrf(&owner_page);
+    let (code, _, _) = browser_request(
+        base,
+        "/account/notifications/state",
+        Some(&owner),
+        Some(base),
+        Some(&[
+            ("csrf", &owner_csrf),
+            ("id", &subscription.id),
+            ("version", &version),
+            ("action", "pause"),
+        ]),
+    );
+    assert_eq!(code, 409);
+
+    // Edit, with a stale version refused.
+    let (_, _, page) = browser_request(
+        base,
+        &format!("/account?subscription={}", subscription.id),
+        Some(&reader),
+        None,
+        None,
+    );
+    assert!(page.contains("Edit subscription") && page.contains(r#"value="07:30""#));
+    let (code, _, _) = state(&reader, "pause", &version, false);
+    assert_eq!(code, 303);
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(page.contains(r#"<span class="badge">Paused</span>"#) && page.contains("Resume"));
+    let (code, _, page) = state(&reader, "resume", &version, false);
+    assert_eq!(code, 409);
+    assert!(page.contains("changed or was deleted in another window"));
+    let version = (subscription.version + 1).to_string();
+    assert_eq!(state(&reader, "resume", &version, false).0, 303);
+    let version = (subscription.version + 2).to_string();
+
+    // A failed digest shows on both pages, never through the failing channel.
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        let current =
+            o.db.get_attention_subscription(&subscription.id)
+                .unwrap()
+                .unwrap();
+        let now = Timestamp::now();
+        o.db.enqueue_attention_digest(
+            &current,
+            now,
+            (current.next_run_at, Some("UTC")),
+            "reader@example.com",
+            now,
+        )
+        .unwrap();
+        let batch = o.db.due_attention_digests(now).unwrap().remove(0);
+        o.db.attention_digest_failed(&batch.id, "550 <mailbox> unavailable", None, now)
+            .unwrap();
+    }
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(
+        page.contains("Last digest failed") && page.contains("550 &lt;mailbox&gt; unavailable")
+    );
+    let (_, _, page) = browser_request(base, "/attention", Some(&reader), None, None);
+    assert!(page.contains("could not be sent: 550 &lt;mailbox&gt; unavailable"));
+
+    // Without JavaScript, deleting asks for confirmation first.
+    let (code, _, page) = state(&reader, "delete", &version, false);
+    assert_eq!(code, 200);
+    assert!(page.contains("Delete “&lt;b&gt;Mornings&lt;/b&gt;”?"));
+    assert_eq!(state(&reader, "delete", &version, true).0, 303);
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(page.contains("No digests yet"));
+
+    // Without SMTP settings, the section says the feature is off.
+    let off = reopen_with_ui(&w, notifications_config(false), UiConfig::new(false)).await;
+    let reader = login_named_browser(&off, "reader", UI_PASSWORD);
+    let (_, _, page) = browser_request(&off, "/account", Some(&reader), None, None);
+    assert!(page.contains("Email digests are not set up on this instance"));
+    assert!(!page.contains("Add a daily digest"));
+}

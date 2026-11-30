@@ -1,0 +1,287 @@
+// SPDX-FileCopyrightText: 2026 Slavi Pantaleev
+// SPDX-License-Identifier: Apache-2.0
+
+//! Self-service digest subscriptions on the Account page. Destinations stay in configuration.
+
+use artidezi_orchestrator::digests::{self, MAX_SUBSCRIPTIONS_PER_USER};
+
+use super::render::{KINDS, NotificationsView, SubscriptionForm};
+use super::*;
+
+/// The longest subscription name, in characters.
+const NAME_LIMIT: usize = 80;
+/// The most projects one subscription may list.
+const PROJECT_LIMIT: usize = 200;
+
+/// Loads what the Notifications section needs. `form` and `error` come from the request.
+pub(super) fn view(
+    o: &artidezi_orchestrator::state::StateAccess,
+    access: &Access,
+    form: Option<SubscriptionForm>,
+    error: Option<String>,
+) -> Result<NotificationsView, ApiError> {
+    let email_enabled = o
+        .config
+        .instance
+        .notifications
+        .as_ref()
+        .is_some_and(|n| n.email.is_some());
+    let mut projects: Vec<String> = o
+        .config
+        .projects
+        .keys()
+        .filter(|project| access.can_read(project))
+        .cloned()
+        .collect();
+    projects.sort();
+    Ok(NotificationsView {
+        email_enabled,
+        address: digests::destination(&o.config, &access.id).map(str::to_owned),
+        subscriptions: o.db.list_attention_subscriptions(Some(&access.id))?,
+        digests: o.db.list_attention_digests(&access.id, 100)?,
+        projects,
+        form,
+        error,
+        confirm_delete: None,
+    })
+}
+
+/// Validates submitted values into settings, or explains what to fix.
+pub(super) fn parse(
+    fields: &[(String, String)],
+    access: &Access,
+    config: &Config,
+) -> (SubscriptionForm, Result<SubscriptionSettings, String>) {
+    let one = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map_or("", |(_, value)| value.as_str())
+    };
+    let all = |name: &str| -> Vec<&str> {
+        fields
+            .iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    };
+    let scope = match one("scope") {
+        "only" => SubscriptionScope::Only,
+        "except" => SubscriptionScope::Except,
+        _ => SubscriptionScope::All,
+    };
+    let mut projects: Vec<String> = Vec::new();
+    for project in all("project") {
+        if !projects.iter().any(|known| known == project) {
+            projects.push(project.to_owned());
+        }
+    }
+    let kinds: Vec<AttentionKind> = KINDS
+        .iter()
+        .filter(|(_, value, ..)| all("kind").contains(value))
+        .map(|(kind, ..)| *kind)
+        .collect();
+    let form = SubscriptionForm {
+        id: Some(one("id").to_owned()).filter(|id| !id.is_empty()),
+        version: one("version").parse().unwrap_or(0),
+        name: one("name").trim().to_owned(),
+        time: one("time").trim().to_owned(),
+        scope,
+        projects: projects.clone(),
+        kinds: kinds.clone(),
+    };
+    let check = || -> Result<SubscriptionSettings, String> {
+        let name = &form.name;
+        if name.is_empty()
+            || name.chars().count() > NAME_LIMIT
+            || name.chars().any(char::is_control)
+        {
+            return Err(format!("Enter a name of 1 to {NAME_LIMIT} characters."));
+        }
+        if one("cadence") != "daily" {
+            return Err("Choose when the digest is sent.".into());
+        }
+        let Some(time) = digests::parse_time(&form.time) else {
+            return Err("Enter a time of day, such as 09:00.".into());
+        };
+        if !["decision", "stuck", "system"]
+            .iter()
+            .any(|value| all("kind").contains(value))
+            || kinds.is_empty()
+        {
+            return Err("Include at least one kind of item.".into());
+        }
+        if kinds.contains(&AttentionKind::System) && !access.is_admin() {
+            return Err("System items are for instance administrators.".into());
+        }
+        let projects = if scope == SubscriptionScope::All {
+            Vec::new()
+        } else {
+            if projects.is_empty() {
+                return Err("Tick at least one project for “Only…” or “All except…”.".into());
+            }
+            if projects.len() > PROJECT_LIMIT {
+                return Err(format!("List at most {PROJECT_LIMIT} projects."));
+            }
+            if projects
+                .iter()
+                .any(|project| !config.projects.contains_key(project) || !access.can_read(project))
+            {
+                return Err("Choose only projects you can read.".into());
+            }
+            projects.clone()
+        };
+        Ok(SubscriptionSettings {
+            name: name.clone(),
+            cadence: DigestCadence::Daily,
+            time: time.strftime("%H:%M").to_string(),
+            scope,
+            projects,
+            kinds: kinds.clone(),
+        })
+    };
+    let settings = check();
+    (form, settings)
+}
+
+const CHANGED: &str =
+    "This subscription changed or was deleted in another window. Reload the page and try again.";
+
+/// Creates or updates a subscription from the add/edit form.
+pub(super) async fn save(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Result<Response, UiError> {
+    let csrf = fields
+        .iter()
+        .find(|(key, _)| key == "csrf")
+        .map_or("", |(_, value)| value.as_str());
+    let session = require_form(&state, &headers, csrf).await?;
+    let prior = session.access.clone();
+    let outcome = with_state(&state.api, move |o| {
+        let access = fresh_db_access(&o.db, &prior)?;
+        let (form, settings) = parse(&fields, &access, &o.config);
+        let settings = match settings {
+            Ok(settings) => settings,
+            Err(error) => return Ok(Err(view(o, &access, Some(form), Some(error))?)),
+        };
+        let now = Timestamp::now();
+        let next = digests::next_run(&settings.time, true, &access.timezone, now);
+        let saved = match &form.id {
+            None => {
+                let next_enabled = (next, Some(access.timezone.as_str()));
+                let created = o.db.create_attention_subscription(
+                    &access.id,
+                    &settings,
+                    next_enabled,
+                    MAX_SUBSCRIPTIONS_PER_USER,
+                    now,
+                )?;
+                if created.is_none() {
+                    let error =
+                        format!("You can have at most {MAX_SUBSCRIPTIONS_PER_USER} subscriptions.");
+                    return Ok(Err(view(o, &access, Some(form), Some(error))?));
+                }
+                true
+            }
+            Some(id) => {
+                let enabled =
+                    o.db.get_attention_subscription(id)?
+                        .filter(|s| s.user_id == access.id)
+                        .is_some_and(|s| s.enabled);
+                let next = next.filter(|_| enabled);
+                o.db.update_attention_subscription(
+                    &access.id,
+                    id,
+                    form.version,
+                    &settings,
+                    (next, Some(access.timezone.as_str())),
+                    now,
+                )?
+            }
+        };
+        if !saved {
+            return Ok(Err(view(o, &access, None, Some(CHANGED.into()))?));
+        }
+        Ok(Ok(()))
+    })
+    .await?;
+    match outcome {
+        Ok(()) => Ok(Redirect::to("/account#notifications").into_response()),
+        Err(view) => {
+            let page = render::account(&session.access, &session, None, None, &view);
+            Ok((StatusCode::BAD_REQUEST, Html(page)).into_response())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct StateForm {
+    csrf: String,
+    id: String,
+    version: i64,
+    action: String,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+/// Pauses, resumes or deletes a subscription.
+pub(super) async fn change_state(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Form(form): Form<StateForm>,
+) -> Result<Response, UiError> {
+    let session = require_form(&state, &headers, &form.csrf).await?;
+    let prior = session.access.clone();
+    let outcome = with_state(&state.api, move |o| {
+        let access = fresh_db_access(&o.db, &prior)?;
+        let now = Timestamp::now();
+        let Some(subscription) =
+            o.db.get_attention_subscription(&form.id)?
+                .filter(|s| s.user_id == access.id)
+        else {
+            return Ok(Err(view(o, &access, None, Some(CHANGED.into()))?));
+        };
+        let changed = match form.action.as_str() {
+            "pause" | "resume" => {
+                let enabled = form.action == "resume";
+                let next = digests::next_run(&subscription.time, enabled, &access.timezone, now);
+                o.db.set_attention_subscription_enabled(
+                    &access.id,
+                    &form.id,
+                    form.version,
+                    enabled,
+                    (next, Some(access.timezone.as_str())),
+                    now,
+                )?
+            }
+            "delete" if form.confirmed => {
+                o.db.delete_attention_subscription(&access.id, &form.id, form.version)?
+            }
+            "delete" => {
+                let mut confirm = view(o, &access, None, None)?;
+                confirm.confirm_delete = Some(subscription.id);
+                return Ok(Err(confirm));
+            }
+            _ => return Err(ApiError::bad_request("Unknown action.")),
+        };
+        if !changed {
+            return Ok(Err(view(o, &access, None, Some(CHANGED.into()))?));
+        }
+        Ok(Ok(()))
+    })
+    .await?;
+    match outcome {
+        Ok(()) => Ok(Redirect::to("/account#notifications").into_response()),
+        Err(view) => {
+            let status = if view.confirm_delete.is_some() {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            };
+            let page = render::account(&session.access, &session, None, None, &view);
+            Ok((status, Html(page)).into_response())
+        }
+    }
+}

@@ -6,6 +6,7 @@ mod access;
 mod assets;
 mod logs;
 mod render;
+mod subscriptions;
 
 use artidezi_contract::time::{SignedDuration, Timestamp};
 use std::collections::{HashMap, VecDeque};
@@ -106,6 +107,11 @@ pub(super) fn router(api: SharedState, config: UiConfig) -> Router {
         .route("/account", get(account))
         .route("/account/password", post(change_password))
         .route("/account/timezone", post(change_timezone))
+        .route("/account/notifications", post(subscriptions::save))
+        .route(
+            "/account/notifications/state",
+            post(subscriptions::change_state),
+        )
         .route("/tasks", get(tasks).post(create_task))
         .route("/tasks/new", get(new_task))
         .route("/tasks/{id}", get(task_detail))
@@ -549,24 +555,64 @@ async fn logout(
     Ok(response)
 }
 
-async fn account(State(state): State<UiState>, headers: HeaderMap) -> Result<Response, UiError> {
+#[derive(Default, Deserialize)]
+struct AccountQuery {
+    /// `new` opens the add form; a subscription ID opens its edit form.
+    #[serde(default)]
+    subscription: String,
+}
+
+async fn account(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Query(query): Query<AccountQuery>,
+) -> Result<Response, UiError> {
     let Some(session) = session(&state, &headers).await? else {
         return Ok(Redirect::to("/login").into_response());
     };
-    Ok(account_html(&session, None, None).into_response())
+    let access = session.access.clone();
+    let view = with_state(&state.api, move |o| {
+        let mut view = subscriptions::view(o, &access, None, None)?;
+        view.form = match query.subscription.as_str() {
+            "" => None,
+            "new" => Some(render::SubscriptionForm::daily()),
+            id => view
+                .subscriptions
+                .iter()
+                .find(|subscription| subscription.id == id)
+                .map(render::SubscriptionForm::of),
+        };
+        Ok(view)
+    })
+    .await?;
+    Ok(Html(render::account(
+        &session.access,
+        &session,
+        None,
+        None,
+        &view,
+    ))
+    .into_response())
 }
 
-fn account_html(
+async fn account_html(
+    state: &UiState,
     session: &Session,
     password_error: Option<&str>,
     timezone_error: Option<&str>,
-) -> Html<String> {
-    Html(render::account(
+) -> Result<Html<String>, UiError> {
+    let access = session.access.clone();
+    let view = with_state(&state.api, move |o| {
+        subscriptions::view(o, &access, None, None)
+    })
+    .await?;
+    Ok(Html(render::account(
         &session.access,
         session,
         password_error,
         timezone_error,
-    ))
+        &view,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -584,10 +630,12 @@ async fn change_timezone(
     let timezone = form.timezone.trim().to_owned();
     if timezone.len() > 64 || render::time_zone(&timezone).is_none() {
         let page = account_html(
+            &state,
             &session,
             None,
             Some("Enter a valid IANA time zone, such as Europe/Sofia."),
-        );
+        )
+        .await?;
         return Ok((StatusCode::BAD_REQUEST, page).into_response());
     }
     let id = session.access.id.clone();
@@ -617,18 +665,22 @@ async fn change_password(
     let session = require_form(&state, &headers, &form.csrf).await?;
     if !auth_attempt_allowed(&state, &session.access.id) {
         let page = account_html(
+            &state,
             &session,
             Some("Too many attempts. Try again in a minute."),
             None,
-        );
+        )
+        .await?;
         return Ok((StatusCode::TOO_MANY_REQUESTS, page).into_response());
     }
     if form.new_password != form.confirm_password {
-        let page = account_html(&session, Some("New passwords did not match."), None);
+        let page =
+            account_html(&state, &session, Some("New passwords did not match."), None).await?;
         return Ok((StatusCode::BAD_REQUEST, page).into_response());
     }
     if form.new_password == form.current_password {
-        let page = account_html(&session, Some("Choose a different password."), None);
+        let page =
+            account_html(&state, &session, Some("Choose a different password."), None).await?;
         return Ok((StatusCode::BAD_REQUEST, page).into_response());
     }
     let id = session.access.id.clone();
@@ -660,11 +712,17 @@ async fn change_password(
     let new_hash = match verified {
         Ok(Some(hash)) => hash,
         Ok(None) => {
-            let page = account_html(&session, Some("Current password was incorrect."), None);
+            let page = account_html(
+                &state,
+                &session,
+                Some("Current password was incorrect."),
+                None,
+            )
+            .await?;
             return Ok((StatusCode::UNAUTHORIZED, page).into_response());
         }
         Err(message) => {
-            let page = account_html(&session, Some(message), None);
+            let page = account_html(&state, &session, Some(message), None).await?;
             return Ok((StatusCode::BAD_REQUEST, page).into_response());
         }
     };
@@ -1317,16 +1375,19 @@ async fn attention(
         return Ok(Redirect::to("/login").into_response());
     };
     let user = session.access.id.clone();
-    let (config, tasks, items, snoozes, workers) = with_state(&state.api, move |o| {
-        Ok((
-            o.config.clone(),
-            o.db.list_task_summaries(&TaskFilter::default())?,
-            o.db.list_attention_items()?,
-            o.db.list_attention_snoozes(&user)?,
-            o.db.list_workers()?,
-        ))
-    })
-    .await?;
+    let (config, tasks, items, snoozes, workers, subscriptions, digests) =
+        with_state(&state.api, move |o| {
+            Ok((
+                o.config.clone(),
+                o.db.list_task_summaries(&TaskFilter::default())?,
+                o.db.list_attention_items()?,
+                o.db.list_attention_snoozes(&user)?,
+                o.db.list_workers()?,
+                o.db.list_attention_subscriptions(Some(&user))?,
+                o.db.list_attention_digests(&user, 100)?,
+            ))
+        })
+        .await?;
     let access = &session.access;
     let now = Timestamp::now();
     let tasks: Vec<_> = tasks
@@ -1368,8 +1429,9 @@ async fn attention(
         workers_total: configured.len(),
     };
     let tab = attention_tab(&query.tab, access);
+    let note = render::attention_note(&session, &subscriptions, &digests);
     Ok(Html(render::attention(
-        &session, &items, &snoozes, &summary, tab, now,
+        &session, &items, &snoozes, &summary, tab, &note, now,
     ))
     .into_response())
 }

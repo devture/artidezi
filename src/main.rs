@@ -442,11 +442,38 @@ fn serve(
                 .map_err(anyhow::Error::msg)?;
         }
     }
+    let email = orchestrator
+        .config
+        .instance
+        .notifications
+        .as_ref()
+        .and_then(|notifications| notifications.email.as_ref());
+    let mailer: Option<std::sync::Arc<dyn artidezi_orchestrator::digests::Mailer>> = match email {
+        Some(_) if ui.is_none() => {
+            tracing::warn!(
+                "attention digests need --ui-enabled: accounts and subscriptions live in the UI"
+            );
+            None
+        }
+        Some(email) => {
+            let password = email
+                .smtp
+                .password_ref
+                .as_deref()
+                .map(|name| secrets.get(name).context("SMTP password"))
+                .transpose()?;
+            Some(std::sync::Arc::new(
+                artidezi_orchestrator::digests::smtp::SmtpMailer::new(email, password)?,
+            ))
+        }
+        None => None,
+    };
     let server_config = artidezi_server::ServerConfig {
         listen,
         lease_ttl: Duration::from_secs(lease_ttl_seconds),
         tick_interval: Duration::from_secs(tick_seconds),
         ui,
+        mailer,
     };
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(artidezi_server::serve(orchestrator, tokens, server_config))?;

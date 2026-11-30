@@ -77,39 +77,11 @@ pub(in super::super) fn count(
         .count()
 }
 
-fn pill(item: &AttentionItem) -> &'static str {
-    match (item.kind, item.reason.as_str()) {
-        (AttentionKind::Decision, "question") => "Answer needed",
-        (AttentionKind::Decision, "review_needed") => "Review needed",
-        (AttentionKind::Decision, "merge_needed") => "Merge needed",
-        (AttentionKind::Decision, "delivery_stopped") => "Retry or close",
-        (AttentionKind::Decision, "intake") => "Check configuration",
-        (AttentionKind::Decision, "unclassified") => "Check the hold",
-        (AttentionKind::Decision, "failed_checks") => "Checks failed",
-        (AttentionKind::Decision, "budget" | "failed_run" | "blocker") => "Resume or close",
-        (AttentionKind::Decision, _) => "Decision needed",
-        (AttentionKind::Stuck, "delivery_retry") => "Retrying delivery",
-        (AttentionKind::Stuck, "failed_checks") => "Checks failing",
-        (AttentionKind::Stuck, "run_retry") => "Run failed, retrying",
-        (AttentionKind::Stuck, "blocker") => "Waiting on a blocker",
-        (AttentionKind::Stuck, "target_conflict") => "Waiting for rebase",
-        (AttentionKind::Stuck, "waiting_for_ci") => "Waiting for CI",
-        (AttentionKind::Stuck, "automatic_merge") => "Waiting to merge",
-        (AttentionKind::Stuck, _) => "Waiting to retry",
-        (AttentionKind::System, "no_worker") => "No worker available",
-        _ => "Needs attention",
-    }
-}
-
 /// How long an item has been open, in words.
 pub(in super::super) fn waiting(opened: Timestamp, now: Timestamp) -> String {
-    let seconds = (now - opened).as_secs().max(0);
-    let plural = |n: i64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
-    match seconds {
-        0..3_600 => format!("waiting {}", plural((seconds / 60).max(1), "minute")),
-        3_600..86_400 => format!("waiting {}", plural(seconds / 3_600, "hour")),
+    match (now - opened).as_secs() {
         86_400..172_800 => "since yesterday".to_owned(),
-        _ => format!("waiting {}", plural(seconds / 86_400, "day")),
+        _ => format!("waiting {}", attention_age(opened, now)),
     }
 }
 
@@ -126,22 +98,7 @@ fn absolute(at: Timestamp, timezone: &str) -> (String, String) {
 }
 
 fn link(item: &AttentionItem) -> String {
-    let details = &item.details;
-    if let Some(number) = details.task_number {
-        return format!("/tasks/{number}");
-    }
-    if let (Some(source), Some(project)) = (&details.source_id, &item.project) {
-        return format!(
-            "{}#source-{}",
-            incoming_url(&TaskQuery {
-                project: project.clone(),
-                q: details.label.clone(),
-                ..Default::default()
-            }),
-            url(source)
-        );
-    }
-    "/workers".to_owned()
+    item.page_path()
 }
 
 fn hidden_fields(token: &Session, item: &AttentionItem, tab: &str) -> String {
@@ -219,7 +176,7 @@ fn row(
         e(&link(item)),
         e(&item.details.label),
         item.kind.as_str(),
-        pill(item),
+        item.needed(),
         item.opened_at.to_rfc3339(),
         e(&opened),
         e(&opened_title),
@@ -278,11 +235,13 @@ pub(in super::super) fn attention(
     snoozes: &[AttentionSnooze],
     activity: &AttentionSummary,
     tab: &str,
+    digest_note: &str,
     now: Timestamp,
 ) -> String {
     let mut body = String::from(
         r#"<p class="muted attention-intro">What needs a person across your projects. Problems that are still recovering by themselves appear only after their grace period. A snooze ends early when the item changes.</p>"#,
     );
+    body.push_str(digest_note);
     body.push_str(r#"<section class="task-board attention-board">"#);
     body.push_str(&summary(activity, token, now));
     let visible: Vec<_> = items

@@ -38,12 +38,26 @@ use axum::routing::{get, post};
 /// Artifact uploads stream to disk and have their own limits; every other route takes JSON.
 const MAX_JSON_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
     pub lease_ttl: Duration,
     pub tick_interval: Duration,
     pub ui: Option<ui::UiConfig>,
+    /// Sends attention digests; absent when email is not configured or the UI is off.
+    pub mailer: Option<Arc<dyn artidezi_orchestrator::digests::Mailer>>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("listen", &self.listen)
+            .field("lease_ttl", &self.lease_ttl)
+            .field("tick_interval", &self.tick_interval)
+            .field("ui", &self.ui)
+            .field("mailer", &self.mailer.is_some())
+            .finish()
+    }
 }
 
 impl Default for ServerConfig {
@@ -53,6 +67,7 @@ impl Default for ServerConfig {
             lease_ttl: Duration::from_secs(120),
             tick_interval: Duration::from_secs(30),
             ui: None,
+            mailer: None,
         }
     }
 }
@@ -319,6 +334,38 @@ pub fn router_with_ui(state: SharedState, ui: Option<ui::UiConfig>) -> Router {
     }
 }
 
+/// How often due digests are scheduled and attempted.
+const DIGEST_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Schedules and sends attention digests. Runs beside the maintenance tick, not inside the
+/// serialized controller operation, and regardless of the automatic-work pause. It reads only the
+/// database; the mail server is contacted without holding the database lock.
+async fn deliver_digests(
+    state: SharedState,
+    mailer: Arc<dyn artidezi_orchestrator::digests::Mailer>,
+) {
+    let mut interval = tokio::time::interval(DIGEST_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let mailer = mailer.clone();
+        let result = with_state(&state, move |o| {
+            use artidezi_orchestrator::digests;
+            let now = Timestamp::now();
+            digests::schedule(&o.db, &o.config, now)?;
+            Ok(digests::deliver(&o.db, &o.config, mailer.as_ref(), now)?)
+        })
+        .await;
+        match result {
+            Ok(report) if report != Default::default() => {
+                tracing::info!(?report, "attention digests")
+            }
+            Ok(_) => {}
+            Err(error) => tracing::error!(%error.message, "attention digests failed"),
+        }
+    }
+}
+
 /// Binds, serves and runs the maintenance loop until shutdown.
 pub async fn serve(
     orchestrator: Orchestrator,
@@ -366,6 +413,10 @@ pub async fn serve(
             }
         }
     });
+
+    if let Some(mailer) = config.mailer {
+        tokio::spawn(deliver_digests(state.clone(), mailer));
+    }
 
     // `docker stop` and systemd send SIGTERM, which PID 1 in a container ignores unless handled.
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
