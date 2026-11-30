@@ -22,6 +22,28 @@ pub(in super::super) struct NotificationsView {
     pub confirm_delete: Option<String>,
 }
 
+impl NotificationsView {
+    /// Why digests are not sent to this account now, if they are not.
+    pub fn unavailable(&self) -> Option<&'static str> {
+        unavailable(self.email_enabled, self.address.is_some())
+    }
+}
+
+/// Why digests are not sent to an account, given whether email is configured on the instance and
+/// whether the account has an address.
+pub(in super::super) fn unavailable(
+    email_enabled: bool,
+    has_address: bool,
+) -> Option<&'static str> {
+    if !email_enabled {
+        Some("email is not set up on this instance")
+    } else if !has_address {
+        Some("your account has no email address")
+    } else {
+        None
+    }
+}
+
 /// The add/edit form's values, as submitted or loaded.
 #[derive(Clone, Debug)]
 pub(in super::super) struct SubscriptionForm {
@@ -128,6 +150,7 @@ fn scope_chip(subscription: &AttentionSubscription) -> String {
 fn status_line(
     subscription: &AttentionSubscription,
     latest: Option<&DigestBatch>,
+    unavailable: Option<&str>,
     timezone: &str,
 ) -> String {
     let mut parts = Vec::new();
@@ -173,6 +196,8 @@ fn status_line(
     }
     if !subscription.enabled {
         parts.push("Paused".into());
+    } else if let Some(reason) = unavailable {
+        parts.push(format!("Digests are not sent: {reason}"));
     } else if let Some(next) = subscription.next_run_at {
         parts.push(format!(
             r#"Next <time datetime="{}">{}</time>"#,
@@ -212,21 +237,26 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
         ("resume", "Resume", "play")
     };
     format!(
-        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span><span class="chip">{}</span><span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
+        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span><span class="chip">{}</span><span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
         if subscription.enabled { "" } else { " paused" },
         e(&subscription.id),
         e(&subscription.name),
         if subscription.enabled {
             String::new()
         } else {
-            r#" <span class="badge">Paused</span>"#.to_owned()
+            r#" <span class="badge paused">Paused</span>"#.to_owned()
         },
         icon("clock"),
         schedule_chip(subscription),
         kinds_chip(&subscription.kinds),
         icon("project"),
         scope_chip(subscription),
-        status_line(subscription, latest, &token.access.timezone),
+        status_line(
+            subscription,
+            latest,
+            view.unavailable(),
+            &token.access.timezone
+        ),
         url(&subscription.id),
         icon("edit"),
         icon(toggle_icon),
@@ -240,7 +270,7 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
         .as_deref()
         .map(|message| {
             format!(
-                r#"<div class="form-error" role="alert">{}</div>"#,
+                r#"<div class="form-error" role="alert" tabindex="-1" data-focus>{}</div>"#,
                 e(message)
             )
         })
@@ -299,7 +329,7 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
         .unwrap();
     }
     format!(
-        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required><fieldset><legend>When</legend><div class="when-row"><input type="hidden" name="cadence" value="daily"><span class="when-cadence">Daily</span><label class="when-at" for="subscription-time">at</label><input id="subscription-time" type="time" name="time" value="{}" required></div><p class="field-help">In your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><div class="form-actions"><a class="button ghost" href="/account#notifications">Cancel</a><button class="button soft" type="submit">{}Save subscription</button></div></form>"##,
+        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required><fieldset><legend>When</legend><div class="when-row"><input type="hidden" name="cadence" value="daily"><span class="when-cadence">Daily</span><label class="when-at" for="subscription-time">at</label><input id="subscription-time" type="time" name="time" value="{}" required></div><p class="field-help">In your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a><button class="button primary" type="submit">{}Save subscription</button></div></form>"##,
         csrf(token),
         e(form.id.as_deref().unwrap_or("")),
         form.version,
@@ -320,7 +350,7 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
 
 fn confirm_delete(token: &Session, subscription: &AttentionSubscription) -> String {
     format!(
-        r#"<div class="task-attention" role="alert"><h2>Delete “{}”?</h2><p>Its delivery history goes with it.</p><form method="post" action="/account/notifications/state">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><input type="hidden" name="confirmed" value="true"><button class="button danger" type="submit" name="action" value="delete">Delete subscription</button> <a class="button ghost" href="/account#notifications">Cancel</a></form></div>"#,
+        r#"<div class="task-attention" id="delete-subscription" role="alert"><h2 tabindex="-1" data-focus>Delete “{}”?</h2><p>Its delivery history goes with it.</p><form method="post" action="/account/notifications/state#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><input type="hidden" name="confirmed" value="true"><button class="button danger" type="submit" name="action" value="delete">Delete subscription</button> <a class="button secondary" href="/account#notifications">Cancel</a></form></div>"#,
         e(&subscription.name),
         csrf(token),
         e(&subscription.id),
@@ -383,9 +413,10 @@ pub(in super::super) fn section(token: &Session, view: &NotificationsView) -> St
     if let Some(values) = &view.form {
         body.push_str(&form(token, view, values));
     } else if let Some(error) = &view.error {
+        // Takes the form's place and ID, so forms that post here land on it without JavaScript.
         write!(
             body,
-            r#"<div class="form-error" role="alert">{}</div>"#,
+            r#"<div class="form-error" id="subscription-form" role="alert" tabindex="-1" data-focus>{}</div>"#,
             e(error)
         )
         .unwrap();
@@ -399,10 +430,17 @@ pub(in super::super) fn attention_note(
     token: &Session,
     subscriptions: &[AttentionSubscription],
     digests: &[DigestBatch],
+    unavailable: Option<&str>,
 ) -> String {
     let active: Vec<_> = subscriptions.iter().filter(|s| s.enabled).collect();
     if active.is_empty() {
         return String::new();
+    }
+    if let Some(reason) = unavailable {
+        return format!(
+            r##"<p class="digest-note failing" role="status">{}Digests are not sent: {reason}. <a class="text-link" href="/account#notifications">Notifications</a></p>"##,
+            icon("alert"),
+        );
     }
     let failing = active.iter().find(|subscription| {
         digests

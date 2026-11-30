@@ -14,7 +14,9 @@ pub(super) use attention::{AttentionSummary, SNOOZES, TABS, attention};
 
 #[path = "notifications.rs"]
 mod notifications;
-pub(super) use notifications::{KINDS, NotificationsView, SubscriptionForm, attention_note};
+pub(super) use notifications::{
+    KINDS, NotificationsView, SubscriptionForm, attention_note, unavailable as digests_unavailable,
+};
 
 #[path = "diff.rs"]
 mod diff;

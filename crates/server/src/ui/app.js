@@ -76,6 +76,9 @@ function updateWaitingTimes() {
 updateWaitingTimes();
 setInterval(updateWaitingTimes, 60_000);
 
+// A page answering a form with a problem focuses it: the error or the confirmation to answer.
+document.querySelector('[data-focus]')?.focus();
+
 const passwordToggle = document.querySelector('.password-toggle');
 passwordToggle?.addEventListener('click', () => {
   const input = document.querySelector('#password');

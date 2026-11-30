@@ -109,7 +109,8 @@ stays in later digests only alongside something new, never as a reminder on its 
 Items appear in digests on the same terms as on the page: after their grace period, only for
 projects you can read when the digest is sent, and never while you have them snoozed. A message
 lists at most a configured number of items (50 by default) and ends with "N more on the Attention
-page"; items left out count as new next time and come first.
+page"; items left out count as new next time and come first, items never sent before ahead of
+items that changed since.
 
 The subject counts what is open, for example "2 decisions needed, 1 stuck · ArtiDezi production".
 Each line says what is needed, links to the item, quotes its title and gives its age. Titles come
@@ -125,7 +126,9 @@ digests.
 ### Delivery status
 
 Each subscription's card shows its last run (when it was sent and how many items were new, or that
-nothing was new), its next run and the last delivery error. The **Attention** page notes when your
-last digest could not be sent. ArtiDezi retries a failed delivery a few times over about an hour and
+nothing was new), its next run and the last delivery error. Paused subscriptions are marked
+**Paused**. When digests cannot be sent at all, because email is not configured or your account has
+no address, cards and the **Attention** page say "Digests are not sent" instead of a next run. The
+**Attention** page also notes when your last digest could not be sent. ArtiDezi retries a failed delivery a few times over about an hour and
 a half, then gives up until the next scheduled run; a refusal by the mail server, such as an unknown
 recipient, is not retried. Failures are never reported by email.

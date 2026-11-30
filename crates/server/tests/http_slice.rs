@@ -3362,7 +3362,10 @@ async fn attention_page_filters_by_grants_and_snoozes_per_user() {
     assert!(page.contains(&format!(
         "<a class=\"text-link attention-link\" href=\"/tasks/{role_number}\">Task #{role_number}</a>"
     )));
-    assert!(page.contains("Decision needed"));
+    assert!(
+        page.contains(r#"<span class="status attention-pill decision">Decision needed</span>"#)
+    );
+    assert!(page.contains(r#"data-waiting-time>waiting "#));
     assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt; Upgrade the role"));
     assert!(!page.contains("<script>alert(1)"));
     assert!(!page.contains("Hidden decision"));
@@ -3596,6 +3599,11 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
         let (code, _, page) = save(&reader, &fields);
         assert_eq!(code, 400, "{message}");
         assert!(page.contains(message), "{message}: {page}");
+        // The page lands on the form and its error is focused.
+        assert!(page.contains(r#"action="/account/notifications#subscription-form""#));
+        assert!(page.contains(&format!(
+            r#"<div class="form-error" role="alert" tabindex="-1" data-focus>{message}"#
+        )));
         // The form keeps what was entered, escaped.
         assert!(page.contains("&lt;b&gt;Mornings&lt;/b&gt;") || message.contains("name"));
     }
@@ -3668,10 +3676,15 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
     let (code, _, _) = state(&reader, "pause", &version, false);
     assert_eq!(code, 303);
     let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
-    assert!(page.contains(r#"<span class="badge">Paused</span>"#) && page.contains("Resume"));
+    assert!(
+        page.contains(r#"<span class="badge paused">Paused</span>"#) && page.contains("Resume")
+    );
     let (code, _, page) = state(&reader, "resume", &version, false);
     assert_eq!(code, 409);
     assert!(page.contains("changed or was deleted in another window"));
+    assert!(page.contains(
+        r#"<div class="form-error" id="subscription-form" role="alert" tabindex="-1" data-focus>"#
+    ));
     let version = (subscription.version + 1).to_string();
     assert_eq!(state(&reader, "resume", &version, false).0, 303);
     let version = (subscription.version + 2).to_string();
@@ -3706,10 +3719,53 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
     // Without JavaScript, deleting asks for confirmation first.
     let (code, _, page) = state(&reader, "delete", &version, false);
     assert_eq!(code, 200);
-    assert!(page.contains("Delete “&lt;b&gt;Mornings&lt;/b&gt;”?"));
+    assert!(page.contains(
+        r#"id="delete-subscription" role="alert"><h2 tabindex="-1" data-focus>Delete “&lt;b&gt;Mornings&lt;/b&gt;”?"#
+    ));
+    assert!(page.contains(r#"action="/account/notifications/state#delete-subscription""#));
     assert_eq!(state(&reader, "delete", &version, true).0, 303);
     let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
     assert!(page.contains("No digests yet"));
+
+    // A subscription that cannot be delivered says so instead of a next run, on both pages.
+    {
+        use artidezi_store::model::{
+            AttentionKind, DigestCadence, SubscriptionScope, SubscriptionSettings,
+        };
+        let o = w.state.orchestrator.lock().unwrap();
+        let mut settings = SubscriptionSettings {
+            name: "Evenings".into(),
+            cadence: DigestCadence::Daily,
+            time: "18:00".into(),
+            scope: SubscriptionScope::All,
+            projects: vec![],
+            kinds: vec![AttentionKind::Decision],
+        };
+        let next =
+            Some(Timestamp::now() + artidezi_contract::time::SignedDuration::from_secs(3_600));
+        o.db.create_attention_subscription(
+            "reader",
+            &settings,
+            (next, Some("UTC")),
+            20,
+            Timestamp::now(),
+        )
+        .unwrap();
+        settings.name = "Owner".into();
+        o.db.create_attention_subscription(
+            "owner",
+            &settings,
+            (next, Some("UTC")),
+            20,
+            Timestamp::now(),
+        )
+        .unwrap();
+    }
+    let (_, _, page) = browser_request(base, "/account", Some(&owner), None, None);
+    assert!(page.contains("Digests are not sent: your account has no email address"));
+    assert!(!page.contains("Next <time"));
+    let (_, _, page) = browser_request(base, "/attention", Some(&owner), None, None);
+    assert!(page.contains("Digests are not sent: your account has no email address."));
 
     // Without SMTP settings, the section says the feature is off.
     let off = reopen_with_ui(&w, notifications_config(false), UiConfig::new(false)).await;
@@ -3717,4 +3773,8 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
     let (_, _, page) = browser_request(&off, "/account", Some(&reader), None, None);
     assert!(page.contains("Email digests are not set up on this instance"));
     assert!(!page.contains("Add a daily digest"));
+    assert!(page.contains("Digests are not sent: email is not set up on this instance"));
+    assert!(!page.contains("Next <time"));
+    let (_, _, page) = browser_request(&off, "/attention", Some(&reader), None, None);
+    assert!(page.contains("Digests are not sent: email is not set up on this instance."));
 }

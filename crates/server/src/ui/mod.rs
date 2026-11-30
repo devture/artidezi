@@ -1399,6 +1399,14 @@ async fn attention(
         .filter(|item| render::attention_visible(access, item))
         .collect();
     let in_state = |state: TaskState| tasks.iter().filter(|task| task.state == state).count();
+    let unavailable = render::digests_unavailable(
+        config
+            .instance
+            .notifications
+            .as_ref()
+            .is_some_and(|n| n.email.is_some()),
+        artidezi_orchestrator::digests::destination(&config, &access.id).is_some(),
+    );
     let config = visible_config(config, access, false);
     let ttl = state.api.lease_ttl.as_secs() as i64;
     let configured: Vec<(&String, &String)> = config
@@ -1429,7 +1437,7 @@ async fn attention(
         workers_total: configured.len(),
     };
     let tab = attention_tab(&query.tab, access);
-    let note = render::attention_note(&session, &subscriptions, &digests);
+    let note = render::attention_note(&session, &subscriptions, &digests, unavailable);
     Ok(Html(render::attention(
         &session, &items, &snoozes, &summary, tab, &note, now,
     ))

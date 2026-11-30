@@ -639,8 +639,9 @@ textarea.auto-grow { overflow-y: hidden; }
 .subscriptions-empty h3 { font-size: 1.125rem; margin: 0 0 6px; }
 .subscription-list { display: flex; flex-direction: column; gap: 12px; }
 .subscription-card { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 10px; background: #fbfcfc; }
-.subscription-card.paused { background: #f7f8fa; }
-.subscription-card.paused h3, .subscription-card.paused .chip-list { opacity: .7; }
+.subscription-card.paused { background: #eef1f4; border-style: dashed; border-color: #b9c5ce; }
+.subscription-card.paused .chip { background: #fff; }
+.subscription-card .badge.paused { background: #fff0c2; color: #765500; }
 .subscription-main { min-width: 0; flex: 1; }
 .subscription-main h3 { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; font-size: 1.125rem; overflow-wrap: anywhere; }
 .chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
