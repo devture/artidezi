@@ -55,6 +55,31 @@ impl Orchestrator {
             .any(|e| e.kind == "publication.workflow_authorized"))
     }
 
+    /// Whether automation still merges the task's open adaptations without a person: the task and
+    /// the current configuration authorize it, no adaptation was closed, and no open adaptation's
+    /// merge was refused or ran out of tries at its recorded head. Reads only stored state.
+    pub(crate) fn adaptation_merge_continues(&self, task: &Task) -> Result<bool> {
+        let Ok(policy) = serde_json::from_str::<ResolvedProjectPolicy>(&task.policy_snapshot)
+        else {
+            return Ok(false);
+        };
+        if !self.adaptation_merge_authorized(task, &policy)? {
+            return Ok(false);
+        }
+        let limits = self.delivery_retries(task);
+        let events = self.db.list_events(&task.id)?;
+        // A closed adaptation stops the automatic merge of the others, as in the reconcile pass.
+        Ok(self
+            .db
+            .list_merge_requests(&task.id)?
+            .iter()
+            .all(|mr| match mr.state {
+                MergeRequestState::Open => !adaptation_merge_tries(&events, mr).stopped(limits.max),
+                MergeRequestState::Merged => true,
+                MergeRequestState::Closed => false,
+            }))
+    }
+
     /// Whether the source, the configuration and every review still allow an adaptation merge.
     /// Rechecked before each merge, since an earlier one can make the updater move the source.
     fn adaptation_merge_gates_hold(
@@ -143,7 +168,7 @@ impl Orchestrator {
             .filter(|mr| mr.state == MergeRequestState::Open)
         {
             let tries = adaptation_merge_tries(&events, mr);
-            if tries.refused || tries.count > limits.max {
+            if tries.stopped(limits.max) {
                 earlier_tries.clear();
                 earlier_tries.push(None);
                 break;
@@ -268,6 +293,13 @@ struct MergeTries {
     count: u32,
     last: Option<Timestamp>,
     refused: bool,
+}
+
+impl MergeTries {
+    /// A refused merge, or one tried more often than allowed, is left to a person for this head.
+    fn stopped(&self, max: u32) -> bool {
+        self.refused || self.count > max
+    }
 }
 
 /// Earlier automatic merges of this adaptation at its recorded head.

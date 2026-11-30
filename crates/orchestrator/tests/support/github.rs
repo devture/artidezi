@@ -1881,6 +1881,20 @@ fn adaptation_merge_world() -> (World, Fixture) {
     (w, f)
 }
 
+/// The source's attention item after a projection, as kind and reason.
+fn source_attention(w: &mut World) -> Option<(AttentionKind, String)> {
+    w.orchestrator
+        .project_attention_at(Timestamp::now())
+        .unwrap();
+    w.orchestrator
+        .db
+        .list_attention_items()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.subject.starts_with("source:"))
+        .map(|item| (item.kind, item.reason))
+}
+
 fn proposal_merges(f: &Fixture) -> usize {
     f.state
         .lock()
@@ -1920,6 +1934,10 @@ fn adaptation_merges_once_its_checks_pass() {
         TaskState::AwaitingReview
     );
     assert_eq!(proposal_merges(&f), 0);
+    assert_eq!(
+        source_attention(&mut w),
+        Some((AttentionKind::Stuck, "automatic_merge".into()))
+    );
     f.state.lock().unwrap().conclusion = "success".into();
     assert_eq!(w.orchestrator.reconcile_task(&id).unwrap(), TaskState::Done);
     assert_eq!(proposal_merges(&f), 1);
@@ -1959,6 +1977,7 @@ fn adaptation_merge_leaves_failed_objected_moved_revoked_or_refused_adaptations_
         "retargeted",
         "revoked",
         "refused",
+        "workflow",
     ] {
         let (mut w, f) = adaptation_merge_world();
         let id = scan(&mut w).remove(0);
@@ -1999,6 +2018,19 @@ fn adaptation_merge_leaves_failed_objected_moved_revoked_or_refused_adaptations_
                     .adaptation_action = Default::default();
                 reopen(&mut w, &f);
             }
+            // A person had to authorize protected CI path changes, so one also merges them.
+            "workflow" => {
+                w.orchestrator
+                    .db
+                    .record_event(
+                        Some(&id),
+                        None,
+                        "human",
+                        "publication.workflow_authorized",
+                        json!({}),
+                    )
+                    .unwrap();
+            }
             "draft" => f.state.lock().unwrap().draft = true,
             "retargeted" => {
                 f.state.lock().unwrap().proposals.get_mut(&100).unwrap()["base"]["ref"] =
@@ -2026,9 +2058,19 @@ fn adaptation_merge_leaves_failed_objected_moved_revoked_or_refused_adaptations_
             usize::from(reason == "refused"),
             "{reason}"
         );
-        if ["refused", "revoked", "objection"].contains(&reason) {
+        if ["refused", "revoked", "objection", "workflow"].contains(&reason) {
             assert_eq!(task_state(&w, &id), TaskState::AwaitingReview, "{reason}");
         }
+        // Revoked, refused or needing a person's authority, nothing will merge the adaptation: a
+        // person reviews it. Forge state
+        // such as an objection is not stored, so that wait stays with automation.
+        let expected = match reason {
+            "refused" | "revoked" | "workflow" => (AttentionKind::Decision, "review_needed"),
+            "objection" => (AttentionKind::Stuck, "automatic_merge"),
+            _ => continue,
+        };
+        let found = source_attention(&mut w).expect(reason);
+        assert_eq!((found.0, found.1.as_str()), expected, "{reason}");
     }
 }
 

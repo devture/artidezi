@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use artidezi_config::model::{AdaptationAction, AttentionGrace, DeliveryMode};
+use artidezi_config::model::{AttentionGrace, DeliveryMode};
 use artidezi_contract::time::Timestamp;
 use artidezi_store::model::*;
 
@@ -74,25 +74,20 @@ pub fn classify_hold(hold: &Hold) -> Option<Classification> {
     }
 }
 
-fn adaptations_merge_automatically(task: &Task) -> bool {
-    serde_json::from_str::<serde_json::Value>(&task.policy_snapshot)
-        .ok()
-        .and_then(|policy| {
-            let action = policy
-                .get("source_pull_request")?
-                .get("adaptation_action")?
-                .clone();
-            serde_json::from_value::<AdaptationAction>(action).ok()
-        })
-        == Some(AdaptationAction::Merge)
+/// Stored facts about a source's latest task that its classification needs.
+pub trait SourceFacts {
+    /// Whether a done assessment delivered the change itself (a merge of the source or of an
+    /// adaptation).
+    fn delivered(&self, task: &Task) -> Result<bool>;
+    /// Whether automation still merges the task's published adaptations without a person.
+    fn adaptations_merge_automatically(&self, task: &Task) -> Result<bool>;
 }
 
-/// Classifies a tracked source by its hold, conflict and latest task. `delivered` tells whether a
-/// done assessment delivered the change itself (a merge of the source or of an adaptation).
+/// Classifies a tracked source by its hold, conflict and latest task.
 pub fn classify_source(
     source: &TrackedPullRequest,
     task: Option<&Task>,
-    delivered: &mut dyn FnMut(&Task) -> Result<bool>,
+    facts: &dyn SourceFacts,
 ) -> Result<Option<Classification>> {
     if source.operator_paused() || source.closed {
         return Ok(None);
@@ -107,22 +102,25 @@ pub fn classify_source(
         return Ok(None);
     };
     let since = task.updated_at;
+    // A dry run published nothing, so its source's review and merge stay with people as usual.
+    let dry_run = task.delivery_mode == DeliveryMode::Shadow;
     Ok(match task.state {
         TaskState::NeedsHuman => decision("needs_human", since),
         TaskState::WaitingForCi => stuck("waiting_for_ci", since),
         TaskState::WaitingToRetry => stuck("waiting_to_retry", since),
-        TaskState::AwaitingReview if adaptations_merge_automatically(task) => {
+        TaskState::AwaitingReview if dry_run => None,
+        TaskState::AwaitingReview if facts.adaptations_merge_automatically(task)? => {
             stuck("automatic_merge", since)
         }
         TaskState::AwaitingReview => decision("review_needed", since),
         // A retry's run continues the episode that its hold started.
         TaskState::Working => {
             let used = &source.reevaluations;
-            (used.failed + used.target_change + used.retry_later > 0)
+            (used.failed + used.target_change + used.retry_later + used.retry_later_slow > 0)
                 .then(|| Classification::new(AttentionKind::Stuck, "retrying", task.created_at))
         }
         // The assessment is finished, but the source still waits for a person to merge it.
-        TaskState::Done if !delivered(task)? => decision("merge_needed", since),
+        TaskState::Done if !dry_run && !facts.delivered(task)? => decision("merge_needed", since),
         TaskState::Done | TaskState::Closed => None,
     })
 }
@@ -206,6 +204,21 @@ fn first_line(text: &str) -> String {
     line.trim().chars().take(200).collect()
 }
 
+impl SourceFacts for Orchestrator {
+    fn delivered(&self, task: &Task) -> Result<bool> {
+        Ok(self.db.task_has_event(&task.id, SOURCE_MERGE_EVENTS)?
+            || self
+                .db
+                .list_merge_requests(&task.id)?
+                .iter()
+                .any(|mr| mr.state == MergeRequestState::Merged))
+    }
+
+    fn adaptations_merge_automatically(&self, task: &Task) -> Result<bool> {
+        self.adaptation_merge_continues(task)
+    }
+}
+
 impl Orchestrator {
     /// Recomputes the attention items from stored state. Reads only the database.
     pub fn project_attention_at(&mut self, now: Timestamp) -> Result<()> {
@@ -234,17 +247,9 @@ impl Orchestrator {
             });
         };
 
-        let db = self.db.clone();
-        let mut delivered = |task: &Task| -> Result<bool> {
-            Ok(db.task_has_event(&task.id, SOURCE_MERGE_EVENTS)?
-                || db
-                    .list_merge_requests(&task.id)?
-                    .iter()
-                    .any(|mr| mr.state == MergeRequestState::Merged))
-        };
         for source in self.db.list_pull_request_sources(None)? {
             let task = source.last_task_id.as_ref().and_then(|id| tasks.get(id));
-            let Some(found) = classify_source(&source, task, &mut delivered)? else {
+            let Some(found) = classify_source(&source, task, &*self)? else {
                 continue;
             };
             let details = AttentionDetails {
@@ -369,14 +374,37 @@ mod tests {
         }
     }
 
+    struct Facts {
+        delivered: bool,
+        merges: bool,
+    }
+
+    impl SourceFacts for Facts {
+        fn delivered(&self, _: &Task) -> Result<bool> {
+            Ok(self.delivered)
+        }
+        fn adaptations_merge_automatically(&self, _: &Task) -> Result<bool> {
+            Ok(self.merges)
+        }
+    }
+
+    fn classify_with(
+        source: &TrackedPullRequest,
+        task: Option<&Task>,
+        delivered: bool,
+        merges: bool,
+    ) -> Option<(AttentionKind, &'static str)> {
+        classify_source(source, task, &Facts { delivered, merges })
+            .unwrap()
+            .map(|found| (found.kind, found.reason))
+    }
+
     fn classify(
         source: &TrackedPullRequest,
         task: Option<&Task>,
         delivered: bool,
     ) -> Option<(AttentionKind, &'static str)> {
-        classify_source(source, task, &mut |_| Ok(delivered))
-            .unwrap()
-            .map(|found| (found.kind, found.reason))
+        classify_with(source, task, delivered, false)
     }
 
     #[test]
@@ -401,10 +429,7 @@ mod tests {
             held.hold = Some(hold(reason));
             assert_eq!(classify(&held, Some(&task), false), expected, "{reason:?}");
         }
-        assert_eq!(
-            classify_source(&held, Some(&task), &mut |_| Ok(false)).unwrap(),
-            None
-        );
+        assert_eq!(classify(&held, Some(&task), false), None);
 
         // needs_human with a failed-checks hold recovers by itself: a wait, not a decision.
         let mut checks = hold(HoldReason::FailedChecks);
@@ -426,7 +451,11 @@ mod tests {
         let mut blocker = hold(HoldReason::TemporaryBlocker);
         blocker.retry = Some(EvaluationRetry::RetryLaterSlow);
         held.hold = Some(blocker);
-        let found = classify_source(&held, Some(&task), &mut |_| Ok(false))
+        let facts = Facts {
+            delivered: false,
+            merges: false,
+        };
+        let found = classify_source(&held, Some(&task), &facts)
             .unwrap()
             .unwrap();
         assert_eq!((found.kind, found.reason), (Stuck, "blocker"));
@@ -442,14 +471,15 @@ mod tests {
             classify(&open, Some(&review), false),
             Some((Decision, "review_needed"))
         );
-        // Adaptations that merge automatically once their checks pass are a wait.
-        let automatic = task(
-            TaskState::AwaitingReview,
-            serde_json::json!({"source_pull_request": {"adaptation_action": "merge"}}),
+        // Adaptations that still merge automatically once their checks pass are a wait; once the
+        // configuration or a refusal stopped that, a person reviews them.
+        assert_eq!(
+            classify_with(&open, Some(&review), false, true),
+            Some((Stuck, "automatic_merge"))
         );
         assert_eq!(
-            classify(&open, Some(&automatic), false),
-            Some((Stuck, "automatic_merge"))
+            classify_with(&open, Some(&review), false, false),
+            Some((Decision, "review_needed"))
         );
 
         // A finished comment-only assessment whose source still waits for a person to merge it.
@@ -476,14 +506,22 @@ mod tests {
         }
         assert_eq!(classify(&open, None, false), None);
 
-        // A retry's run keeps the episode open.
-        let mut retrying = open.clone();
-        retrying.reevaluations.failed = 1;
+        // A retry's run keeps the episode open, slow retries included.
         let working = task(TaskState::Working, serde_json::json!({}));
-        assert_eq!(
-            classify(&retrying, Some(&working), false),
-            Some((Stuck, "retrying"))
-        );
+        for retry in [
+            EvaluationRetry::Failed,
+            EvaluationRetry::TargetChange,
+            EvaluationRetry::RetryLater,
+            EvaluationRetry::RetryLaterSlow,
+        ] {
+            let mut retrying = open.clone();
+            retrying.reevaluations.count(retry);
+            assert_eq!(
+                classify(&retrying, Some(&working), false),
+                Some((Stuck, "retrying")),
+                "{retry:?}"
+            );
+        }
 
         let mut conflict = open.clone();
         conflict.target_conflict = Some(TargetConflict {
@@ -494,6 +532,39 @@ mod tests {
         assert_eq!(
             classify(&conflict, None, false),
             Some((Stuck, "target_conflict"))
+        );
+    }
+
+    #[test]
+    fn dry_runs_leave_review_and_merge_to_people_but_report_other_problems() {
+        use AttentionKind::*;
+        let open = source();
+        let shadow = |state| {
+            let mut task = task(state, serde_json::json!({}));
+            task.delivery_mode = DeliveryMode::Shadow;
+            task
+        };
+        // ArtiDezi published nothing, so people handle the source PR as usual.
+        assert_eq!(classify(&open, Some(&shadow(TaskState::Done)), false), None);
+        assert_eq!(
+            classify_with(
+                &open,
+                Some(&shadow(TaskState::AwaitingReview)),
+                false,
+                false
+            ),
+            None
+        );
+        // A question or a failed run held for a person still needs one.
+        assert_eq!(
+            classify(&open, Some(&shadow(TaskState::NeedsHuman)), false),
+            Some((Decision, "needs_human"))
+        );
+        let mut held = open.clone();
+        held.hold = Some(hold(HoldReason::FailedRun));
+        assert_eq!(
+            classify(&held, Some(&shadow(TaskState::NeedsHuman)), false),
+            Some((Decision, "failed_run"))
         );
     }
 

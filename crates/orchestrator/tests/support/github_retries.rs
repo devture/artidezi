@@ -459,6 +459,11 @@ fn a_temporary_or_interrupted_adaptation_merge_is_tried_again() {
     assert_eq!(proposal_merges(&f), 2);
     assert_eq!(source(&w).hold, None);
     assert!(source(&w).status.contains("did not complete"));
+    // Out of tries, the adaptation is left to a person.
+    assert_eq!(
+        source_attention(&mut w),
+        Some((AttentionKind::Decision, "review_needed".into()))
+    );
 }
 
 #[test]
@@ -827,6 +832,10 @@ fn a_delivery_hold_of_an_adaptation_merge_ends_with_the_source_or_the_permission
                 .adaptation_action = Default::default();
             reopen(&mut w, &f);
             w.orchestrator.reconcile_task(&id).unwrap();
+            assert_eq!(
+                source_attention(&mut w),
+                Some((AttentionKind::Decision, "review_needed".into()))
+            );
         }
         assert_eq!(source(&w).hold, None, "{end}");
     }

@@ -1343,3 +1343,42 @@ fn an_older_run_that_moved_its_commits_stays_with_a_person() {
         assert_eq!(hold(&w).releases.is_empty(), committed);
     }
 }
+
+#[test]
+fn a_slow_retry_that_is_blocked_again_continues_one_attention_episode() {
+    const WEEK: i64 = 7 * 86_400;
+    let (mut w, f) = safe_world(true);
+    scan(&mut w);
+    let script = slowly_blocked(&w);
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    assert_eq!(
+        source_attention(&mut w),
+        Some((AttentionKind::Stuck, "blocker".into()))
+    );
+    reopen(&mut w, &f);
+    let id = tick(&mut w, WEEK + 120).discovered.remove(0);
+    assert_eq!(task_state(&w, &id), TaskState::Working);
+    assert_eq!(source(&w).hold, None);
+    // The running retry continues the blocker's episode instead of resolving it.
+    assert_eq!(
+        source_attention(&mut w),
+        Some((AttentionKind::Stuck, "retrying".into()))
+    );
+    w.work(&script);
+    assert_eq!(hold(&w).retries, 2);
+    assert_eq!(
+        source_attention(&mut w),
+        Some((AttentionKind::Stuck, "blocker".into()))
+    );
+    let subject = format!("source:{}", source(&w).id);
+    let items = w.orchestrator.db.list_attention_items().unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].episode, 1);
+    assert!(
+        w.orchestrator
+            .db
+            .get_attention_item(&subject, 2)
+            .unwrap()
+            .is_none()
+    );
+}
