@@ -232,7 +232,7 @@ accounts may share a topic. Whether the server
 restricts reading is up to the server.
 
 ArtiDezi publishes each message to the server's root URL with ntfy's JSON API: title, plain-text
-body (Markdown off), priority, a tag, the Attention page as its click URL and two view buttons.
+body (Markdown off), priority, a tag, the Attention page as its click URL and a **Settings** view button.
 Credentials go to the configured server only: redirects are not followed and proxy environment
 variables are ignored. Certificates are verified against the system's trust store. A message counts
 as sent only when the server answers with ntfy's reply naming the new message; any other success,
