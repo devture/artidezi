@@ -3628,6 +3628,40 @@ async fn subscriptions_choose_email_or_ntfy_among_the_accounts_destinations() {
         "the only destination left is not chosen by itself: {page}"
     );
     assert!(!page.contains(r#"value="email" checked"#));
+    // A post without a destination, such as a form from before destinations existed, does not
+    // move the edited subscription to email; the form shows it as it was.
+    let csrf = page_csrf(&page);
+    let version = stored[0].version.to_string();
+    let (code, _, page) = {
+        let fields: Vec<(&str, &str)> = vec![
+            ("csrf", &csrf),
+            ("id", &stored[0].id),
+            ("version", &version),
+            ("name", "Phone"),
+            ("cadence", "daily"),
+            ("time", "09:00"),
+            ("scope", "all"),
+            ("kind", "decision"),
+        ];
+        browser_request(
+            &off,
+            "/account/notifications",
+            Some(&reader),
+            Some(&off),
+            Some(&fields),
+        )
+    };
+    assert_eq!(code, 400);
+    assert!(page.contains("Choose where the digest is sent"), "{page}");
+    assert!(page.contains("This subscription sends to ntfy, which is not available now"));
+    assert!(!page.contains(r#"value="email" checked"#), "{page}");
+    let stored_now = {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.list_attention_subscriptions(Some("reader")).unwrap()
+    };
+    assert_eq!(stored_now.len(), 1);
+    assert_eq!(stored_now[0].destination, DigestDestination::Ntfy);
+    assert_eq!(stored_now[0].version, stored[0].version);
     let (_, _, page) = browser_request(&off, "/attention", Some(&reader), None, None);
     assert!(page.contains("Digests are not sent: ntfy is not set up on this instance."));
     let (_, _, page) = browser_request(&off, "/account/coverage", Some(&reader), None, None);
@@ -3813,6 +3847,8 @@ async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
     // Without the session's token nothing is saved.
     assert_eq!(save(&with("csrf", "wrong")).0, 403);
 
+    // A new subscription posted without a destination, as forms did before there was a choice,
+    // is sent by email.
     assert_eq!(save(&weekly).0, 303);
     let immediate: Vec<(&str, &str)> = vec![
         ("csrf", &csrf),
@@ -3845,6 +3881,10 @@ async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
         (DigestCadence::Weekly, Some(5), "16:30", Some(3))
     );
     assert!(weekly_sub.next_run_at.is_some());
+    assert_eq!(
+        weekly_sub.destination,
+        artidezi_store::model::DigestDestination::Email
+    );
     assert_eq!(
         (
             immediate_sub.cadence,
@@ -3890,6 +3930,7 @@ async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
         ("version", version.as_str()),
         ("cadence", "daily"),
         ("reminder", "1"),
+        ("destination", "email"),
     ]);
     assert_eq!(save(&daily).0, 303);
     let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);

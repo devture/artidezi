@@ -117,15 +117,18 @@ pub(super) fn parse(
             .map(Some)
             .ok_or(()),
     };
-    // Forms from before destinations existed post none: they meant email.
+    let id = Some(one("id").to_owned()).filter(|id| !id.is_empty());
+    // New subscriptions from forms before destinations existed post none: they meant email. An
+    // edit must say, so that it never moves a subscription to email by itself.
     let destination = match one("destination") {
-        "" | "email" => Some(DigestDestination::Email),
+        "" if id.is_none() => Some(DigestDestination::Email),
+        "email" => Some(DigestDestination::Email),
         "ntfy" => Some(DigestDestination::Ntfy),
         _ => None,
     };
     let available = digests::DestinationStatus::of(config, &access.id).available();
     let form = SubscriptionForm {
-        id: Some(one("id").to_owned()).filter(|id| !id.is_empty()),
+        id,
         version: one("version").parse().unwrap_or(0),
         name: one("name").trim().to_owned(),
         destination: destination.unwrap_or(DigestDestination::Email),
@@ -232,10 +235,21 @@ pub(super) async fn save(
     let prior = session.access.clone();
     let outcome = with_state(&state.api, move |o| {
         let access = fresh_db_access(&o.db, &prior)?;
-        let (form, settings) = parse(&fields, &access, &o.config);
+        let (mut form, settings) = parse(&fields, &access, &o.config);
         let settings = match settings {
             Ok(settings) => settings,
-            Err(error) => return Ok(Err(view(o, &access, Some(form), Some(error))?)),
+            Err(error) => {
+                // An edit without a destination shows the one it has, not a default.
+                if let Some(id) = &form.id
+                    && !fields.iter().any(|(key, _)| key == "destination")
+                    && let Some(stored) =
+                        o.db.get_attention_subscription(id)?
+                            .filter(|s| s.user_id == access.id)
+                {
+                    form.destination = stored.destination;
+                }
+                return Ok(Err(view(o, &access, Some(form), Some(error))?));
+            }
         };
         let now = Timestamp::now();
         let next = digests::next_run((&settings).into(), true, &access.timezone, now);
