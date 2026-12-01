@@ -61,8 +61,7 @@ impl ConnectionDb {
     pub fn count_overflowing_threads(&self) -> Result<BTreeMap<String, u64>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT repository, COUNT(*) FROM observed_threads
-             WHERE open = 1 AND json_extract(data, '$.replies_overflow') = 1
-             GROUP BY repository",
+             WHERE open = 1 AND replies_overflow = 1 GROUP BY repository",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
@@ -110,17 +109,19 @@ impl ConnectionDb {
         .execute(params![repository.key, serde_json::to_string(repository)?])?;
         for thread in threads {
             tx.prepare_cached(
-                "INSERT INTO observed_threads (repository, number, open, updated_at, data)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO observed_threads (repository, number, open, updated_at, data,
+                 replies_overflow) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (repository, number) DO UPDATE SET open = excluded.open,
-                 updated_at = excluded.updated_at, data = excluded.data",
+                 updated_at = excluded.updated_at, data = excluded.data,
+                 replies_overflow = excluded.replies_overflow",
             )?
             .execute(params![
                 repository.key,
                 thread.number as i64,
                 thread.open,
                 ts(thread.updated_at),
-                serde_json::to_string(thread)?
+                serde_json::to_string(thread)?,
+                thread.replies_overflow
             ])?;
         }
         tx.prepare_cached(
@@ -399,6 +400,44 @@ mod tests {
         assert_eq!(
             db.count_overflowing_threads().unwrap(),
             BTreeMap::from([("forge/org/app".to_owned(), 2)])
+        );
+    }
+
+    #[test]
+    fn threads_that_dropped_their_replies_before_the_flag_column_are_still_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observation.sqlite");
+        let legacy = rusqlite::Connection::open(&path).unwrap();
+        for sql in &super::super::MIGRATIONS[..21] {
+            legacy.execute_batch(sql).unwrap();
+        }
+        let insert = |thread: &StoredThread| {
+            legacy
+                .execute(
+                    "INSERT INTO observed_threads (repository, number, open, updated_at, data)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        thread.repository,
+                        thread.number as i64,
+                        thread.open,
+                        ts(thread.updated_at),
+                        serde_json::to_string(thread).unwrap()
+                    ],
+                )
+                .unwrap();
+        };
+        insert(&StoredThread {
+            replies_overflow: true,
+            ..thread(1, true, 5)
+        });
+        insert(&thread(2, true, 5));
+        legacy.pragma_update(None, "user_version", 21).unwrap();
+        drop(legacy);
+
+        let db = crate::Db::open(&path).unwrap();
+        assert_eq!(
+            db.count_overflowing_threads().unwrap(),
+            BTreeMap::from([("forge/org/app".to_owned(), 1)])
         );
     }
 }

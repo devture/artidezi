@@ -48,6 +48,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0019_attention_digests.sql"),
     include_str!("../migrations/0020_digest_schedules.sql"),
     include_str!("../migrations/0021_attention_observation.sql"),
+    include_str!("../migrations/0022_observed_thread_overflow.sql"),
 ];
 
 /// Brings the schema up to date in one transaction. `user_version` counts the applied migrations.
@@ -276,6 +277,20 @@ impl ConnectionDb {
             "SELECT data FROM pr_sources WHERE (?1 IS NULL OR project = ?1) ORDER BY id",
         )?;
         let rows = stmt.query_map([project], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    /// Open sources whose latest task is a dry-run (`shadow`) assessment awaiting review or done:
+    /// ArtiDezi published nothing for them, so they give no review or merge item.
+    pub fn open_dry_run_sources(&self) -> Result<Vec<TrackedPullRequest>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.data FROM pr_sources p
+             JOIN tasks t ON t.id = json_extract(p.data, '$.last_task_id')
+             WHERE t.delivery_mode = 'shadow' AND t.state IN ('awaiting_review', 'done')
+             AND COALESCE(json_extract(p.data, '$.closed'), 0) = 0
+             ORDER BY p.id",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 

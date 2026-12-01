@@ -214,26 +214,28 @@ read at a spread offset, and at most four repositories are read per tick. A pass
    since their target was last read, since an update may have retargeted them. Discovery shares
    its complete open pull request listing, which counts as such a read; while automatic work is
    paused discovery stops, and observation reads them itself: the pull request alone
-   (`pull_request_target`), without the checks and details a full read includes.
+   (`pull_request_target`), without the checks and details a full read includes. Until read, a
+   target counts as the configured branch, so the `targets` signal is `catching_up` while any open
+   bot pull request's target is unread.
 6. **Renovate health**, derived from the stored threads without a request, every six hours by
    default, on complete listings and when a Renovate issue changed.
 
 Steps 2 to 5 serve only classification of people's activity: when no project watching the
-repository keeps `people` on, they are skipped, the `comments` and `reviews` signals are
+repository keeps `people` on, they are skipped, the `comments`, `reviews` and `targets` signals are
 `not_observed`, and the repository's people enrollment (`people_enrolled_at`) is cleared. When a project observes people
 there again, people's activity is enrolled afresh, as on enrollment: the comment watermark starts
 ten minutes before then, since the comments made meanwhile may be more than one listing reports,
 every stored thread becomes baseline, and open threads with comments have their history and
 reviews read again by the backfill and review steps. What is unresolved then is backlog from the
-new enrollment, and people's items wait for it like on a new repository. The `comments` and
-`reviews` signals' enrollment restarts then too.
+new enrollment, and people's items wait for it like on a new repository. The `comments`,
+`reviews` and `targets` signals' enrollment restarts then too.
 
 The inventory ([migration](../../crates/store/src/migrations/0021_attention_observation.sql)) keeps
 each repository's schedule, watermarks, last listing time, enrollment time and Renovate health
 (`observed_repositories`), each thread's state, author, draft flag, target branch, reopen and
 ready-for-review times and every reply from accounts the forge does not mark as bots
 (`observed_threads`, closed ones for 30 days so a reopening is recognized), and the freshness of
-each signal (`observation_signals`: `threads`, `comments`, `reviews` and `renovate`, each with its
+each signal (`observation_signals`: `threads`, `comments`, `reviews`, `targets` and `renovate`, each with its
 enrollment, last attempt, last success, status and a trusted detail). The status is `current`,
 `catching_up`, `unknown` (read, but no Renovate dashboard found), `unsupported`, `failing` or
 `not_observed`; the last two keep the last success as it was. A failed read keeps the evidence and
@@ -434,8 +436,10 @@ the forge; the page changes nothing there.
 repository of every project the user can read, grouped by project; a repository in two projects has
 a row in each, since items and subscription scopes are per project. It reads configuration and
 SQLite only: the observation inventory and signals, the count of open threads marked
-`replies_overflow`, the instance's pause, and the user's subscriptions with their latest digest. It
-makes no forge request. Grants are applied when the page is built, like on the Attention page.
+`replies_overflow` (a column of its own, so the count parses no thread data), open sources whose
+latest task is a dry-run assessment, the instance's pause, and the user's subscriptions with the
+latest digest of each, however many digests other subscriptions sent since. It makes no forge
+request. Grants are applied when the page is built, like on the Attention page.
 
 A row needs these kinds: **Needs a decision** and **Stuck** always (manual tasks, assessments and
 Renovate problems), and **From people** when the project observes people. System items are
@@ -444,19 +448,29 @@ instance-wide, offered to administrators only, and never decide a row. Columns a
 - **Decisions & stuck**: the repository is in the project's `pull_requests.repositories`
   (otherwise nothing of it is observed); with `assess` handlers, none is in dry run (a dry run
   raises no review or merge item) and automatic work is not paused (discovery assesses nothing
-  new meanwhile). Without `assess` handlers bot pull requests arrive as `uncovered_bot` From people
+  new meanwhile). An open source whose latest task is a `shadow` assessment awaiting review or
+  done, without a hold, pause or target conflict, gives no item either: switching a handler to
+  `publish` does not assess a head again, so such sources keep the row on **Keep watching** until
+  someone evaluates them again (linking to Incoming changes) or they close. Without `assess`
+  handlers bot pull requests arrive as `uncovered_bot` From people
   items, so that alone is not a gap. Discovery's own failures are not recorded durably yet, so this
   column reflects configuration and the pause only.
 - **From people**: the project observes people; the `threads` signal is fresh and the repository is
-  enrolled; people's activity is enrolled (`people_enrolled_at`); `comments` and `reviews` are
-  fresh; and no open thread has dropped its replies.
-- **Renovate**: the project observes Renovate; the `threads` signal is fresh, since health is
-  derived from the stored threads; and the `renovate` signal is fresh. `unknown` (no dashboard)
-  counts as not covered: without a dashboard ArtiDezi cannot tell whether Renovate works.
+  enrolled; people's activity is enrolled (`people_enrolled_at`); `comments`, `reviews` and
+  `targets` are fresh (an unread target counts as the configured branch, so a retargeted bot pull
+  request would miss its `uncovered_bot` item meanwhile); and no open thread has dropped its
+  replies.
+- **Renovate**: the `threads` signal is fresh, since health is derived from the stored threads;
+  the `renovate` signal is fresh; and a Dependency Dashboard is stored. `unknown`, or a `current`
+  signal from an `Action Required` issue alone, counts as not covered: without a dashboard
+  ArtiDezi cannot tell a stopped Renovate from a quiet one. A project that turns `renovate`
+  observation off chose so, for example where Renovate does not run: the column is neutral and
+  decides nothing.
 - **Your digests**: the subscriptions whose scope includes the project, with the needed kinds they
   include and whether they deliver. A subscription delivers when it is enabled, its schedule and
-  scope are known, email is configured and the account has an address, and its latest digest
-  neither failed nor waits for a retry.
+  scope are known, email is configured and the account has an address, no delivery failure is
+  recorded on it (`last_error`, cleared by the next accepted message, so it outlives a forgotten
+  batch), and its latest digest neither failed nor waits for a retry.
 
 A signal is fresh when its status is `current` and its last success is at most three observation
 intervals old (`interval_seconds`, at least 30 minutes); `renovate` may also be one
@@ -471,9 +485,10 @@ decides the row, in this order:
    ("Only…" or "All except…"). This outranks everything, since the user does not want this
    project's items. Paused subscriptions are no choice.
 2. **Keep watching: not observed** (or **not fully observed**, **assessments are a dry run**,
-   **Renovate health unknown**): configuration leaves out what watching shows, or threads too long
-   to follow give no item. Links lead to the project on the Projects page or to Renovate's
-   dashboard documentation.
+   **Renovate health unknown**): configuration leaves out what watching shows, open pull requests
+   keep a dry-run assessment, or threads too long to follow give no item. Links lead to the
+   project on the Projects page, its changes on Incoming changes or Renovate's dashboard
+   documentation.
 3. **Keep watching: observation is behind**: a needed signal is not fresh, or automatic work is
    paused (linking to Workers).
 4. **Keep watching** because a subscription that would cover a missing kind is paused, cannot be

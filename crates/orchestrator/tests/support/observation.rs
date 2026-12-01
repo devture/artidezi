@@ -647,6 +647,14 @@ fn a_thread_that_cannot_be_read_does_not_hold_up_the_others() {
     );
     assert_eq!(signal(&w, "reviews"), SignalStatus::CatchingUp);
     assert!(signal_detail(&w, "reviews").contains("2 keep failing"));
+    // #4's target is unknown, and an unread target counts as the configured branch, so coverage
+    // must wait for it too.
+    assert_eq!(signal(&w, "targets"), SignalStatus::CatchingUp);
+    assert!(
+        signal_detail(&w, "targets").contains("1 keep failing, such as #4"),
+        "{}",
+        signal_detail(&w, "targets")
+    );
 
     // Each failure in a row doubles the wait before the next try: the next pass tries again,
     // the one after does not.
@@ -693,6 +701,7 @@ fn changed_bot_pull_requests_have_only_their_target_read() {
         items(&mut w, pass),
         vec![people(1, "uncovered_bot"), people(2, "uncovered_bot")]
     );
+    assert_eq!(signal(&w, "targets"), SignalStatus::Current);
 }
 
 #[test]

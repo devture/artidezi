@@ -295,9 +295,9 @@ and has these columns:
 
 | Column | What it shows |
 | --- | --- |
-| **Decisions & stuck** | **Assessed** when the project discovers pull requests here and its handlers publish. **Dry run** is not covered: a dry run raises no review or merge item. **Paused** while automatic work is paused on **Workers**. **Not assessed** when no handler assesses pull requests here; bots' pull requests then arrive as **From people** items |
-| **From people** | **Observed** when issues, pull requests, comments and reviews were read recently. Otherwise why not: **Catching up** while history from before observation began is read, **Stale**, **Failing**, **Unsupported** (for example a GitHub App without **Issues: Read**), **Not read yet**, **Long threads** (threads with more than 500 replies, which give no item), or **Off** when the project does not observe people |
-| **Renovate** | **Observed** with the Dependency Dashboard found; **No dashboard**, **Off**, or why it is behind, as above |
+| **Decisions & stuck** | **Assessed** when the project discovers pull requests here and its handlers publish. **Dry run** is not covered: a dry run raises no review or merge item. That includes open pull requests assessed in a dry run before the handler was switched to publish, until you evaluate them again on **Incoming changes**. **Paused** while automatic work is paused on **Workers**. **Not assessed** when no handler assesses pull requests here; bots' pull requests then arrive as **From people** items |
+| **From people** | **Observed** when issues, pull requests, comments, reviews and the target branches of bots' pull requests were read recently. Otherwise why not: **Catching up** while history from before observation began is read, **Stale**, **Failing**, **Unsupported** (for example a GitHub App without **Issues: Read**), **Not read yet**, **Long threads** (threads with more than 500 replies, which give no item), or **Off** when the project does not observe people |
+| **Renovate** | **Observed** with the Dependency Dashboard found; **No dashboard**, or why it is behind, as above. **Not observed by choice** when the project turns Renovate observation off, for example where Renovate does not run; that alone keeps nothing from **Safe to unwatch** |
 | **Your digests** | Your subscriptions that include the project, the kinds the row needs that each includes, whether one is paused or not delivered, and what is missing |
 | **Verdict** | See below, with every reason and a link to fix it |
 
@@ -309,8 +309,8 @@ The verdict:
 - **Add “From people” to a digest** (or other kinds), or **Add a digest**: the link opens the form
   of a digest that includes the project, or a new one.
 - **Keep watching**: something ArtiDezi cannot confirm. Either it does not observe what watching
-  shows (the repository is not in the project's discovery, the project turned a kind off, Renovate
-  has no dashboard, assessments are a dry run), observation is behind, or the digests that would
+  shows (the repository is not in the project's discovery, the project does not observe people,
+  Renovate has no dashboard, assessments are a dry run), observation is behind, or the digests that would
   cover it are paused or cannot be sent. Observation that is behind usually recovers by itself; if
   it stays failing or unsupported, ask the operator. Changing what a project observes is
   configuration, also for the operator.

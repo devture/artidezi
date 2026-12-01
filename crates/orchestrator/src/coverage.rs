@@ -14,11 +14,12 @@ use artidezi_contract::time::Timestamp;
 use artidezi_store::model::{
     AttentionKind, AttentionSubscription, DigestBatch, DigestCadence, DigestState,
     ObservationSignal, ObservedRepository, SignalStatus, StoredThread, SubscriptionScope,
-    attention_age,
+    TrackedPullRequest, attention_age,
 };
 
 use crate::observation::{
-    SIGNAL_COMMENTS, SIGNAL_RENOVATE, SIGNAL_REVIEWS, SIGNAL_THREADS, repository_key,
+    SIGNAL_COMMENTS, SIGNAL_RENOVATE, SIGNAL_REVIEWS, SIGNAL_TARGETS, SIGNAL_THREADS,
+    repository_key,
 };
 
 /// Observation older than this many intervals counts as behind, with a floor of
@@ -52,6 +53,8 @@ pub enum Fix {
     Project,
     /// The Workers page, where automatic work is paused and resumed.
     Workers,
+    /// The repository's changes on Incoming changes, where an assessment is evaluated again.
+    IncomingChanges,
     /// Renovate's own documentation of its Dependency Dashboard.
     RenovateDashboard,
     /// The Notifications section of the Account page.
@@ -159,10 +162,12 @@ pub struct CoverageInput<'a> {
     pub overflowing: &'a BTreeMap<String, u64>,
     /// The user's subscriptions.
     pub subscriptions: &'a [AttentionSubscription],
-    /// The user's recent digests, newest first.
+    /// The latest digest of each of the user's subscriptions.
     pub digests: &'a [DigestBatch],
     /// Why digests cannot be sent to the user, if they cannot.
     pub undeliverable: Option<&'a str>,
+    /// Open sources whose latest task is a dry-run assessment awaiting review or done.
+    pub dry_runs: &'a [TrackedPullRequest],
     /// Automatic work is paused on the instance: discovery assesses nothing new meanwhile.
     pub discovery_paused: bool,
     pub now: Timestamp,
@@ -214,6 +219,7 @@ fn phrases(signal: &str) -> (&'static str, bool, &'static str) {
         SIGNAL_THREADS => ("Issues and pull requests", true, "read"),
         SIGNAL_COMMENTS => ("Comments", true, "read"),
         SIGNAL_REVIEWS => ("Reviews", true, "read"),
+        SIGNAL_TARGETS => ("Bot pull requests’ target branches", true, "read"),
         _ => ("Renovate health", false, "checked"),
     }
 }
@@ -347,6 +353,11 @@ fn health(
     }
     if undeliverable.is_some() {
         return DigestHealth::Unsendable;
+    }
+    // A failure stays recorded on the subscription until a message is accepted, also once its
+    // batch is forgotten.
+    if subscription.last_error.is_some() {
+        return DigestHealth::Failing;
     }
     let latest = digests
         .iter()
@@ -588,22 +599,65 @@ pub fn preview(input: &CoverageInput<'_>) -> Vec<RepositoryCoverage> {
                         "Dry run",
                         Some("No review or merge items".into()),
                     )
-                } else if input.discovery_paused {
-                    reasons.push(Reason {
-                        verdict: Verdict::Behind,
-                        headline: BEHIND.into(),
-                        text: "Automatic work is paused: new pull requests are not assessed \
-                               until it resumes."
-                            .into(),
-                        fix: Fix::Workers,
-                    });
-                    Check::new(
-                        CheckState::Behind,
-                        "Paused",
-                        Some("New pull requests wait".into()),
-                    )
                 } else {
-                    Check::new(CheckState::Covered, "Assessed", None)
+                    // Assessed in a dry run before the handlers published: nothing was published
+                    // and the head is not assessed again by itself, so nothing reports them.
+                    let left = input
+                        .dry_runs
+                        .iter()
+                        .filter(|source| {
+                            source.project == *project
+                                && source.repository_id == *repository_id
+                                && !source.closed
+                                && !source.paused
+                                && source.hold.is_none()
+                                && source.target_conflict.is_none()
+                        })
+                        .count();
+                    let mut check = None;
+                    if left > 0 {
+                        reasons.push(Reason {
+                            verdict: Verdict::NotObserved,
+                            headline: "Keep watching: assessments are a dry run".into(),
+                            text: if left == 1 {
+                                "1 open pull request was assessed in a dry run, which raises no \
+                                 review or merge item; evaluate it again to publish."
+                                    .into()
+                            } else {
+                                format!(
+                                    "{left} open pull requests were assessed in a dry run, which \
+                                     raises no review or merge item; evaluate them again to \
+                                     publish."
+                                )
+                            },
+                            fix: Fix::IncomingChanges,
+                        });
+                        check = Some(Check::new(
+                            CheckState::Gap,
+                            "Dry run",
+                            Some(if left == 1 {
+                                "1 open pull request".into()
+                            } else {
+                                format!("{left} open pull requests")
+                            }),
+                        ));
+                    }
+                    if input.discovery_paused {
+                        reasons.push(Reason {
+                            verdict: Verdict::Behind,
+                            headline: BEHIND.into(),
+                            text: "Automatic work is paused: new pull requests are not assessed \
+                                   until it resumes."
+                                .into(),
+                            fix: Fix::Workers,
+                        });
+                        check.get_or_insert(Check::new(
+                            CheckState::Behind,
+                            "Paused",
+                            Some("New pull requests wait".into()),
+                        ));
+                    }
+                    check.unwrap_or_else(|| Check::new(CheckState::Covered, "Assessed", None))
                 }
             };
 
@@ -657,7 +711,9 @@ pub fn preview(input: &CoverageInput<'_>) -> Vec<RepositoryCoverage> {
                 check
             } else {
                 let mut check = None;
-                for name in [SIGNAL_COMMENTS, SIGNAL_REVIEWS] {
+                // Target branches decide whether a bot's pull request is assessed; one not read
+                // yet counts as the configured branch, so must be current too.
+                for name in [SIGNAL_COMMENTS, SIGNAL_REVIEWS, SIGNAL_TARGETS] {
                     if let Some((found, reason)) =
                         signal_problem(signal(name), name, max_age, input.now)
                     {
@@ -698,46 +754,42 @@ pub fn preview(input: &CoverageInput<'_>) -> Vec<RepositoryCoverage> {
             let renovate = if !discovered {
                 Check::new(CheckState::Gap, "Not observed", None)
             } else if !observe.renovate {
-                reasons.push(Reason {
-                    verdict: Verdict::NotObserved,
-                    headline: "Keep watching: not fully observed".into(),
-                    text: format!(
-                        "{project} does not observe Renovate, so a broken or stopped updater \
-                         goes unnoticed."
-                    ),
-                    fix: Fix::Project,
-                });
-                Check::new(CheckState::Gap, "Off", None)
+                // The project's choice, such as a repository without Renovate: not a gap.
+                Check::new(CheckState::Neutral, "Not observed by choice", None)
             } else if let Some(check) = threads_check(&mut reasons) {
                 check
             } else {
                 let health = signal(SIGNAL_RENOVATE);
+                let dashboard = record.and_then(|record| record.renovate.dashboard);
+                let no_dashboard = |reasons: &mut Vec<Reason>| {
+                    reasons.push(Reason {
+                        verdict: Verdict::NotObserved,
+                        headline: "Keep watching: Renovate health unknown".into(),
+                        text: "No Renovate Dependency Dashboard was found, so ArtiDezi cannot \
+                               tell whether Renovate works here."
+                            .into(),
+                        fix: Fix::RenovateDashboard,
+                    });
+                    Check::new(CheckState::Gap, "No dashboard", None)
+                };
                 match health.map(|signal| signal.status) {
-                    Some(SignalStatus::Unknown) => {
-                        reasons.push(Reason {
-                            verdict: Verdict::NotObserved,
-                            headline: "Keep watching: Renovate health unknown".into(),
-                            text: "No Renovate Dependency Dashboard was found, so ArtiDezi cannot \
-                                   tell whether Renovate works here."
-                                .into(),
-                            fix: Fix::RenovateDashboard,
-                        });
-                        Check::new(CheckState::Gap, "No dashboard", None)
-                    }
+                    Some(SignalStatus::Unknown) => no_dashboard(&mut reasons),
                     _ => match signal_problem(health, SIGNAL_RENOVATE, renovate_max_age, input.now)
                     {
                         Some((check, reason)) => {
                             reasons.push(reason);
                             check
                         }
-                        None => {
-                            let dashboard = record.and_then(|record| record.renovate.dashboard);
-                            Check::new(
+                        // A configuration issue alone is health too, but without a dashboard a
+                        // stopped Renovate cannot be told from a quiet one.
+                        None => match dashboard {
+                            Some(number) => Check::new(
                                 CheckState::Covered,
                                 "Observed",
-                                dashboard.map(|number| format!("Dashboard #{number}")),
-                            )
-                        }
+                                Some(format!("Dashboard #{number}")),
+                            ),
+                            None => no_dashboard(&mut reasons),
+                        },
                     },
                 }
             };

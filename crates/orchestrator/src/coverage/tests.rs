@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use artidezi_contract::time::SignedDuration;
-use artidezi_store::model::RenovateHealth;
+use artidezi_store::model::{Hold, HoldReason, RenovateHealth};
 
 use super::*;
 
@@ -113,6 +113,7 @@ fn fresh(key: &str) -> Vec<ObservationSignal> {
         SIGNAL_THREADS,
         SIGNAL_COMMENTS,
         SIGNAL_REVIEWS,
+        SIGNAL_TARGETS,
         SIGNAL_RENOVATE,
     ]
     .into_iter()
@@ -178,6 +179,7 @@ struct World {
     subscriptions: Vec<AttentionSubscription>,
     digests: Vec<DigestBatch>,
     undeliverable: Option<&'static str>,
+    dry_runs: Vec<TrackedPullRequest>,
     paused: bool,
 }
 
@@ -193,6 +195,7 @@ impl World {
             subscriptions: vec![subscription("daily", SubscriptionScope::All, &[])],
             digests: vec![batch("daily", DigestState::Sent, 1)],
             undeliverable: None,
+            dry_runs: vec![],
             paused: false,
         }
     }
@@ -207,6 +210,7 @@ impl World {
             subscriptions: &self.subscriptions,
             digests: &self.digests,
             undeliverable: self.undeliverable,
+            dry_runs: &self.dry_runs,
             discovery_paused: self.paused,
             now: now(),
         })
@@ -352,6 +356,78 @@ fn dry_run_assessments_and_a_paused_instance_keep_watching() {
     assert_eq!(row.reasons[0].fix, Fix::Workers);
 }
 
+fn dry_run_source(number: u64) -> TrackedPullRequest {
+    TrackedPullRequest {
+        id: format!("pr-{number}"),
+        project: "app".into(),
+        repository_id: "web".into(),
+        forge: "fake".into(),
+        remote: "org/Web".into(),
+        number,
+        url: format!("http://fake.invalid/org/Web/pulls/{number}"),
+        title: "Update library".into(),
+        closed: false,
+        handler_id: "renovate".into(),
+        observed_head: "a".repeat(40),
+        head_observed_at: ago(86_400),
+        last_task_id: Some(format!("task-{number}")),
+        runs: 1,
+        paused: false,
+        status: "Shadow assessment recorded; nothing was published".into(),
+        hold: None,
+        follow_up: None,
+        target_conflict: None,
+        target_conflict_waived_head: None,
+        reevaluations: Default::default(),
+    }
+}
+
+#[test]
+fn pull_requests_assessed_in_a_dry_run_before_publishing_keep_watching() {
+    // The handler publishes now, but two open pull requests keep their dry-run assessment of
+    // the same head: nothing reports them.
+    let mut world = World::safe();
+    world.dry_runs = vec![dry_run_source(1), dry_run_source(2)];
+    let row = world.web();
+    assert_eq!(
+        (
+            row.verdict,
+            row.headline.as_str(),
+            row.assessment.label.as_str(),
+            row.assessment.detail.as_deref()
+        ),
+        (
+            Verdict::NotObserved,
+            "Keep watching: assessments are a dry run",
+            "Dry run",
+            Some("2 open pull requests")
+        )
+    );
+    assert_eq!(
+        texts(&row),
+        [
+            "2 open pull requests were assessed in a dry run, which raises no review or merge \
+          item; evaluate them again to publish."
+        ]
+    );
+    assert_eq!(row.reasons[0].fix, Fix::IncomingChanges);
+    // Ones that give an item anyway, that a person paused, or of another repository, do not.
+    let mut held = dry_run_source(1);
+    held.hold = Some(Hold::new(HoldReason::Question, "A question"));
+    let mut paused = dry_run_source(2);
+    paused.paused = true;
+    let mut conflicting = dry_run_source(3);
+    conflicting.target_conflict = Some(artidezi_store::model::TargetConflict {
+        head: "a".repeat(40),
+        target: "b".repeat(40),
+        paths: vec![],
+    });
+    let mut other = dry_run_source(4);
+    other.repository_id = "docs".into();
+    world.dry_runs = vec![held, paused, conflicting, other];
+    assert_eq!(world.web().verdict, Verdict::Safe);
+}
+
 #[test]
 fn without_assessing_handlers_bot_pull_requests_arrive_from_people() {
     let mut world = World::safe();
@@ -392,11 +468,22 @@ fn projects_that_do_not_observe_a_kind_are_not_fully_observed() {
     assert!(row.missing.is_empty());
 
     let mut world = World::safe();
+    // Leaving Renovate out is the project's choice, such as for a repository without it.
     world.observe_app(serde_json::json!({"renovate": false}));
     let row = world.web();
     assert_eq!(
-        (row.verdict, row.renovate.label.as_str(), row.people.state),
-        (Verdict::NotObserved, "Off", CheckState::Covered)
+        (
+            row.verdict,
+            row.renovate.state,
+            row.renovate.label.as_str(),
+            row.people.state
+        ),
+        (
+            Verdict::Safe,
+            CheckState::Neutral,
+            "Not observed by choice",
+            CheckState::Covered
+        )
     );
 }
 
@@ -420,6 +507,57 @@ fn a_repository_without_a_renovate_dashboard_is_not_covered() {
         )
     );
     assert_eq!(row.reasons[0].fix, Fix::RenovateDashboard);
+
+    // A current signal from a configuration issue alone says nothing about a stopped Renovate.
+    let mut world = World::safe();
+    world.repositories[0].renovate = RenovateHealth {
+        config_error: Some(7),
+        config_error_since: Some(ago(3_600)),
+        ..RenovateHealth::default()
+    };
+    let row = world.web();
+    assert_eq!(
+        (row.verdict, row.renovate.state, row.renovate.label.as_str()),
+        (Verdict::NotObserved, CheckState::Gap, "No dashboard")
+    );
+    assert_eq!(row.reasons[0].fix, Fix::RenovateDashboard);
+}
+
+#[test]
+fn unread_target_branches_of_bot_pull_requests_hold_people_back() {
+    // An unread target counts as the configured branch, so a retargeted bot pull request could
+    // go without its "not assessed" item meanwhile.
+    for status in [SignalStatus::CatchingUp, SignalStatus::Failing] {
+        let mut world = World::safe();
+        world.set_signal(SIGNAL_TARGETS, |signal| {
+            signal.status = status;
+            signal.detail = Some("6 bot pull requests' target branches to read".into());
+        });
+        let row = world.web();
+        assert_eq!(
+            (row.verdict, row.people.state, row.renovate.state),
+            (Verdict::Behind, CheckState::Behind, CheckState::Covered),
+            "{status:?}"
+        );
+        assert!(
+            texts(&row)[0].starts_with("Bot pull requests’ target branches"),
+            "{:?}",
+            texts(&row)
+        );
+    }
+    // A repository observed before target branches had a signal waits for its next pass.
+    let mut world = World::safe();
+    world
+        .signals
+        .retain(|signal| signal.signal != SIGNAL_TARGETS);
+    let row = world.web();
+    assert_eq!(
+        (row.verdict, texts(&row)),
+        (
+            Verdict::Behind,
+            vec!["Bot pull requests’ target branches have not been read yet."]
+        )
+    );
 }
 
 #[test]
@@ -683,8 +821,18 @@ fn digests_that_cannot_deliver_do_not_count() {
     fn no_address(world: &mut World) {
         world.undeliverable = Some("your account has no email address");
     }
+    // The subscription records its failure until a message is accepted, also once the failed
+    // batch is forgotten or the latest batch is cancelled for having nothing new.
+    fn error_recorded(world: &mut World) {
+        world.digests[0].state = DigestState::Cancelled;
+        world.subscriptions[0].last_error = Some("connection refused".into());
+    }
+    fn error_without_batch(world: &mut World) {
+        world.digests.clear();
+        world.subscriptions[0].last_error = Some("connection refused".into());
+    }
     type Case = (fn(&mut World), &'static str, &'static str);
-    let cases: [Case; 4] = [
+    let cases: [Case; 6] = [
         (
             paused,
             "Keep watching: your digest is paused",
@@ -704,6 +852,16 @@ fn digests_that_cannot_deliver_do_not_count() {
             no_address,
             "Keep watching: digests are not sent",
             "Digests are not sent: your account has no email address.",
+        ),
+        (
+            error_recorded,
+            "Keep watching: your digest is not delivered",
+            "Your digest “Digest daily” could not be sent.",
+        ),
+        (
+            error_without_batch,
+            "Keep watching: your digest is not delivered",
+            "Your digest “Digest daily” could not be sent.",
         ),
     ];
     for (change, headline, text) in cases {

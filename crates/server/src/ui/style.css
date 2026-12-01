@@ -686,7 +686,10 @@ p.coverage-why { padding-left: 0; }
   .coverage-table td > * { grid-column: 2; }
   .coverage-table td::before { content: attr(data-label); grid-column: 1; grid-row: 1 / span 4; color: var(--muted); }
   .coverage-table td > .coverage-state, .coverage-table td > .status { justify-self: start; }
-  .coverage-table td.coverage-verdict { display: block; margin-top: 6px; padding-top: 10px; border-top: 1px dashed var(--line); }
+  /* The verdict and its reasons come right after the repository, then the checks behind them. */
+  .coverage-table tr { display: flex; flex-direction: column; }
+  .coverage-table tbody th { order: -2; }
+  .coverage-table td.coverage-verdict { order: -1; display: block; margin-bottom: 6px; padding-bottom: 12px; border-bottom: 1px dashed var(--line); }
   .coverage-table td.coverage-verdict::before { display: none; }
 }
 @media (max-width: 720px) {

@@ -4250,7 +4250,7 @@ async fn coverage_preview_reports_what_each_user_can_stop_watching() {
                     people_enrolled_at: Some(now),
                 },
                 &[],
-                &["threads", "comments", "reviews", "renovate"]
+                &["threads", "comments", "reviews", "targets", "renovate"]
                     .map(|signal| SignalUpdate::new(signal, SignalStatus::Current, None)),
                 now,
             )
@@ -4285,9 +4285,15 @@ async fn coverage_preview_reports_what_each_user_can_stop_watching() {
 
     let (code, _, page) = browser_request(base, "/account/coverage", Some(&reader), None, None);
     assert_eq!(code, 200);
-    // The breadcrumb leads back to the account; the intro says who unwatches.
+    // The breadcrumb leads back to the account; the intro says who unwatches and what digests
+    // leave out on purpose.
     assert!(page.contains(r#"<a href="/account">Account</a>"#));
+    assert!(
+        page.contains("<h1>What can I stop watching?</h1>"),
+        "{page}"
+    );
     assert!(page.contains("Unwatching is your own choice, made on the forge"));
+    assert!(page.contains("conversations someone already answered"));
     for heading in [
         "Repository",
         "Decisions &amp; stuck",
@@ -4378,10 +4384,84 @@ async fn coverage_preview_reports_what_each_user_can_stop_watching() {
         "{role}"
     );
     assert!(role.contains("Safe to unwatch"));
+    assert!(
+        role.contains(
+            "Your digests cover decisions and stuck work, unresolved activity from people and \
+             Renovate problems here."
+        ),
+        "{role}"
+    );
     assert!(row(&page, "org/docs").contains("Keep watching"));
     assert!(
         page.contains("<dt>Safe to unwatch</dt><dd>1</dd>"),
         "{page}"
+    );
+
+    // An open pull request still assessed in a dry run from before the handler published gives
+    // no item, so the repository needs watching until it is evaluated again.
+    {
+        use artidezi_store::model::{
+            Task, TaskKind, TaskRepository, TaskState, TrackedPullRequest,
+        };
+        let mut o = w.state.orchestrator.lock().unwrap();
+        let now = Timestamp::now();
+        let task = Task {
+            id: "tsk_coverage_dry_run".into(),
+            number: 0,
+            project: "roles".into(),
+            kind: TaskKind::PullRequest,
+            created_at: now,
+            updated_at: now,
+            created_by: "discovery".into(),
+            instructions: "Assess the update.".into(),
+            delivery_mode: artidezi_config::model::DeliveryMode::Shadow,
+            agent_profile: "fake".into(),
+            policy_snapshot: "{}".into(),
+            policy_digest: "0".repeat(64),
+            state: TaskState::Done,
+            repositories: vec![TaskRepository {
+                repository_id: "role".into(),
+                branch: "main".into(),
+                base_commit: "0".repeat(40),
+            }],
+        };
+        o.db.insert_task(&task).unwrap();
+        o.db.save_pull_request_source(&TrackedPullRequest {
+            id: "pr_coverage_dry_run".into(),
+            project: "roles".into(),
+            repository_id: "role".into(),
+            forge: "fake".into(),
+            remote: "org/role".into(),
+            number: 5,
+            url: "http://fake.invalid/org/role/pulls/5".into(),
+            title: "Update library".into(),
+            closed: false,
+            handler_id: "renovate".into(),
+            observed_head: "a".repeat(40),
+            head_observed_at: now,
+            last_task_id: Some(task.id.clone()),
+            runs: 1,
+            paused: false,
+            hold: None,
+            status: "Shadow assessment recorded; nothing was published".into(),
+            follow_up: None,
+            target_conflict: None,
+            target_conflict_waived_head: None,
+            reevaluations: Default::default(),
+        })
+        .unwrap();
+    }
+    let (_, _, page) = browser_request(base, "/account/coverage", Some(&reader), None, None);
+    let role = row(&page, "org/role");
+    assert!(
+        role.contains("Keep watching: assessments are a dry run"),
+        "{role}"
+    );
+    assert!(
+        role.contains(
+            r#"href="/incoming-changes?project=roles&amp;q=org%2Frole">Incoming changes</a>"#
+        ),
+        "{role}"
     );
 
     // Leaving the project out of every digest is the user's choice.

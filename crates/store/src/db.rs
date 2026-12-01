@@ -185,6 +185,10 @@ impl Db {
         self.connection().list_pull_request_sources(project)
     }
 
+    pub fn open_dry_run_sources(&self) -> Result<Vec<TrackedPullRequest>> {
+        self.connection().open_dry_run_sources()
+    }
+
     pub fn get_pull_request_source(&self, id: &str) -> Result<TrackedPullRequest> {
         self.connection().get_pull_request_source(id)
     }
@@ -637,6 +641,10 @@ impl Db {
 
     pub fn list_attention_digests(&self, user_id: &str, limit: u32) -> Result<Vec<DigestBatch>> {
         self.connection().list_attention_digests(user_id, limit)
+    }
+
+    pub fn latest_attention_digests(&self, user_id: &str) -> Result<Vec<DigestBatch>> {
+        self.connection().latest_attention_digests(user_id)
     }
 
     pub fn attention_deliveries(&self, subscription_id: &str) -> Result<Vec<DeliveredItem>> {

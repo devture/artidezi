@@ -76,15 +76,24 @@ fn digests_cell(row: &RepositoryCoverage) -> String {
 }
 
 /// Where a reason is fixed, as a link, if anywhere.
-fn fix_link(fix: &Fix, project: &str, names: &BTreeMap<&str, &str>) -> String {
+fn fix_link(fix: &Fix, row: &RepositoryCoverage, names: &BTreeMap<&str, &str>) -> String {
     let (href, label, external) = match fix {
         Fix::None => return String::new(),
         Fix::Project => (
-            format!("/projects?q={}", url(project)),
+            format!("/projects?q={}", url(&row.project)),
             "Project settings".to_owned(),
             false,
         ),
         Fix::Workers => ("/workers".to_owned(), "Workers".to_owned(), false),
+        Fix::IncomingChanges => (
+            format!(
+                "/incoming-changes?project={}&q={}",
+                url(&row.project),
+                url(&row.remote)
+            ),
+            "Incoming changes".to_owned(),
+            false,
+        ),
         Fix::RenovateDashboard => (
             RENOVATE_DASHBOARD_DOCS.to_owned(),
             "About the dashboard".to_owned(),
@@ -144,7 +153,19 @@ fn verdict_icon(verdict: Verdict) -> &'static str {
 
 fn reasons(row: &RepositoryCoverage, names: &BTreeMap<&str, &str>) -> String {
     if row.reasons.is_empty() {
-        return r#"<p class="coverage-why">Everything watching would show reaches you.</p>"#.into();
+        // Only what the row observes: Renovate left out by choice is not claimed.
+        let mut covered = vec!["decisions and stuck work"];
+        if row.people.state == CheckState::Covered {
+            covered.push("unresolved activity from people");
+        }
+        if row.renovate.state == CheckState::Covered {
+            covered.push("Renovate problems");
+        }
+        let list = match covered.as_slice() {
+            [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => covered.join(""),
+        };
+        return format!(r#"<p class="coverage-why">Your digests cover {list} here.</p>"#);
     }
     let items: String = row
         .reasons
@@ -153,7 +174,7 @@ fn reasons(row: &RepositoryCoverage, names: &BTreeMap<&str, &str>) -> String {
             format!(
                 "<li>{}{}</li>",
                 e(&reason.text),
-                fix_link(&reason.fix, &row.project, names)
+                fix_link(&reason.fix, row, names)
             )
         })
         .collect();
@@ -202,8 +223,9 @@ pub(in super::super) fn coverage(
         .iter()
         .map(|subscription| (subscription.id.as_str(), subscription.name.as_str()))
         .collect();
-    let mut body = String::from(
-        r##"<section class="panel coverage-intro"><p>Watching a repository on the forge sends you every update, most of them from bots. This page shows, for each repository you can see, whether ArtiDezi would still tell you what needs you: decisions and stuck work, activity from people and Renovate problems, in a digest that reaches you.</p><p class="muted">Unwatching is your own choice, made on the forge; ArtiDezi only reports its coverage and changes nothing there. <strong>Safe to unwatch</strong> needs every kind observed, read recently and included in a working digest. Anything ArtiDezi cannot confirm says <strong>Keep watching</strong>. <a class="text-link" href="/account#notifications">Notifications</a></p></section>"##,
+    let mut body = page_heading("What can I stop watching?", "");
+    body.push_str(
+        r##"<section class="panel coverage-intro"><p>Watching a repository on the forge sends you every update, most of them from bots. This page shows, for each repository you can see, whether ArtiDezi would still tell you what needs you: decisions and stuck work, unresolved activity from people and Renovate problems, in a digest that reaches you.</p><p>Digests leave out on purpose what needs nobody: bots’ routine updates, conversations someone already answered, drafts, problems that recover within their grace period and items you snoozed.</p><p class="muted">Unwatching is your own choice, made on the forge; ArtiDezi only reports its coverage and changes nothing there. <strong>Safe to unwatch</strong> needs every kind observed, read recently and included in a working digest. Anything ArtiDezi cannot confirm says <strong>Keep watching</strong>. <a class="text-link" href="/account#notifications">Notifications</a></p></section>"##,
     );
     let count = |verdicts: &[Verdict]| {
         rows.iter()

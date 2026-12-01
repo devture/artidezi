@@ -631,7 +631,8 @@ async fn coverage(State(state): State<UiState>, headers: HeaderMap) -> Result<Re
             .cloned()
             .collect();
         let subscriptions = o.db.list_attention_subscriptions(Some(&access.id))?;
-        let digests = o.db.list_attention_digests(&access.id, 100)?;
+        let digests = o.db.latest_attention_digests(&access.id)?;
+        let dry_runs = o.db.open_dry_run_sources()?;
         let repositories = o.db.list_observed_repositories()?;
         let signals = o.db.list_observation_signals()?;
         let overflowing = o.db.count_overflowing_threads()?;
@@ -653,6 +654,7 @@ async fn coverage(State(state): State<UiState>, headers: HeaderMap) -> Result<Re
                 subscriptions: &subscriptions,
                 digests: &digests,
                 undeliverable,
+                dry_runs: &dry_runs,
                 discovery_paused: o.db.discovery_paused()?,
                 now: Timestamp::now(),
             },

@@ -1111,3 +1111,53 @@ fn task_summaries_filter_by_state_and_project_newest_first() {
     fields.remove("policy_snapshot").unwrap();
     assert_eq!(serde_json::to_value(&summary).unwrap(), expected);
 }
+
+#[test]
+fn open_sources_left_to_people_by_a_dry_run_are_listed() {
+    let mut db = Db::open_in_memory().unwrap();
+    let mut source_of = |number: u64, mode: DeliveryMode, state: TaskState, closed: bool| {
+        let mut t = task();
+        t.kind = TaskKind::PullRequest;
+        t.delivery_mode = mode;
+        t.state = state;
+        db.insert_task(&t).unwrap();
+        let source = TrackedPullRequest {
+            id: new_id("pr"),
+            project: t.project.clone(),
+            repository_id: "role".into(),
+            forge: "fake".into(),
+            remote: "org/role".into(),
+            number,
+            url: format!("http://fake.invalid/{number}"),
+            title: "Update library".into(),
+            closed,
+            handler_id: "renovate".into(),
+            observed_head: "a".repeat(40),
+            head_observed_at: Timestamp::now(),
+            last_task_id: Some(t.id.clone()),
+            runs: 1,
+            paused: false,
+            hold: None,
+            status: "evaluated".into(),
+            follow_up: None,
+            target_conflict: None,
+            target_conflict_waived_head: None,
+            reevaluations: Default::default(),
+        };
+        db.save_pull_request_source(&source).unwrap();
+        source
+    };
+    let done = source_of(1, DeliveryMode::Shadow, TaskState::Done, false);
+    let review = source_of(2, DeliveryMode::Shadow, TaskState::AwaitingReview, false);
+    source_of(3, DeliveryMode::Shadow, TaskState::Done, true);
+    source_of(4, DeliveryMode::Shadow, TaskState::NeedsHuman, false);
+    source_of(5, DeliveryMode::MergeRequest, TaskState::Done, false);
+    let mut listed: Vec<u64> = db
+        .open_dry_run_sources()
+        .unwrap()
+        .iter()
+        .map(|source| source.number)
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(listed, [done.number, review.number]);
+}

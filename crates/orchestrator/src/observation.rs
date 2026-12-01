@@ -60,6 +60,8 @@ pub const SIGNAL_THREADS: &str = "threads";
 pub const SIGNAL_COMMENTS: &str = "comments";
 pub const SIGNAL_REVIEWS: &str = "reviews";
 pub const SIGNAL_RENOVATE: &str = "renovate";
+/// Target branches of bots' pull requests, which decide whether a handler assesses them.
+pub const SIGNAL_TARGETS: &str = "targets";
 
 /// One project's use of a watched repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -762,6 +764,7 @@ impl Orchestrator {
                 SIGNAL_THREADS,
                 SIGNAL_COMMENTS,
                 SIGNAL_REVIEWS,
+                SIGNAL_TARGETS,
                 SIGNAL_RENOVATE,
             ]
             .into_iter()
@@ -805,7 +808,12 @@ impl Orchestrator {
             Err(error) => {
                 pass.signals.push(failure(SIGNAL_THREADS, &error));
                 if matches!(error, ForgeError::Unsupported(_)) {
-                    for signal in [SIGNAL_COMMENTS, SIGNAL_REVIEWS, SIGNAL_RENOVATE] {
+                    for signal in [
+                        SIGNAL_COMMENTS,
+                        SIGNAL_REVIEWS,
+                        SIGNAL_TARGETS,
+                        SIGNAL_RENOVATE,
+                    ] {
                         pass.signals.push(failure(signal, &error));
                     }
                 }
@@ -906,7 +914,7 @@ impl Orchestrator {
         } else {
             // Nothing is kept current meanwhile: observing people again enrolls them afresh.
             pass.repository.people_enrolled_at = None;
-            for signal in [SIGNAL_COMMENTS, SIGNAL_REVIEWS] {
+            for signal in [SIGNAL_COMMENTS, SIGNAL_REVIEWS, SIGNAL_TARGETS] {
                 pass.signals.push(SignalUpdate::new(
                     signal,
                     SignalStatus::NotObserved,
@@ -1263,16 +1271,16 @@ impl Orchestrator {
         // 5. Target branches of open bot pull requests updated since their target was last read,
         // which may have retargeted them, newest first. Discovery shares its listing's, but
         // discovery stops while automatic work is paused; observation does not.
+        let target_stale = |thread: &StoredThread| {
+            thread.open
+                && thread.pull_request
+                && thread.target_read_at != Some(thread.updated_at)
+                && is_bot(&thread.author, thread.author_bot)
+        };
         let mut targets: Vec<&StoredThread> = pass
             .threads
             .values()
-            .filter(|thread| {
-                thread.open
-                    && thread.pull_request
-                    && thread.target_read_at != Some(thread.updated_at)
-                    && is_bot(&thread.author, thread.author_bot)
-                    && thread.read_due(READ_TARGET, now)
-            })
+            .filter(|thread| target_stale(thread) && thread.read_due(READ_TARGET, now))
             .collect();
         targets.sort_by_key(|thread| {
             (
@@ -1286,6 +1294,7 @@ impl Orchestrator {
             .map(|thread| thread.number)
             .take(TARGETS_PER_PASS)
             .collect();
+        let mut targets_status = None;
         for number in targets {
             match forge.pull_request_target(remote, number) {
                 Ok(target) => {
@@ -1306,17 +1315,38 @@ impl Orchestrator {
                         pass.put(thread);
                     }
                     if stops_reads(&error) {
+                        targets_status = Some(failure(SIGNAL_TARGETS, &error));
                         break;
                     }
                 }
             }
         }
+        // Until read, a bot's pull request counts as targeting the configured branch, so coverage
+        // waits for every one.
+        pass.signals.push(targets_status.unwrap_or_else(|| {
+            let behind: Vec<&StoredThread> =
+                pass.threads.values().filter(|t| target_stale(t)).collect();
+            if behind.is_empty() {
+                SignalUpdate::new(SIGNAL_TARGETS, SignalStatus::Current, None)
+            } else {
+                SignalUpdate::new(
+                    SIGNAL_TARGETS,
+                    SignalStatus::CatchingUp,
+                    Some(format!(
+                        "{} bot pull requests' target branches to read{}",
+                        behind.len(),
+                        failing_reads(&behind, READ_TARGET)
+                    )),
+                )
+            }
+        }));
     }
 
     fn save_pass(&self, mut pass: Pass, now: Timestamp) -> Result<()> {
         if pass.people_enrolled {
             for update in &mut pass.signals {
-                update.enrolled |= [SIGNAL_COMMENTS, SIGNAL_REVIEWS].contains(&update.signal);
+                update.enrolled |=
+                    [SIGNAL_COMMENTS, SIGNAL_REVIEWS, SIGNAL_TARGETS].contains(&update.signal);
             }
         }
         let changed: Vec<StoredThread> = pass

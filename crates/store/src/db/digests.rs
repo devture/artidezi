@@ -364,6 +364,20 @@ impl ConnectionDb {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The latest batch of each of a user's subscriptions, however many batches other
+    /// subscriptions created since, newest first.
+    pub fn latest_attention_digests(&self, user_id: &str) -> Result<Vec<DigestBatch>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {DIGEST_COLUMNS} FROM (SELECT *, ROW_NUMBER() OVER (
+                 PARTITION BY subscription_id ORDER BY created_at DESC, id DESC) AS position
+             FROM attention_digests WHERE user_id = ?1)
+             WHERE position = 1 ORDER BY created_at DESC, id DESC"
+        ))?;
+        Ok(stmt
+            .query_map([user_id], digest_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// What a subscription's accepted digests listed.
     pub fn attention_deliveries(&self, subscription_id: &str) -> Result<Vec<DeliveredItem>> {
         let mut stmt = self.conn.prepare_cached(
@@ -539,6 +553,56 @@ impl ConnectionDb {
 mod tests {
     use crate::Db;
     use crate::model::*;
+
+    #[test]
+    fn each_subscription_keeps_its_latest_batch_however_many_others_follow() {
+        let db = Db::open_in_memory().unwrap();
+        let insert = |id: &str, subscription: &str, state: &str, created: u32| {
+            db.connection()
+                .conn
+                .execute(
+                    "INSERT INTO attention_digests (id, subscription_id, user_id,
+                     subscription_version, destination, due_at, state, attempts, items, new_items,
+                     created_at) VALUES (?1, ?2, 'ann', 1, 'ann@example.com', ?3, ?4, 1, 0, 0, ?3)",
+                    rusqlite::params![
+                        id,
+                        subscription,
+                        format!(
+                            "2026-01-01T00:{:02}:{:02}.000000Z",
+                            created / 60,
+                            created % 60
+                        ),
+                        state
+                    ],
+                )
+                .unwrap();
+        };
+        insert("weekly-old", "weekly", "sent", 0);
+        insert("weekly-failed", "weekly", "failed", 1);
+        for n in 0..120 {
+            insert(&format!("daily-{n:03}"), "daily", "sent", 2 + n);
+        }
+        assert!(
+            !db.list_attention_digests("ann", 100)
+                .unwrap()
+                .iter()
+                .any(|batch| batch.subscription_id == "weekly")
+        );
+        let latest: Vec<(String, DigestState)> = db
+            .latest_attention_digests("ann")
+            .unwrap()
+            .into_iter()
+            .map(|batch| (batch.id, batch.state))
+            .collect();
+        assert_eq!(
+            latest,
+            [
+                ("daily-119".to_owned(), DigestState::Sent),
+                ("weekly-failed".to_owned(), DigestState::Failed)
+            ]
+        );
+        assert!(db.latest_attention_digests("bob").unwrap().is_empty());
+    }
 
     #[test]
     fn daily_subscriptions_and_batches_stored_before_schedules_existed_are_unchanged() {
