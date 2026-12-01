@@ -4109,7 +4109,7 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
     let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&reader), None, None);
     assert!(page.contains(r#"<span class="status attention-pill people">New issue</span>"#));
     // The forge page is the link, opened without a referrer; the title stays untrusted text.
-    assert!(page.contains(r#"href="https://code.example.org/org/role/issues/7" rel="noopener noreferrer" title="Open on the forge">org/role #7"#));
+    assert!(page.contains(r#"href="https://code.example.org/org/role/issues/7" target="_blank" rel="noopener noreferrer" title="Open on the forge">org/role #7"#));
     assert!(page.contains("&lt;b&gt;Crash&lt;/b&gt; on start"));
     assert!(!page.contains("Hidden issue"), "grants apply");
     let (_, _, page) = browser_request(base, "/attention?tab=stuck", Some(&reader), None, None);

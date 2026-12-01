@@ -186,7 +186,7 @@ fn row(
         r#"<div class="attention-row"><div class="attention-main"><h3 class="task-heading"><a class="text-link attention-link" href="{}"{}>{}{}</a><span class="status attention-pill {}">{}</span></h3><div class="task-meta">{title}<time datetime="{}" title="Open since {} — {}" data-waiting-time>{}</time></div></div><div class="attention-actions">{action}</div></div>"#,
         e(&link(item)),
         if item.links_to_forge() {
-            r#" rel="noopener noreferrer" title="Open on the forge""#
+            r#" target="_blank" rel="noopener noreferrer" title="Open on the forge""#
         } else {
             ""
         },
