@@ -41,6 +41,8 @@ struct State {
     observation_requests: u64,
     fail_next_observation: BTreeSet<String>,
     fail_next_reviews: BTreeSet<String>,
+    /// Target branches of pull requests only put where observation lists them; `main` otherwise.
+    observed_targets: BTreeMap<(String, u64), String>,
 }
 
 /// Clones share the same in-memory state, so a test can keep a handle after boxing one for the
@@ -182,6 +184,18 @@ impl FakeForge {
             .unwrap()
             .fail_next_observation
             .insert(remote.to_owned());
+    }
+
+    /// Retargets a pull request put where observation lists it, moving its update time to `at`,
+    /// as forges do.
+    pub fn retarget_thread(&self, remote: &str, number: u64, branch: &str, at: Timestamp) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(thread) = state.threads.get_mut(&(remote.to_owned(), number)) {
+            thread.updated_at = thread.updated_at.max(at);
+        }
+        state
+            .observed_targets
+            .insert((remote.to_owned(), number), branch.to_owned());
     }
 
     /// Fails the next review listing for `remote` with a temporary error.
@@ -475,7 +489,11 @@ impl ForgeAdapter for FakeForge {
                     body: thread.body.clone(),
                     author_login: thread.author.login.clone(),
                     source_branch: format!("observed/{number}"),
-                    target_branch: "main".into(),
+                    target_branch: state
+                        .observed_targets
+                        .get(&(remote.to_owned(), number))
+                        .cloned()
+                        .unwrap_or_else(|| "main".into()),
                     head_commit: CommitSha("0".repeat(40)),
                     merge_commit: None,
                     state: if thread.open {

@@ -31,8 +31,8 @@ const REPOSITORIES_PER_TICK: usize = 4;
 const BACKFILL_PER_PASS: usize = 10;
 /// Pull requests whose reviews are read per pass.
 const REVIEWS_PER_PASS: usize = 20;
-/// Pull requests from bots whose target branch is read individually per pass, when discovery's
-/// listing has not reported it.
+/// Pull requests from bots whose target branch is read individually per pass, when it changed
+/// since discovery's listing or the last read reported it.
 const TARGETS_PER_PASS: usize = 5;
 /// Allowance for the difference between ArtiDezi's clock and the forge's.
 const CLOCK_SKEW_SECONDS: i64 = 600;
@@ -170,6 +170,7 @@ pub fn ingest_thread(
             merged: listed.merged,
             draft: listed.draft,
             target_branch: None,
+            target_read_at: None,
             created_at: listed.created_at,
             updated_at: listed.updated_at,
             closed_at: listed.closed_at,
@@ -899,16 +900,27 @@ impl Orchestrator {
             }
         }));
 
-        // 5. Target branches of open bot pull requests that discovery has not reported.
-        let targets: Vec<u64> = pass
+        // 5. Target branches of open bot pull requests updated since their target was last read,
+        // which may have retargeted them, newest first. Discovery shares its listing's, but
+        // discovery stops while automatic work is paused; observation does not.
+        let mut targets: Vec<&StoredThread> = pass
             .threads
             .values()
             .filter(|thread| {
                 thread.open
                     && thread.pull_request
-                    && thread.target_branch.is_none()
+                    && thread.target_read_at != Some(thread.updated_at)
                     && is_bot(&thread.author, thread.author_bot)
             })
+            .collect();
+        targets.sort_by_key(|thread| {
+            (
+                thread.target_branch.is_some(),
+                std::cmp::Reverse(thread.updated_at),
+            )
+        });
+        let targets: Vec<u64> = targets
+            .into_iter()
             .map(|thread| thread.number)
             .take(TARGETS_PER_PASS)
             .collect();
@@ -917,6 +929,7 @@ impl Orchestrator {
                 Ok(pull) => {
                     let mut thread = pass.threads[&number].clone();
                     thread.target_branch = Some(pull.target_branch);
+                    thread.target_read_at = Some(thread.updated_at);
                     pass.put(thread);
                 }
                 Err(error) => {
@@ -1002,8 +1015,13 @@ impl Orchestrator {
             let Some(pull) = listed.iter().find(|pull| pull.number == thread.number) else {
                 continue;
             };
-            if thread.pull_request && thread.target_branch.as_deref() != Some(&pull.target_branch) {
+            // Current as of now, so at least as of the update time stored.
+            if thread.pull_request
+                && (thread.target_branch.as_deref() != Some(&pull.target_branch)
+                    || thread.target_read_at != Some(thread.updated_at))
+            {
                 thread.target_branch = Some(pull.target_branch.clone());
+                thread.target_read_at = Some(thread.updated_at);
                 changed.push(thread);
             }
         }

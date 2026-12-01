@@ -33,9 +33,10 @@ Items are grouped by project, oldest first, under these tabs:
 
 Each row links to the task, or to the incoming change when no task exists yet. Rows from
 observation link to the issue or pull request on the forge, marked with ↗, in a new tab. A pill
-says what is needed, for example **Review needed**, **Merge needed** or **Resume or close**. The quoted text in
-italics is the PR title from the forge, or the first line of a manual task; it is untrusted and shown
-only as a reminder. The age counts from when the problem began, not from when it became visible.
+says what is needed, for example **Review needed**, **Merge needed** or **Resume or close**. The
+quoted text in italics is the PR title from the forge, or the first line of a manual task; it is
+untrusted and shown only as a reminder. The age counts from when the problem began, not from when
+it became visible.
 
 An item continues while its subject stays unresolved: retries, rebases and new tasks for the same
 change keep the same item, so it is not reported again. It disappears once ArtiDezi observes that

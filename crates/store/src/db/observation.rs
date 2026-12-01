@@ -174,6 +174,7 @@ mod tests {
             merged: false,
             draft: false,
             target_branch: None,
+            target_read_at: None,
             created_at: at(0),
             updated_at: at(updated),
             closed_at: None,

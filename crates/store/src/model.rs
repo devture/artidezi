@@ -998,6 +998,10 @@ pub struct StoredThread {
     /// Pull requests: the branch they target, when a listing reported it.
     #[serde(default)]
     pub target_branch: Option<String>,
+    /// Pull requests: the update time at which `target_branch` was last read. A later update may
+    /// have retargeted it.
+    #[serde(default)]
+    pub target_read_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     #[serde(default)]

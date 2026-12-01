@@ -546,3 +546,29 @@ fn comments_read_before_their_thread_is_listed_are_not_lost() {
             .is_empty()
     );
 }
+
+#[test]
+fn retargeted_bot_pull_requests_lose_their_handler_while_paused() {
+    let mut w = World::new();
+    watch(&mut w);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(DAY);
+    w.forge
+        .put_thread("org/role", pull(1, "renovate[bot]", past));
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+    assert_eq!(items(&mut w, enrolled), vec![], "covered");
+
+    // Automatic work is paused, so discovery shares no listing; the pull request is retargeted.
+    w.orchestrator
+        .db
+        .set_discovery_paused(true, "test")
+        .unwrap();
+    let retargeted = enrolled + SignedDuration::from_secs(60);
+    w.forge
+        .retarget_thread("org/role", 1, "release-1", retargeted);
+    let pass = enrolled + SignedDuration::from_secs(601);
+    w.orchestrator.tick_at(pass).unwrap();
+    assert_eq!(items(&mut w, pass), vec![people(1, "uncovered_bot")]);
+}
