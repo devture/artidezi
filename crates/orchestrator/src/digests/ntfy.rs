@@ -7,7 +7,8 @@
 //! Messages go to ntfy's JSON publishing endpoint, the server's root URL, so that titles and
 //! bodies need no header encoding. Credentials are sent only to the configured server: redirects
 //! are not followed and proxy environment variables are ignored. A message counts as accepted only
-//! when the server answers with ntfy's JSON reply naming the new message's ID.
+//! when the server answers with ntfy's JSON reply naming the new message's ID, or when a success
+//! reply breaks off: ntfy answers only once the message is published.
 
 use std::time::Duration;
 
@@ -19,8 +20,9 @@ use super::render::plain;
 use super::{DigestMessage, SendError, Transport};
 use crate::{OrchestratorError, Result};
 
-/// The longest reply read from the server.
-const REPLY_LIMIT: u64 = 16_384;
+/// The longest reply read from the server. ntfy's reply repeats the message, a few kilobytes at
+/// most; a longer one comes from another site.
+const REPLY_LIMIT: u64 = 65_536;
 
 pub struct NtfyClient {
     agent: ureq::Agent,
@@ -116,27 +118,43 @@ impl NtfyClient {
             .body_mut()
             .with_config()
             .limit(REPLY_LIMIT)
-            .read_to_string()
-            .unwrap_or_default();
-        let json = serde_json::from_str::<serde_json::Value>(&reply).ok();
+            // Text in another encoding is a reply too, not a reply that broke off.
+            .lossy_utf8(true)
+            .read_to_string();
         if (200..300).contains(&status) {
+            let not_ntfy = || SendError {
+                message: format!(
+                    "the server answered HTTP {status} without an ntfy message ID; check that base_url points to the ntfy server"
+                ),
+                permanent: true,
+            };
+            let reply = match reply {
+                Ok(reply) => reply,
+                // Longer than any ntfy reply: a page of another site.
+                Err(ureq::Error::BodyExceedsLimit(_)) => return Err(not_ntfy()),
+                // ntfy sends its success status only after publishing, so the message is out: a
+                // retry would push it twice. A wrong host name that breaks off is caught on the
+                // next message.
+                Err(error) => {
+                    tracing::warn!(
+                        status,
+                        "the ntfy server's reply broke off after it accepted the digest: {error}"
+                    );
+                    return Ok(());
+                }
+            };
             // ntfy answers `{"id":"…","time":…,"event":"message",…}`. Anything else, such as a
             // sign-in page or another site on a wrong host name, did not publish the message.
-            let published = json
+            let published = serde_json::from_str::<serde_json::Value>(&reply)
+                .ok()
                 .as_ref()
                 .and_then(|value| value.get("id")?.as_str())
                 .is_some_and(|id| !id.is_empty());
-            return if published {
-                Ok(())
-            } else {
-                Err(SendError {
-                    message: format!(
-                        "the server answered HTTP {status} without an ntfy message ID; check that base_url points to the ntfy server"
-                    ),
-                    permanent: true,
-                })
-            };
+            return if published { Ok(()) } else { Err(not_ntfy()) };
         }
+        let json = reply
+            .ok()
+            .and_then(|reply| serde_json::from_str::<serde_json::Value>(&reply).ok());
         // ntfy explains refusals as `{"code":40301,"http":403,"error":"forbidden",...}`.
         let detail = json
             .as_ref()

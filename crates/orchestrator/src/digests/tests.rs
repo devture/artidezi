@@ -1969,6 +1969,26 @@ impl Received {
 /// A minimal HTTP server answering each request with the next of `replies` (status and body),
 /// then 200. Returns its port and what it received.
 fn fake_ntfy(replies: Vec<(u16, &'static str)>) -> (u16, Arc<Mutex<Vec<Received>>>) {
+    fake_ntfy_raw(
+        replies
+            .into_iter()
+            .map(|(status, reply)| {
+                let extra = if status == 302 {
+                    "Location: http://127.0.0.1:9/elsewhere\r\n"
+                } else {
+                    ""
+                };
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+            })
+            .collect(),
+    )
+}
+
+/// [`fake_ntfy`] with each response written as given, then closed.
+fn fake_ntfy_raw(replies: Vec<String>) -> (u16, Arc<Mutex<Vec<Received>>>) {
     use std::io::Read as _;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2005,19 +2025,11 @@ fn fake_ntfy(replies: Vec<(u16, &'static str)>) -> (u16, Arc<Mutex<Vec<Received>
                 headers,
                 body: String::from_utf8(body).unwrap(),
             });
-            let (status, reply) = replies.next().unwrap_or((200, r#"{"id":"x"}"#));
-            let extra = if status == 302 {
-                "Location: http://127.0.0.1:9/elsewhere\r\n"
-            } else {
-                ""
-            };
-            let _ = stream.write_all(
-                format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{reply}",
-                    reply.len()
-                )
-                .as_bytes(),
-            );
+            let reply = replies.next().unwrap_or_else(|| {
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"id\":\"x\"}"
+                    .into()
+            });
+            let _ = stream.write_all(reply.as_bytes());
         }
     });
     (port, received)
@@ -2110,6 +2122,38 @@ fn the_ntfy_transport_publishes_json_with_credentials_and_classifies_refusals() 
             "{error:?}"
         );
     }
+    // ntfy's reply repeats the message, so a long one is still read.
+    let long = format!(r#"{{"id":"x","message":"{}"}}"#, "x".repeat(60_000));
+    let (port, _) = fake_ntfy_raw(vec![format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{long}",
+        long.len()
+    )]);
+    ntfy_client(port, ntfy::NtfyCredentials::Token("tk".into()))
+        .publish(&sample_push())
+        .unwrap();
+    // A success far longer than any ntfy reply is another site's page.
+    let page = format!("<html>{}</html>", "x".repeat(70_000));
+    let (port, _) = fake_ntfy_raw(vec![format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
+    )]);
+    let error = ntfy_client(port, ntfy::NtfyCredentials::Token("tk".into()))
+        .publish(&sample_push())
+        .unwrap_err();
+    assert!(error.permanent, "{error:?}");
+    assert!(
+        error.message.contains("without an ntfy message ID"),
+        "{error:?}"
+    );
+    // A success whose reply breaks off: ntfy answers only after publishing, so the message is
+    // sent, and sending it again would push it twice.
+    let (port, received) = fake_ntfy_raw(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"id\":".into(),
+    ]);
+    ntfy_client(port, ntfy::NtfyCredentials::Token("tk".into()))
+        .publish(&sample_push())
+        .unwrap();
+    assert_eq!(received.lock().unwrap().len(), 1);
     // Rate limits and server errors pass.
     for status in [429, 500, 503] {
         let (port, _) = fake_ntfy(vec![(status, "{}")]);

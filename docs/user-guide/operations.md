@@ -237,6 +237,8 @@ Credentials go to the configured server only: redirects are not followed and pro
 variables are ignored. Certificates are verified against the system's trust store. A message counts
 as sent only when the server answers with ntfy's reply naming the new message; any other success,
 such as a sign-in page from a proxy in front of the wrong host, is a failure that is not retried.
+A success whose reply breaks off, for example at the timeout, counts as sent: ntfy answers only
+after publishing, so sending again would push the message twice.
 The timeout is at most 120 seconds, since push and email digests are sent in the same pass. Delivery is the same as
 for email, with the same batches, checks before every attempt, rate limits and retries: rate
 limits (429), timeouts and server errors are retried, other refusals such as rejected credentials
