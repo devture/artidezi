@@ -959,8 +959,12 @@ pub struct RenovateHealth {
     /// The open Dependency Dashboard issue, if one was found.
     #[serde(default)]
     pub dashboard: Option<u64>,
+    /// The account whose activity `last_activity_at` is: the dashboard's author.
+    #[serde(default)]
+    pub author: Option<String>,
     /// The latest Renovate activity seen: the dashboard's last change, or the newest update to a
-    /// pull request or comment of the dashboard's author.
+    /// pull request of the dashboard's author. Kept across checks while the author stays the
+    /// same, so forgetting closed pull requests never moves it back.
     #[serde(default)]
     pub last_activity_at: Option<Timestamp>,
     /// An open issue in which Renovate asks for its configuration to be fixed.

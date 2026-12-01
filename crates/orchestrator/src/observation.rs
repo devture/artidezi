@@ -278,8 +278,14 @@ pub fn renovate_health(
     }
     let author = dashboard.or(action).map(|thread| thread.author.as_str());
     // Renovate rewrites its dashboard only when its content changes, so its pull requests count
-    // as signs of life too.
-    let last_activity_at = threads
+    // as signs of life too. Closed ones are forgotten after a while, so what was seen of the same
+    // account before still counts.
+    let same_author = previous
+        .author
+        .as_deref()
+        .zip(author)
+        .is_some_and(|(previous, author)| previous.eq_ignore_ascii_case(author));
+    let observed = threads
         .iter()
         .filter(|thread| {
             author.is_some_and(|author| thread.author.eq_ignore_ascii_case(author))
@@ -287,6 +293,7 @@ pub fn renovate_health(
         })
         .map(|thread| thread.updated_at)
         .max();
+    let last_activity_at = observed.max(previous.last_activity_at.filter(|_| same_author));
     let problems = dashboard
         .and_then(|dashboard| dashboard.body.as_deref())
         .map(dashboard_problems)
@@ -302,6 +309,7 @@ pub fn renovate_health(
     });
     Some(RenovateHealth {
         dashboard: dashboard.map(|thread| thread.number),
+        author: author.map(str::to_owned),
         last_activity_at,
         config_error,
         config_error_since,
@@ -850,7 +858,13 @@ impl Orchestrator {
                     ));
                 }
                 None => {
-                    pass.repository.renovate = RenovateHealth::default();
+                    // The activity seen stays, should the dashboard come back.
+                    let previous = std::mem::take(&mut pass.repository.renovate);
+                    pass.repository.renovate = RenovateHealth {
+                        author: previous.author,
+                        last_activity_at: previous.last_activity_at,
+                        ..RenovateHealth::default()
+                    };
                     pass.signals.push(SignalUpdate::new(
                         SIGNAL_RENOVATE,
                         SignalStatus::Unknown,
@@ -1422,7 +1436,10 @@ mod tests {
     }
 
     fn bots(login: &str, marked: bool) -> bool {
-        marked || login.eq_ignore_ascii_case("renovate") || login.eq_ignore_ascii_case("artidezi")
+        marked
+            || login.eq_ignore_ascii_case("renovate")
+            || login.eq_ignore_ascii_case("updater")
+            || login.eq_ignore_ascii_case("artidezi")
     }
 
     fn classify_at(
@@ -2096,6 +2113,34 @@ mod tests {
             Some(at(7 * DAY)),
             "keeps its start"
         );
+    }
+
+    #[test]
+    fn renovate_activity_outlives_forgotten_pull_requests() {
+        let is_bot = |thread: &StoredThread| bots(&thread.author, thread.author_bot);
+        let mut dashboard = stored(20, "renovate", 0);
+        dashboard.title = DASHBOARD_TITLE.into();
+        dashboard.updated_at = at(DAY);
+        let mut update = stored(21, "renovate", 0);
+        update.pull_request = true;
+        update.open = false;
+        update.updated_at = at(29 * DAY);
+        let seen = renovate_health(
+            &[dashboard.clone(), update],
+            &is_bot,
+            &RenovateHealth::default(),
+            at(30 * DAY),
+        )
+        .unwrap();
+        assert_eq!(seen.last_activity_at, Some(at(29 * DAY)));
+        // The closed pull request is forgotten later: what was seen of Renovate stays.
+        let later = renovate_health(&[dashboard.clone()], &is_bot, &seen, at(60 * DAY)).unwrap();
+        assert_eq!(later.last_activity_at, Some(at(29 * DAY)));
+        // Activity of another account says nothing about this one.
+        let mut other = dashboard;
+        other.author = "updater".into();
+        let other = renovate_health(&[other], &is_bot, &seen, at(60 * DAY)).unwrap();
+        assert_eq!(other.last_activity_at, Some(at(DAY)));
     }
 
     #[test]

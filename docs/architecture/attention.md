@@ -293,7 +293,9 @@ from what Renovate itself leaves, from threads whose author is a bot:
   credentials` issue;
 - ERROR lines mentioning configuration under the dashboard's `## Repository Problems`, at most five,
   kept as untrusted text;
-- the latest update to the dashboard or to a pull request by the dashboard's author.
+- the latest update to the dashboard or to a pull request by the dashboard's author. It is kept
+  with that author across checks (`RenovateHealth::author`), so forgetting closed pull requests
+  after 30 days never moves it back; a different author starts over.
 
 A configuration issue or problem gives `renovate:<project>/<repository id>:config`
 (`renovate_config_error`) from when it was first seen; no activity for `renovate_stale_days` (30 by

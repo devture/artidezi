@@ -939,3 +939,60 @@ fn dismissed_change_requests_no_longer_count() {
     observe(&mut w, next);
     assert!(items(&mut w, next).is_empty());
 }
+
+#[test]
+fn renovate_activity_outlives_forgotten_pull_requests() {
+    let mut w = World::new();
+    watch(&mut w);
+    w.orchestrator
+        .config
+        .instance
+        .attention
+        .observation
+        .renovate_stale_days = 60;
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(40 * DAY);
+    w.forge.put_thread(
+        "org/role",
+        thread(1, "renovate[bot]", "Dependency Dashboard", past),
+    );
+    w.forge.put_thread(
+        "org/role",
+        pull(2, "renovate[bot]", t0 - SignedDuration::from_secs(DAY)),
+    );
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+    // Renovate's pull request is merged, then quiet: after 30 days it is forgotten.
+    let merged = enrolled + SignedDuration::from_secs(60);
+    w.forge.put_thread(
+        "org/role",
+        ObservedThread {
+            open: false,
+            merged: true,
+            updated_at: merged,
+            closed_at: Some(merged),
+            ..pull(2, "renovate[bot]", t0 - SignedDuration::from_secs(DAY))
+        },
+    );
+    let mut now = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, now);
+    for _ in 0..4 {
+        now += SignedDuration::from_secs(8 * DAY);
+        observe(&mut w, now);
+    }
+    assert!(
+        w.orchestrator
+            .db
+            .list_observed_threads(Some("fake/org/role"))
+            .unwrap()
+            .iter()
+            .all(|thread| thread.number != 2),
+        "forgotten"
+    );
+    // Renovate health is checked again without it.
+    now += SignedDuration::from_secs(DAY);
+    observe(&mut w, now);
+    // 33 days after its last activity Renovate is not stale yet, with a 60-day threshold.
+    assert!(items(&mut w, now).is_empty(), "{:?}", items(&mut w, now));
+}
