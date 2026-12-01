@@ -637,6 +637,64 @@ textarea.auto-grow { overflow-y: hidden; }
 .digest-note.failing { padding: 10px 14px; color: #8e382a; background: #fff0ec; border: 1px solid #eac5ba; border-radius: 8px; }
 .digest-note .icon { width: 18px; height: 18px; margin-right: 6px; vertical-align: -3px; }
 .notifications-intro { margin-bottom: 16px; }
+.notifications-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+/* What can I stop watching? A table on wide screens, one card per repository on narrow ones. */
+.coverage-intro p { margin: 0 0 10px; max-width: 80ch; }
+.coverage-intro p:last-child { margin-bottom: 0; }
+.coverage-board > .attention-summary { border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0; }
+.coverage-group { overflow-x: auto; }
+/* Fixed columns line up across the project groups. */
+.coverage-table { width: 100%; border-collapse: collapse; font-size: 1rem; table-layout: fixed; }
+.coverage-table col.coverage-col-repository { width: 19%; }
+.coverage-table col.coverage-col-check { width: 12%; }
+.coverage-table col.coverage-col-digests { width: 17%; }
+.coverage-table col.coverage-col-verdict { width: 28%; }
+.coverage-table th, .coverage-table td { padding: 12px 14px; text-align: left; vertical-align: top; border-top: 1px solid #eef2f4; }
+.coverage-table thead th { padding-block: 8px; color: var(--muted); font-weight: 500; border-top: 0; white-space: nowrap; }
+.coverage-table th:first-child, .coverage-table td:first-child { padding-left: 20px; }
+.coverage-table th:last-child, .coverage-table td:last-child { padding-right: 20px; }
+.coverage-table tbody th { font-weight: 600; overflow-wrap: anywhere; }
+.coverage-table .forge-link { font-weight: 600; }
+.coverage-state { display: inline-flex; align-items: center; border-radius: 6px; padding: 2px 8px; font-weight: 500; background: #edf0f2; color: #536473; }
+.coverage-state.covered { background: #eaf4ec; color: #336846; }
+.coverage-state.gap { background: #fbeade; color: #934922; }
+.coverage-state.behind { background: #fff0d4; color: #83570e; }
+.coverage-detail { display: block; margin-top: 4px; color: var(--muted); font-weight: 400; overflow-wrap: anywhere; }
+.coverage-missing { color: #934922; }
+.coverage-digest { display: block; }
+.coverage-digest + .coverage-digest { margin-top: 8px; }
+.coverage-digest .badge { padding: 1px 7px; }
+.badge.failing { background: #fff0ec; color: #8e382a; }
+.badge.paused { background: #fff0c2; color: #765500; }
+.status.coverage-pill { white-space: normal; }
+.status.coverage-pill.safe { background: #eaf4ec; color: #336846; }
+.status.coverage-pill.keep { background: #fff0d4; color: #83570e; }
+.status.coverage-pill.digest { background: #e9f0fb; color: #345c91; }
+.status.coverage-pill.yours { background: #edf0f2; color: #536473; }
+.coverage-why { margin: 8px 0 0; padding-left: 18px; color: var(--muted); overflow-wrap: anywhere; }
+p.coverage-why { padding-left: 0; }
+.coverage-why li + li { margin-top: 4px; }
+.coverage-why .forge-link { display: inline-flex; font-weight: 400; }
+@media (max-width: 1100px) {
+  .coverage-group { overflow-x: visible; }
+  .coverage-table, .coverage-table tbody, .coverage-table tr, .coverage-table th, .coverage-table td { display: block; }
+  .coverage-table colgroup { display: none; }
+  .coverage-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .coverage-table tr { padding: 14px 20px; border-top: 1px solid #eef2f4; }
+  .coverage-table tbody th, .coverage-table td, .coverage-table th:first-child, .coverage-table td:first-child, .coverage-table td:last-child { padding: 6px 0; border: 0; min-width: 0; }
+  .coverage-table td { display: grid; grid-template-columns: minmax(8rem, 11rem) minmax(0, 1fr); gap: 4px 12px; align-items: start; }
+  .coverage-table td > * { grid-column: 2; }
+  .coverage-table td::before { content: attr(data-label); grid-column: 1; grid-row: 1 / span 4; color: var(--muted); }
+  .coverage-table td > .coverage-state, .coverage-table td > .status { justify-self: start; }
+  .coverage-table td.coverage-verdict { display: block; margin-top: 6px; padding-top: 10px; border-top: 1px dashed var(--line); }
+  .coverage-table td.coverage-verdict::before { display: none; }
+}
+@media (max-width: 720px) {
+  .coverage-table tr { padding-inline: 16px; }
+  .coverage-table td { grid-template-columns: minmax(0, 1fr); }
+  .coverage-table td::before { grid-row: auto; }
+  .coverage-table td > * { grid-column: 1; }
+}
 .subscriptions-empty { padding: 28px 16px; border: 1px dashed #c6d3da; border-radius: 10px; }
 .subscriptions-empty h3 { font-size: 1.125rem; margin: 0 0 6px; }
 .subscription-list { display: flex; flex-direction: column; gap: 12px; }

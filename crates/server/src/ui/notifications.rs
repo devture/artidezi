@@ -489,7 +489,8 @@ pub(in super::super) fn section(token: &Session, view: &NotificationsView) -> St
         String::new()
     };
     let mut body = format!(
-        r#"<section class="panel" id="notifications"><header class="card-header notifications-header"><h2>Notifications</h2>{add}</header>"#
+        r#"<section class="panel" id="notifications"><header class="card-header notifications-header"><h2>Notifications</h2><div class="notifications-actions"><a class="button secondary" href="/account/coverage">{}What can I stop watching?</a>{add}</div></header>"#,
+        icon("eye")
     );
     match (&view.address, view.email_enabled) {
         (_, false) => body.push_str(

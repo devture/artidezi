@@ -12,6 +12,9 @@ pub(super) use incoming::{incoming_changes, incoming_url};
 mod attention;
 pub(super) use attention::{AttentionSummary, SNOOZES, TABS, attention};
 
+#[path = "coverage.rs"]
+mod coverage;
+pub(super) use coverage::coverage;
 #[path = "notifications.rs"]
 mod notifications;
 pub(super) use notifications::{

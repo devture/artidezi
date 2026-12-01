@@ -4162,3 +4162,262 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
     let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
     assert!(page.contains("Needs a decision · Stuck"), "{page}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coverage_preview_reports_what_each_user_can_stop_watching() {
+    use artidezi_store::db::SignalUpdate;
+    use artidezi_store::model::{
+        AttentionKind, DigestCadence, ObservedRepository, RenovateHealth, SignalStatus,
+        SubscriptionScope, SubscriptionSettings,
+    };
+    let mut config = notifications_config(true);
+    let roles = config.projects.get_mut("roles").unwrap();
+    let mut docs = roles.repositories["role"].clone();
+    docs.remote = "org/docs".into();
+    roles.repositories.insert("docs".into(), docs);
+    roles.pull_requests = Some(
+        serde_json::from_value(serde_json::json!({
+            "poll_interval_seconds": 60,
+            "settle_seconds": 0,
+            "max_runs_per_pull_request": 2,
+            "max_active_tasks": 1,
+            "repositories": ["role"],
+            "handlers": [{
+                "id": "renovate",
+                "authors": ["renovate"],
+                "action": "assess",
+                "mode": "publish",
+                "require_successful_checks": false,
+                "instructions": "Assess the update."
+            }]
+        }))
+        .unwrap(),
+    );
+    let mut hidden = config.projects["roles"].clone();
+    hidden.description = "Hidden project".into();
+    hidden.repositories.get_mut("role").unwrap().remote = "org/secret-repo".into();
+    config.projects.insert("other".into(), hidden);
+    let w = world_configured_with(
+        Some(UiConfig::new(false)),
+        Duration::from_secs(60),
+        config,
+        |_| {},
+    )
+    .await;
+    let settings = |kinds: Vec<AttentionKind>, scope, projects: Vec<String>| SubscriptionSettings {
+        name: "<b>Daily</b>".into(),
+        cadence: DigestCadence::Daily,
+        time: "09:00".into(),
+        weekday: None,
+        scope,
+        projects,
+        kinds,
+        reminder_days: None,
+    };
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        for user in [
+            test_ui_user("owner", "Owner", true, BTreeMap::new()),
+            test_ui_user(
+                "reader",
+                "Reader",
+                false,
+                BTreeMap::from([("roles".into(), UiGrant::Read)]),
+            ),
+        ] {
+            o.db.create_ui_user(&user).unwrap();
+        }
+        let now = Timestamp::now();
+        for remote in ["org/role", "org/secret-repo"] {
+            let key = format!("fake/{remote}");
+            o.db.save_observation(
+                &ObservedRepository {
+                    key: key.clone(),
+                    forge: "fake".into(),
+                    remote: remote.into(),
+                    enrolled_at: Some(now),
+                    next_at: now,
+                    threads_watermark: None,
+                    threads_listed_at: None,
+                    comments_watermark: None,
+                    last_full_at: Some(now),
+                    renovate_checked_at: Some(now),
+                    renovate: RenovateHealth {
+                        dashboard: Some(3),
+                        ..RenovateHealth::default()
+                    },
+                    unlisted_comments: BTreeMap::new(),
+                    people_enrolled_at: Some(now),
+                },
+                &[],
+                &["threads", "comments", "reviews", "renovate"]
+                    .map(|signal| SignalUpdate::new(signal, SignalStatus::Current, None)),
+                now,
+            )
+            .unwrap();
+        }
+        for user in ["reader", "owner"] {
+            o.db.create_attention_subscription(
+                user,
+                &settings(
+                    vec![AttentionKind::Decision, AttentionKind::Stuck],
+                    SubscriptionScope::All,
+                    vec![],
+                ),
+                (None, None),
+                10,
+                now,
+            )
+            .unwrap();
+        }
+    }
+    let base = &w.base_url;
+    let (code, headers, _) = browser_request(base, "/account/coverage", None, None, None);
+    assert_eq!(
+        (code, headers["location"].to_str().unwrap()),
+        (303, "/login")
+    );
+
+    let reader = login_named_browser(base, "reader", UI_PASSWORD);
+    let (_, _, account) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(account.contains(r#"href="/account/coverage""#), "{account}");
+    assert!(account.contains("What can I stop watching?"));
+
+    let (code, _, page) = browser_request(base, "/account/coverage", Some(&reader), None, None);
+    assert_eq!(code, 200);
+    // The breadcrumb leads back to the account; the intro says who unwatches.
+    assert!(page.contains(r#"<a href="/account">Account</a>"#));
+    assert!(page.contains("Unwatching is your own choice, made on the forge"));
+    for heading in [
+        "Repository",
+        "Decisions &amp; stuck",
+        "From people",
+        "Renovate",
+        "Your digests",
+        "Verdict",
+    ] {
+        assert!(
+            page.contains(&format!(r#"<th scope="col">{heading}</th>"#)),
+            "{heading}"
+        );
+    }
+    // Grants apply: only the readable project's repositories are listed.
+    assert!(!page.contains("org/secret-repo"), "grants apply");
+    assert!(!page.contains("Hidden project"));
+    let row = |page: &str, remote: &str| -> String {
+        let start = page
+            .find(&format!("<span>{remote}</span>"))
+            .unwrap_or_else(|| panic!("{remote} listed: {page}"));
+        let start = page[..start].rfind("<tr ").unwrap();
+        let end = start + page[start..].find("</tr>").unwrap();
+        page[start..end].to_owned()
+    };
+    let role = row(&page, "org/role");
+    // Every cell names its column for the stacked mobile layout.
+    for label in [
+        "Repository",
+        "Decisions &amp; stuck",
+        "From people",
+        "Renovate",
+        "Your digests",
+        "Verdict",
+    ] {
+        assert!(
+            role.contains(&format!(r#"data-label="{label}""#)),
+            "{label}: {role}"
+        );
+    }
+    assert!(role.contains(r#"<span class="coverage-state covered">Assessed</span>"#));
+    assert!(role.contains("Dashboard #3"));
+    assert!(role.contains("Add “From people” to a digest"), "{role}");
+    assert!(role.contains("Missing: From people"));
+    // The subscription's name is escaped, and the fix opens its form.
+    assert!(role.contains("&lt;b&gt;Daily&lt;/b&gt;"));
+    assert!(!role.contains("<b>Daily</b>"));
+    assert!(
+        role.contains(r#"#subscription-form">Edit “&lt;b&gt;Daily&lt;/b&gt;”</a>"#),
+        "{role}"
+    );
+    // The repository opens on the forge, where it is unwatched.
+    assert!(role.contains(
+        r#"href="http://fake.invalid/org/role" target="_blank" rel="noopener noreferrer""#
+    ));
+    let docs = row(&page, "org/docs");
+    assert!(docs.contains("Keep watching: not observed"), "{docs}");
+    assert!(docs.contains(r#"href="/projects?q=roles">Project settings</a>"#));
+
+    // With every kind in the digest the observed repository is safe; the other still is not.
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        let subscription =
+            o.db.list_attention_subscriptions(Some("reader"))
+                .unwrap()
+                .remove(0);
+        o.db.update_attention_subscription(
+            "reader",
+            &subscription.id,
+            subscription.version,
+            &settings(
+                vec![
+                    AttentionKind::Decision,
+                    AttentionKind::People,
+                    AttentionKind::Stuck,
+                ],
+                SubscriptionScope::All,
+                vec![],
+            ),
+            (None, None),
+            Timestamp::now(),
+        )
+        .unwrap();
+    }
+    let (_, _, page) = browser_request(base, "/account/coverage", Some(&reader), None, None);
+    let role = row(&page, "org/role");
+    assert!(
+        role.contains(r#"<tr class="coverage-row verdict-safe">"#),
+        "{role}"
+    );
+    assert!(role.contains("Safe to unwatch"));
+    assert!(row(&page, "org/docs").contains("Keep watching"));
+    assert!(
+        page.contains("<dt>Safe to unwatch</dt><dd>1</dd>"),
+        "{page}"
+    );
+
+    // Leaving the project out of every digest is the user's choice.
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        let subscription =
+            o.db.list_attention_subscriptions(Some("reader"))
+                .unwrap()
+                .remove(0);
+        o.db.update_attention_subscription(
+            "reader",
+            &subscription.id,
+            subscription.version,
+            &settings(
+                vec![AttentionKind::Decision],
+                SubscriptionScope::Except,
+                vec!["roles".into()],
+            ),
+            (None, None),
+            Timestamp::now(),
+        )
+        .unwrap();
+    }
+    let (_, _, page) = browser_request(base, "/account/coverage", Some(&reader), None, None);
+    assert!(row(&page, "org/role").contains("Your choice"));
+    assert!(page.contains("<dt>Your choice</dt><dd>2</dd>"), "{page}");
+
+    // An administrator reads every project; without an address their digests are not sent, and
+    // System items, which they may subscribe to, never decide a row.
+    let owner = login_named_browser(base, "owner", UI_PASSWORD);
+    let (_, _, page) = browser_request(base, "/account/coverage", Some(&owner), None, None);
+    let secret = row(&page, "org/secret-repo");
+    assert!(
+        secret.contains("Keep watching: digests are not sent"),
+        "{secret}"
+    );
+    assert!(secret.contains("your account has no email address"));
+    assert!(secret.contains(r#"href="/account#notifications">Notifications</a>"#));
+}

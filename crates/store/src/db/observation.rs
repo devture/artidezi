@@ -4,6 +4,7 @@
 //! Attention observation's inventory of watched repositories, their threads and freshness.
 
 use super::*;
+use std::collections::BTreeMap;
 
 /// Closed threads are kept this long, so that a reopening is recognized, then forgotten.
 const CLOSED_RETENTION_SECONDS: i64 = 30 * 86_400;
@@ -53,6 +54,20 @@ impl ConnectionDb {
         )?;
         let rows = stmt.query_map([repository], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    /// How many open threads of each repository dropped their replies (`replies_overflow`), so
+    /// give no item, keyed by repository. Repositories without any are left out.
+    pub fn count_overflowing_threads(&self) -> Result<BTreeMap<String, u64>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT repository, COUNT(*) FROM observed_threads
+             WHERE open = 1 AND json_extract(data, '$.replies_overflow') = 1
+             GROUP BY repository",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn list_observation_signals(&self) -> Result<Vec<ObservationSignal>> {
@@ -352,5 +367,38 @@ mod tests {
         let stored: StoredThread =
             serde_json::from_str(&serde_json::to_string(&thread).unwrap()).unwrap();
         assert_eq!(stored, thread);
+    }
+
+    #[test]
+    fn open_threads_that_dropped_their_replies_are_counted_per_repository() {
+        let mut db = ConnectionDb::open_in_memory().unwrap();
+        let repo = repository();
+        let overflowing = |number, open| StoredThread {
+            replies_overflow: true,
+            ..thread(number, open, 5)
+        };
+        db.save_observation(
+            &repo,
+            &[
+                overflowing(1, true),
+                overflowing(2, true),
+                overflowing(3, false),
+                thread(4, true, 5),
+            ],
+            &[],
+            at(10),
+        )
+        .unwrap();
+        let other = ObservedRepository {
+            key: "forge/org/lib".into(),
+            remote: "org/lib".into(),
+            ..repository()
+        };
+        db.save_observation(&other, &[thread(1, true, 5)], &[], at(10))
+            .unwrap();
+        assert_eq!(
+            db.count_overflowing_threads().unwrap(),
+            BTreeMap::from([("forge/org/app".to_owned(), 2)])
+        );
     }
 }

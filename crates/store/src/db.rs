@@ -691,6 +691,10 @@ impl Db {
         self.connection().list_observed_threads(repository)
     }
 
+    pub fn count_overflowing_threads(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        self.connection().count_overflowing_threads()
+    }
+
     pub fn list_observation_signals(&self) -> Result<Vec<ObservationSignal>> {
         self.connection().list_observation_signals()
     }

@@ -142,6 +142,19 @@ try {
       break;
     }
   }
+  // "What can I stop watching?": a table on wide screens, one stacked card per repository on narrow ones.
+  async function checkCoverage(size) {
+    await go('/account');
+    await evaluate("document.querySelector('a[href=\"/account/coverage\"]').click()");
+    await until("location.pathname === '/account/coverage' && !!document.querySelector('.coverage-board')", 'coverage page from Account');
+    assert(await evaluate("!!document.querySelector('.coverage-intro') && !!document.querySelector('.coverage-summary')"), 'Coverage explains itself and counts verdicts');
+    if (await evaluate("!!document.querySelector('.coverage-row')")) {
+      const stacked = await evaluate("getComputedStyle(document.querySelector('.coverage-table td')).display === 'grid'");
+      assert.equal(stacked, size === 'mobile', 'Coverage rows stack only on narrow screens');
+      assert(await evaluate("[...document.querySelectorAll('.coverage-row')].every(row => !!row.querySelector('.coverage-pill'))"), 'Every repository has a verdict');
+    }
+    await screenshot(`coverage-${size}`);
+  }
   async function create(instructions, agentProfile) {
     await go('/tasks/new?project=playground');
     await evaluate(`document.querySelector('#instructions').value = ${JSON.stringify(instructions)};
@@ -199,6 +212,7 @@ try {
   assert(await evaluate("!document.querySelector('#browser-timezone').disabled"), 'Browser zone shortcut is ready');
   assert(await evaluate("Math.abs(document.querySelector('#account-timezone').previousElementSibling.getBoundingClientRect().top - document.querySelector('#browser-timezone').getBoundingClientRect().top) < 2"), 'Time zone selector and browser shortcut share a row');
   await screenshot('account-desktop');
+  await checkCoverage('desktop');
   await go('/tasks');
   await screenshot('tasks-desktop');
   await go('/tasks?filter=done');
@@ -479,6 +493,7 @@ try {
   await screenshot('account-mobile');
   assert(await evaluate("document.querySelector('#browser-timezone').getBoundingClientRect().top > document.querySelector('#account-timezone').previousElementSibling.getBoundingClientRect().top"), 'Time zone controls stack on mobile');
   await checkAttention('mobile');
+  await checkCoverage('mobile');
   if (inspectTask) {
     await go('/tasks/' + inspectTask);
     await screenshot('existing-task-mobile');
@@ -567,7 +582,7 @@ try {
   await until("location.pathname === '/login' && !!document.querySelector('#password')", 'mobile logout');
   await screenshot('login-mobile');
   assert.deepEqual(browserErrors, [], 'No JavaScript or CSP errors expected');
-  console.log('PASS: browser login, self-service account page, hashed asset caching, task/revision/failure flows, live search and counters, stale search protection, inline instructions and no-JavaScript fallback, draft and attempt-selection preservation, stable status tabs, searchable project filters, numeric task links, profile navigation, direct logs, visible activity and evidence pages, close confirmation, Attention tabs and snooze menu, 16px minimum text and responsive layouts through 2560px');
+  console.log('PASS: browser login, self-service account page, hashed asset caching, task/revision/failure flows, live search and counters, stale search protection, inline instructions and no-JavaScript fallback, draft and attempt-selection preservation, stable status tabs, searchable project filters, numeric task links, profile navigation, direct logs, visible activity and evidence pages, close confirmation, Attention tabs and snooze menu, coverage table and stacked mobile cards, 16px minimum text and responsive layouts through 2560px');
   console.log(`PASS: ${completedSources.length} existing shadow assessments checked without submitting work`);
   console.log(`Screenshots: ${screenshots}`);
 } finally {

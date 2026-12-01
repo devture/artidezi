@@ -107,6 +107,7 @@ pub(super) fn router(api: SharedState, config: UiConfig) -> Router {
         .route("/account", get(account))
         .route("/account/password", post(change_password))
         .route("/account/timezone", post(change_timezone))
+        .route("/account/coverage", get(coverage))
         .route("/account/notifications", post(subscriptions::save))
         .route(
             "/account/notifications/state",
@@ -613,6 +614,54 @@ async fn account_html(
         timezone_error,
         &view,
     )))
+}
+
+/// "What can I stop watching?": coverage of each readable repository, from stored state only.
+async fn coverage(State(state): State<UiState>, headers: HeaderMap) -> Result<Response, UiError> {
+    let Some(session) = session(&state, &headers).await? else {
+        return Ok(Redirect::to("/login").into_response());
+    };
+    let access = session.access.clone();
+    let (config, rows, subscriptions) = with_state(&state.api, move |o| {
+        let config = o.config.clone();
+        let projects: Vec<String> = config
+            .projects
+            .keys()
+            .filter(|project| access.can_read(project))
+            .cloned()
+            .collect();
+        let subscriptions = o.db.list_attention_subscriptions(Some(&access.id))?;
+        let digests = o.db.list_attention_digests(&access.id, 100)?;
+        let repositories = o.db.list_observed_repositories()?;
+        let signals = o.db.list_observation_signals()?;
+        let overflowing = o.db.count_overflowing_threads()?;
+        let undeliverable = render::digests_unavailable(
+            config
+                .instance
+                .notifications
+                .as_ref()
+                .is_some_and(|n| n.email.is_some()),
+            artidezi_orchestrator::digests::destination(&config, &access.id).is_some(),
+        );
+        let rows = artidezi_orchestrator::coverage::preview(
+            &artidezi_orchestrator::coverage::CoverageInput {
+                config: &config,
+                projects: &projects,
+                repositories: &repositories,
+                signals: &signals,
+                overflowing: &overflowing,
+                subscriptions: &subscriptions,
+                digests: &digests,
+                undeliverable,
+                discovery_paused: o.db.discovery_paused()?,
+                now: Timestamp::now(),
+            },
+        );
+        Ok((config, rows, subscriptions))
+    })
+    .await?;
+    let config = visible_config(config, &session.access, false);
+    Ok(Html(render::coverage(&session, &config, &rows, &subscriptions)).into_response())
 }
 
 #[derive(Deserialize)]
