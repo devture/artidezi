@@ -183,18 +183,28 @@ fn row(
         None => snooze_control(token, item, tab),
     };
     format!(
-        r#"<div class="attention-row"><div class="attention-main"><h3 class="task-heading"><a class="text-link attention-link" href="{}"{}>{}{}</a><span class="status attention-pill {}">{}</span></h3><div class="task-meta">{title}<time datetime="{}" title="Open since {} — {}" data-waiting-time>{}</time></div></div><div class="attention-actions">{action}</div></div>"#,
+        r#"<div class="attention-row"><div class="attention-main"><h3 class="task-heading"><a class="text-link attention-link{}" href="{}"{}>{}</a><span class="status attention-pill {}">{}</span></h3><div class="task-meta">{title}<time datetime="{}" title="Open since {} — {}" data-waiting-time>{}</time></div></div><div class="attention-actions">{action}</div></div>"#,
+        if item.links_to_forge() {
+            " forge-link"
+        } else {
+            ""
+        },
         e(&link(item)),
         if item.links_to_forge() {
             r#" target="_blank" rel="noopener noreferrer" title="Open on the forge""#
         } else {
             ""
         },
-        e(&item.details.label),
+        // Forge links share the leading forge icon and trailing external-link icon.
         if item.links_to_forge() {
-            icon("external")
+            format!(
+                "{}<span>{}</span>{}",
+                icon("forge"),
+                e(&item.details.label),
+                icon("external")
+            )
         } else {
-            String::new()
+            e(&item.details.label)
         },
         pill_class(item),
         item.needed(),

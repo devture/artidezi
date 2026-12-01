@@ -604,7 +604,6 @@ textarea.auto-grow { overflow-y: hidden; }
 .status.attention-pill.stuck { background: #e9f0fb; color: #345c91; }
 .status.attention-pill.system { background: #fff0d4; color: #83570e; }
 .status.attention-pill.people { background: #efe9fb; color: #5b3f91; }
-.attention-link .external-icon { width: 16px; height: 16px; margin-left: 4px; vertical-align: -2px; }
 .attention-actions { flex-shrink: 0; }
 .snooze { position: relative; display: inline-flex; align-items: stretch; }
 .snooze > form { display: flex; }
