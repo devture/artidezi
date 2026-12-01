@@ -405,23 +405,21 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
     ));
     if let Some(at) = thread.reopened_at {
         waits.push((at, "reopened"));
-        // What waited before it was closed is over.
-        waits.retain(|(when, _)| *when >= at);
     }
     if let Some(at) = thread.ready_at {
         waits.push((at, "ready_for_review"));
-        // A draft's earlier activity waited for nobody.
-        waits.retain(|(when, _)| *when >= at);
     }
     for activity in &thread.activity {
-        if activity.login.eq_ignore_ascii_case(author)
-            && thread.ready_at.is_none_or(|r| activity.at >= r)
-        {
+        if activity.login.eq_ignore_ascii_case(author) {
             waits.push((activity.at, "comment"));
         }
     }
+    // What waited before the latest reopening is over, and a draft's earlier activity waited for
+    // nobody: only the later of the two starts a wait, and nothing before it does.
+    let boundary = thread.reopened_at.max(thread.ready_at);
     let (since, trigger) = waits
         .into_iter()
+        .filter(|(at, _)| boundary.is_none_or(|boundary| *at >= boundary))
         .filter(|(at, _)| last_reply.is_none_or(|reply| *at > reply))
         .min_by_key(|(at, _)| *at)?;
     if since <= ctx.enrolled_at || trigger == "backlog" {
@@ -1245,6 +1243,42 @@ mod tests {
         assert_eq!(
             classify_at(&thread, true, 1_100),
             Some(("ready_for_review", at(1_000)))
+        );
+    }
+
+    #[test]
+    fn a_reopening_or_readiness_ends_every_earlier_wait() {
+        // An unanswered comment from before the issue was closed does not hide its reopening.
+        let mut issue = stored(11, "ann", 100);
+        issue.record(reply(1, "ann", 150));
+        issue.reopened_at = Some(at(1_000));
+        assert_eq!(
+            classify_at(&issue, true, 1_100),
+            Some(("reopened", at(1_000)))
+        );
+        // Answered after the reopening: nothing; the author asking again waits from then.
+        issue.record(reply(2, "bob", 1_050));
+        assert_eq!(classify_at(&issue, true, 1_100), None);
+        issue.record(reply(3, "ann", 1_200));
+        assert_eq!(
+            classify_at(&issue, true, 1_200 + 3 * DAY),
+            Some(("unanswered", at(1_200)))
+        );
+
+        // Ready for review, then closed and reopened: the reopening is the wait, not the
+        // readiness before it, nor the other way round.
+        let mut pull = stored(12, "ann", 100);
+        pull.pull_request = true;
+        pull.ready_at = Some(at(200));
+        pull.reopened_at = Some(at(1_000));
+        assert_eq!(
+            classify_at(&pull, true, 1_100),
+            Some(("reopened", at(1_000)))
+        );
+        pull.ready_at = Some(at(2_000));
+        assert_eq!(
+            classify_at(&pull, true, 2_100),
+            Some(("ready_for_review", at(2_000)))
         );
     }
 
