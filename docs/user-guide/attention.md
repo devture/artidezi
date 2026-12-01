@@ -266,8 +266,8 @@ message is a short push for your phone or desktop, suited to an immediate subscr
   ArtiDezi production", "3 need attention · ArtiDezi production" when all of them are new, or
   "Reminder: 3 still need attention · ArtiDezi production".
 - Its body names the kinds and the subscription, then lists the top items grouped by project, one
-  line each with what is needed, the item, its quoted title and how long it has been open. When it
-  lists new items next to older ones, the new ones are marked **[New]**. Titles are shortened more
+  line each with what is needed, the item, its quoted title and how long it has been open. When the
+  title counts the new items, they are marked **[New]**. Titles are shortened more
   than in email, shown as plain text (Markdown is off) and their web addresses and host names are
   broken up, as in email.
 - It lists at most a configured number of items (10 by default) and stays under ntfy's message

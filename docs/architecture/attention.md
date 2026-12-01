@@ -614,7 +614,7 @@ title is built from trusted text only and ordered like the email subject: "N nee
 attention · ArtiDezi `<instance>`". The plain-text body (`markdown: false`) starts with the kinds'
 summary and the subscription's name, then lists items under `<project>:` headings with what is
 needed, the label, the untrusted title (defanged and capped at 80 characters) and "open `<age>`".
-`[New]` marks new items only when the message also shows older ones. At most
+`[New]` marks new items whenever the title says "(M new)", even when the older ones are cut. At most
 `max_items_per_message` items (10 by default) are listed, and the body stays under 3,800 bytes,
 below ntfy's default 4,096-byte message limit, past which ntfy turns a message into an attachment
 or refuses it. Items are cut in selection order, so never-delivered ones are the last to go; what

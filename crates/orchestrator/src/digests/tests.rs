@@ -1786,6 +1786,36 @@ fn push_messages_mark_new_items_only_among_older_ones_and_rate_questions_high() 
 }
 
 #[test]
+fn push_messages_mark_new_items_whenever_the_title_counts_them() {
+    // Only the new item fits; the older one is cut, but the title still says "(1 new)".
+    let f = ntfy_fixture(&pushed(&[AttentionKind::Decision]), 1);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    f.enqueue(at(DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
+    f.mailer.take_ntfy();
+    f.db.apply_attention(
+        &[decision("source:a", 0), decision("source:b", 0)],
+        at(DAY + 10),
+    )
+    .unwrap();
+    f.enqueue(at(2 * DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(2 * DAY)).unwrap();
+    let push = f.mailer.take_ntfy().remove(0);
+    assert!(
+        push.title.starts_with("2 need attention (1 new) · "),
+        "{}",
+        push.title
+    );
+    assert!(
+        push.message.contains("\n• [New] Review needed: source:b"),
+        "{}",
+        push.message
+    );
+    assert!(!push.message.contains("source:a"), "{}", push.message);
+}
+
+#[test]
 fn push_messages_cut_what_does_not_fit_and_leave_it_undelivered() {
     // The item cap.
     let f = ntfy_fixture(&pushed(&[AttentionKind::Decision]), 2);

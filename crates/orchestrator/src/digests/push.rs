@@ -89,6 +89,11 @@ pub fn priority(selection: &Selection<'_>, shown: usize) -> u8 {
     }
 }
 
+/// Whether the title says how many items are new: some are, and not all, listed or not.
+fn title_counts_new(selection: &Selection<'_>) -> bool {
+    !selection.reminder && selection.new < selection.listed.len() + selection.more
+}
+
 /// `3 need attention (1 new) · ArtiDezi main`, like the email subject: the count first, and the
 /// new count only when some are not new. A reminder says what is still open.
 fn title(instance: &str, selection: &Selection<'_>) -> String {
@@ -96,7 +101,7 @@ fn title(instance: &str, selection: &Selection<'_>) -> String {
     let verb = if total == 1 { "needs" } else { "need" };
     if selection.reminder {
         format!("Reminder: {total} still {verb} attention · ArtiDezi {instance}")
-    } else if selection.new < total {
+    } else if title_counts_new(selection) {
         format!(
             "{total} {verb} attention ({} new) · ArtiDezi {instance}",
             selection.new
@@ -163,16 +168,16 @@ pub fn render(
     }
     lines.sort_by(|a, b| a.group.cmp(&b.group).then(a.index.cmp(&b.index)));
     let more_line = |more: usize| format!("\n…and {more} more on the Attention page.");
+    // Markers go with the title's `(M new)`: they help only when some items are not new, even when
+    // those are cut.
+    let mark = title_counts_new(selection);
     // Shows the longest prefix of the selection order that fits with its headings and the
     // overflow line it would need.
     let mut shown = selection.listed.len();
     let body = loop {
         let mut body = message.clone();
         let mut group = None;
-        let visible = || lines.iter().filter(|line| line.index < shown);
-        // Markers help only when the message mixes new and older items.
-        let mark = visible().any(|line| line.new) && visible().any(|line| !line.new);
-        for line in visible() {
+        for line in lines.iter().filter(|line| line.index < shown) {
             if group != Some(line.group) {
                 let heading: String = match line.group {
                     (true, _) => "Instance".into(),
