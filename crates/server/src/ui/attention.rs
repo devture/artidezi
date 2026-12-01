@@ -80,10 +80,7 @@ pub(in super::super) fn count(
 
 /// How long an item has been open, in words.
 pub(in super::super) fn waiting(opened: Timestamp, now: Timestamp) -> String {
-    match (now - opened).as_secs() {
-        86_400..172_800 => "since yesterday".to_owned(),
-        _ => format!("waiting {}", attention_age(opened, now)),
-    }
+    format!("waiting {}", attention_age(opened, now))
 }
 
 fn absolute(at: Timestamp, timezone: &str) -> (String, String) {
@@ -195,11 +192,16 @@ fn row(
         } else {
             ""
         },
-        // Forge links share the leading forge icon and trailing external-link icon.
+        // Forge links share the leading forge icon, an issue's or a pull request's, and the
+        // trailing external-link icon.
         if item.links_to_forge() {
             format!(
                 "{}<span>{}</span>{}",
-                icon("forge"),
+                icon(if item.details.forge_issue {
+                    "forge-issue"
+                } else {
+                    "forge"
+                }),
                 e(&item.details.label),
                 icon("external")
             )
@@ -224,7 +226,7 @@ fn summary(summary: &AttentionSummary, token: &Session, now: Timestamp) -> Strin
                 r#"<time datetime="{}" title="{}" data-waiting-time="age">{}</time>"#,
                 at.to_rfc3339(),
                 e(&title),
-                e(&waiting(at, now).replacen("waiting ", "", 1))
+                e(&attention_age(at, now))
             )
         },
     );
@@ -363,7 +365,7 @@ mod tests {
         assert_eq!(ago(25 * 60), "waiting 25 minutes");
         assert_eq!(ago(3_600), "waiting 1 hour");
         assert_eq!(ago(5 * 3_600), "waiting 5 hours");
-        assert_eq!(ago(30 * 3_600), "since yesterday");
+        assert_eq!(ago(30 * 3_600), "waiting 1 day");
         assert_eq!(ago(2 * 86_400), "waiting 2 days");
     }
 

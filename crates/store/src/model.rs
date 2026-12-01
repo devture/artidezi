@@ -616,6 +616,9 @@ pub struct AttentionDetails {
     /// subjects ArtiDezi has no page of its own for, such as an observed issue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forge_url: Option<String>,
+    /// The forge page is an issue's rather than a pull request's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forge_issue: bool,
     /// Activity from people: the author has waited long enough to show it as waiting for a
     /// reply. A display field, so it changes no revision: becoming overdue neither ends a snooze
     /// nor makes the item new again.

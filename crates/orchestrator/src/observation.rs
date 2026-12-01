@@ -1442,6 +1442,7 @@ impl Orchestrator {
                                         thread.pull_request,
                                     )
                                 }),
+                                forge_issue: !thread.pull_request,
                                 ..AttentionDetails::default()
                             },
                         ));
@@ -1449,13 +1450,15 @@ impl Orchestrator {
                 }
                 if watcher.renovate {
                     let health = &repository.renovate;
-                    let link = match health.config_error.or(health.dashboard) {
+                    let issue = health.config_error.or(health.dashboard);
+                    let link = match issue {
                         Some(number) => format!("{web}/{remote_path}/issues/{number}"),
                         None => format!("{web}/{remote_path}"),
                     };
                     let details = AttentionDetails {
                         label: format!("{remote_path} · Renovate"),
                         forge_url: Some(link),
+                        forge_issue: issue.is_some(),
                         untrusted_title: health.problems.first().cloned().unwrap_or_default(),
                         ..AttentionDetails::default()
                     };

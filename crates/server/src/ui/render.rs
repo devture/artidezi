@@ -124,6 +124,9 @@ fn icon(name: &str) -> String {
         "forge" => {
             r#"<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8" cy="8" r="1.5"/><circle cx="8" cy="16" r="1.5"/><circle cx="16" cy="8" r="1.5"/><path d="M8 9.5v5m1.5-2.5H12a4 4 0 0 0 4-2.5"/>"#
         }
+        "forge-issue" => {
+            r#"<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1"/>"#
+        }
         "pause" => r#"<path d="M8 5v14M16 5v14"/>"#,
         "play" => r#"<path d="m7 4 13 8-13 8Z"/>"#,
         "patch" | "branch" => {
@@ -162,7 +165,7 @@ fn icon(name: &str) -> String {
         _ => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v1"/>"#,
     };
     let class = match name {
-        "forge" => "icon forge-icon",
+        "forge" | "forge-issue" => "icon forge-icon",
         "external" => "icon external-icon",
         _ => "icon",
     };

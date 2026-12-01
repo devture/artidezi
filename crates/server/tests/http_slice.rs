@@ -4034,6 +4034,7 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
                 label: "org/role #7".into(),
                 untrusted_title: title.into(),
                 forge_url: Some("https://code.example.org/org/role/issues/7".into()),
+                forge_issue: true,
                 ..Default::default()
             },
         };
@@ -4118,6 +4119,9 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
     // The forge page is the link, opened without a referrer; the title stays untrusted text.
     assert!(page.contains(r#"<a class="text-link attention-link forge-link" href="https://code.example.org/org/role/issues/7" target="_blank" rel="noopener noreferrer" title="Open on the forge"><svg class="icon forge-icon""#));
     assert!(page.contains(r#"<span>org/role #7</span><svg class="icon external-icon""#));
+    // An issue shows the issue icon, not the pull request's.
+    assert!(page.contains(r#"<circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1"/></svg><span>org/role #7</span>"#));
+    assert!(!page.contains(r#"<path d="M8 9.5v5"#));
     assert!(page.contains("&lt;b&gt;Crash&lt;/b&gt; on start"));
     assert!(!page.contains("Hidden issue"), "grants apply");
     let (_, _, page) = browser_request(base, "/attention?tab=stuck", Some(&reader), None, None);
