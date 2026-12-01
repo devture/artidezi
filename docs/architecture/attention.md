@@ -200,8 +200,13 @@ read at a spread offset, and at most four repositories are read per tick. A pass
    default, on complete listings and when a Renovate issue changed.
 
 Steps 2 to 5 serve only classification of people's activity: when no project watching the
-repository keeps `people` on, they are skipped and their signals are not updated. The comment
-watermark then stays, so observing people again reads the comments made meanwhile.
+repository keeps `people` on, they are skipped and their signals are not updated, and the
+repository's people enrollment (`people_enrolled_at`) is cleared. When a project observes people
+there again, people's activity is enrolled afresh, as on enrollment: the comment watermark starts
+ten minutes before then, since the comments made meanwhile may be more than one listing reports,
+every stored thread becomes baseline, and open threads with comments have their history and
+reviews read again by the backfill and review steps. What is unresolved then is backlog from the
+new enrollment, and people's items wait for it like on a new repository.
 
 The inventory ([migration](../../crates/store/src/migrations/0021_attention_observation.sql)) keeps
 each repository's schedule, watermarks, enrollment time and Renovate health
@@ -235,8 +240,8 @@ and classification with the whole history.
 
 A thread with more than 500 recorded replies (`StoredThread::REPLY_LIMIT`) drops them and is marked
 `replies_overflow`: it gives no item rather than one derived from part of its history, records
-nothing more, and the `comments` signal's detail names it. This lasts until the thread is
-forgotten. Such open conversations are rare, and a mark is easier to
+nothing more, and the `comments` signal's detail names it. This lasts until the thread is forgotten
+or people's activity is enrolled afresh. Such open conversations are rare, and a mark is easier to
 trust than a summary.
 
 ### People and bots

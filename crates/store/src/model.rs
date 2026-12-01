@@ -946,6 +946,11 @@ pub struct ObservedRepository {
     /// their whole conversation is read.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub unlisted_comments: std::collections::BTreeMap<u64, Timestamp>,
+    /// When people's activity here began to be observed, as for a repository enrolled then: the
+    /// comment watermark and each thread's replies are kept from that time on. `None` while no
+    /// watching project observes people; observing them again enrolls them afresh.
+    #[serde(default)]
+    pub people_enrolled_at: Option<Timestamp>,
 }
 
 /// What the latest Renovate check found. Problem texts are untrusted forge text.
@@ -1008,7 +1013,7 @@ pub struct StoredThread {
     pub closed_at: Option<Timestamp>,
     #[serde(default)]
     pub comments: u64,
-    /// Open when its repository was enrolled: its past stays silent.
+    /// Open when people's activity in its repository began to be observed: its past stays silent.
     #[serde(default)]
     pub baseline: bool,
     /// Every reply since it opened is known. Baseline threads with comments start without it.

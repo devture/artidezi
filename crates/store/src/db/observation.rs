@@ -206,6 +206,7 @@ mod tests {
             renovate_checked_at: None,
             renovate: RenovateHealth::default(),
             unlisted_comments: Default::default(),
+            people_enrolled_at: Some(at(0)),
         }
     }
 

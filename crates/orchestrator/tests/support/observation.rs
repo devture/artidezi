@@ -846,6 +846,70 @@ fn observing_only_renovate_reads_only_the_listings() {
     assert_eq!(signal(&w, "renovate"), SignalStatus::Current);
 }
 
+fn observe_people(w: &mut World, people: bool) {
+    let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
+    project.attention = Some(artidezi_config::model::ProjectAttention {
+        observe: artidezi_config::model::ProjectObservation {
+            people,
+            renovate: true,
+        },
+        ..Default::default()
+    });
+}
+
+#[test]
+fn observing_people_again_enrolls_them_afresh() {
+    let mut w = World::new();
+    watch(&mut w);
+    observe_people(&mut w, false);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(10 * DAY);
+    w.forge
+        .put_thread("org/role", thread(1, "ann", "Crash on start", past));
+    for number in 2..=6 {
+        w.forge
+            .put_thread("org/role", thread(number, "bob", "Question", past));
+    }
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+
+    // While nobody observes people, more comments are made than one listing reports: Ann
+    // follows up on her issue, and Bob and Carol talk on theirs, Carol last.
+    let mut id = 100;
+    let start = enrolled + SignedDuration::from_secs(60);
+    w.forge
+        .add_comment("org/role", comment(id, 1, "ann", start));
+    for number in 2..=6 {
+        for n in 0..401 {
+            id += 1;
+            let at = start + SignedDuration::from_secs(id as i64 / 4);
+            let author = if n % 2 == 0 { "carol" } else { "bob" };
+            w.forge
+                .add_comment("org/role", comment(id, number, author, at));
+        }
+    }
+    let quiet = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, quiet);
+    assert!(items(&mut w, quiet).is_empty());
+
+    // Observing people again starts from now: the comment listing is not refused, and the
+    // history of each open thread is read instead, a few per pass.
+    observe_people(&mut w, true);
+    let again = quiet + SignedDuration::from_secs(601);
+    observe(&mut w, again);
+    assert_eq!(items(&mut w, again), vec![people(1, "backlog")]);
+    assert_eq!(signal(&w, "comments"), SignalStatus::Current);
+    // Answered since: resolved on the next pass.
+    w.forge.add_comment(
+        "org/role",
+        comment(id + 1, 1, "dave", again + SignedDuration::from_secs(10)),
+    );
+    let next = again + SignedDuration::from_secs(601);
+    observe(&mut w, next);
+    assert!(items(&mut w, next).is_empty());
+}
+
 #[test]
 fn dismissed_change_requests_no_longer_count() {
     let mut w = World::new();

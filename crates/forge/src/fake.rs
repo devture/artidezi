@@ -16,6 +16,9 @@ use git2::{Oid, Repository};
 
 use crate::*;
 
+/// Entries one observation listing reports at most, as the real adapters allow.
+const OBSERVATION_LISTING_LIMIT: usize = 2_000;
+
 #[derive(Clone, Debug)]
 struct StoredMergeRequest {
     info: MergeRequestInfo,
@@ -369,12 +372,19 @@ impl ForgeAdapter for FakeForge {
     }
     fn list_comments_since(&self, remote: &str, since: Timestamp) -> Result<Vec<ObservedComment>> {
         let state = self.observe(remote)?;
-        Ok(state
+        let comments: Vec<ObservedComment> = state
             .comments
             .iter()
             .filter(|(r, comment)| r == remote && comment.updated_at >= since)
             .map(|(_, comment)| comment.clone())
-            .collect())
+            .collect();
+        // As the real adapters refuse a listing too large for one pass.
+        if comments.len() > OBSERVATION_LISTING_LIMIT {
+            return Err(ForgeError::Other(format!(
+                "comments: more than {OBSERVATION_LISTING_LIMIT} entries; too large to observe"
+            )));
+        }
+        Ok(comments)
     }
     fn list_thread_comments(&self, remote: &str, number: u64) -> Result<Vec<ObservedComment>> {
         let state = self.observe(remote)?;

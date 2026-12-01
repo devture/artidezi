@@ -146,7 +146,8 @@ projects:
 
 Intervals are at least 60 seconds and at most 90 days; day counts are 1 to 365. When no project
 that watches a repository observes people, only its issues and pull requests are listed: no
-comments, reviews or target branches. A repository that no project observes any more is forgotten; observing it again starts afresh. On GitHub, the App
+comments, reviews or target branches. When a project observes people there again, their activity
+starts afresh as on a new repository: what is open then is listed from that moment. A repository that no project observes any more is forgotten; observing it again starts afresh. On GitHub, the App
 installation needs **Issues: Read** (see [GitHub enrollment](github-enrollment.md#prepare-an-app));
 without it, nothing is observed there.
 

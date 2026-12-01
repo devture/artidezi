@@ -141,7 +141,8 @@ fn renovate_title(title: &str) -> bool {
 }
 
 /// Merges a listed thread into the inventory. `enrolling` marks the first listing, whose open
-/// threads are baseline: their past stays silent. Returns whether anything stored changed.
+/// threads are baseline: their past stays silent. So are threads created before people's
+/// activity began to be observed. Returns whether anything stored changed.
 pub fn ingest_thread(
     stored: Option<&mut StoredThread>,
     listed: &ObservedThread,
@@ -152,8 +153,9 @@ pub fn ingest_thread(
         .then(|| listed.body.chars().take(BODY_LIMIT).collect::<String>());
     let Some(stored) = stored else {
         // Created after enrollment, allowing for clock differences: new, with every reply ahead.
+        let enrolled = repository.enrolled_at.max(repository.people_enrolled_at);
         let new = !enrolling
-            && repository.enrolled_at.is_some_and(|enrolled| {
+            && enrolled.is_some_and(|enrolled| {
                 listed.created_at > enrolled - SignedDuration::from_secs(CLOCK_SKEW_SECONDS)
             });
         let baseline = !new;
@@ -544,6 +546,42 @@ fn overflowing<'a>(threads: impl Iterator<Item = &'a StoredThread>) -> Option<St
     ))
 }
 
+/// Starts observing people's activity in a repository, as enrollment does: what happened before
+/// stays silent and what is unresolved then becomes backlog. Enrollment's own listing has just
+/// set every thread up so. Later, when a project starts observing people again, nothing read
+/// before counts: the comments made meanwhile are not read, since there may be more than one
+/// listing can report; every stored thread becomes baseline, and the history and reviews of open
+/// ones are read again, a few per pass.
+fn enroll_people(
+    pass: &mut Pass,
+    enrolling: bool,
+    is_bot: &dyn Fn(&str, bool) -> bool,
+    now: Timestamp,
+) {
+    pass.repository.people_enrolled_at = Some(now);
+    if enrolling {
+        return;
+    }
+    pass.repository.comments_watermark = Some(now - SignedDuration::from_secs(CLOCK_SKEW_SECONDS));
+    pass.repository.unlisted_comments.clear();
+    let numbers: Vec<u64> = pass.threads.keys().copied().collect();
+    for number in numbers {
+        let mut thread = pass.threads[&number].clone();
+        let bot_issue = !thread.pull_request && is_bot(&thread.author, thread.author_bot);
+        thread.baseline = true;
+        thread.history_known = bot_issue || thread.comments == 0;
+        thread.activity = Vec::new();
+        thread.replies_overflow = false;
+        thread.reviews_read_at = None;
+        thread.reviews_due = false;
+        thread.read_failures.remove(READ_COMMENTS);
+        thread.read_failures.remove(READ_REVIEWS);
+        if thread != pass.threads[&number] {
+            pass.put(thread);
+        }
+    }
+}
+
 fn failure(signal: &'static str, error: &ForgeError) -> SignalUpdate {
     let status = match error {
         ForgeError::Unsupported(_) => SignalStatus::Unsupported,
@@ -602,6 +640,7 @@ impl Orchestrator {
                         renovate_checked_at: None,
                         renovate: RenovateHealth::default(),
                         unlisted_comments: Default::default(),
+                        people_enrolled_at: None,
                     };
                     self.db.save_observation(&repository, &[], &[], now)?;
                     if repository.next_at <= now {
@@ -782,7 +821,13 @@ impl Orchestrator {
         }
         // 2–5. People's activity: only what some watching project shows.
         if watch.watchers.iter().any(|watcher| watcher.people) {
+            if pass.repository.people_enrolled_at.is_none() {
+                enroll_people(&mut pass, enrolling, &is_bot, now);
+            }
             self.read_people(&mut pass, forge, watch, &is_bot, now, errors);
+        } else {
+            // Nothing is kept current meanwhile: observing people again enrolls them afresh.
+            pass.repository.people_enrolled_at = None;
         }
 
         // 6. Renovate health, from the inventory, at its slow cadence or when its issues changed.
@@ -826,8 +871,8 @@ impl Orchestrator {
 
     /// Reads what classifying people's activity needs: comments, the history of threads from
     /// before enrollment, reviews and the target branches of bots' pull requests. Without a
-    /// project that observes people none of it is read, and the comment watermark stays, so
-    /// observing people again later reads the comments made meanwhile.
+    /// project that observes people none of it is read; observing them again enrolls them afresh
+    /// (see [`enroll_people`]).
     fn read_people(
         &self,
         pass: &mut Pass,
@@ -839,7 +884,7 @@ impl Orchestrator {
     ) {
         let settings = self.config.instance.attention.observation;
         let remote = watch.remote.as_str();
-        let enrolled_at = pass.repository.enrolled_at.unwrap_or(now);
+        let enrolled_at = pass.repository.people_enrolled_at.unwrap_or(now);
 
         // 2. Conversation comments since the comment watermark.
         let comments_since = pass
@@ -1206,16 +1251,20 @@ impl Orchestrator {
             let Some(enrolled_at) = repository.enrolled_at else {
                 continue;
             };
+            // People's activity counts from when it began to be observed, once it has.
+            let people_enrolled_at = repository.people_enrolled_at;
             let forge = self.config.forges.get(&watch.forge);
             let web = forge.map_or("", |forge| forge.web_root());
             let remote_path = watch.remote.clone();
             let is_bot = |login: &str, marked: bool| automation(forge, login, marked);
             let artidezi = forge.map_or("", |forge| forge.bot_login.as_str());
             for watcher in &watch.watchers {
-                if watcher.people {
+                if watcher.people
+                    && let Some(people_enrolled_at) = people_enrolled_at
+                {
                     for thread in threads.get(key).into_iter().flatten() {
                         let ctx = ThreadContext {
-                            enrolled_at,
+                            enrolled_at: people_enrolled_at,
                             is_bot: &is_bot,
                             artidezi,
                             covered: handler_covers(&self.config, watcher, thread),
@@ -1328,6 +1377,7 @@ mod tests {
             renovate_checked_at: None,
             renovate: RenovateHealth::default(),
             unlisted_comments: Default::default(),
+            people_enrolled_at: enrolled.map(at),
         }
     }
 
