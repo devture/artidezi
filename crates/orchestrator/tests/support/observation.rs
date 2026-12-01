@@ -572,3 +572,91 @@ fn retargeted_bot_pull_requests_lose_their_handler_while_paused() {
     w.orchestrator.tick_at(pass).unwrap();
     assert_eq!(items(&mut w, pass), vec![people(1, "uncovered_bot")]);
 }
+
+fn signal_detail(w: &World, name: &str) -> String {
+    w.orchestrator
+        .db
+        .list_observation_signals()
+        .unwrap()
+        .into_iter()
+        .find(|signal| signal.signal == name)
+        .and_then(|signal| signal.detail)
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_thread_that_cannot_be_read_does_not_hold_up_the_others() {
+    let mut w = World::new();
+    watch(&mut w);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(10 * DAY);
+    let later = past + SignedDuration::from_secs(60);
+    // The oldest pull request's conversation and reviews are refused for good, as a forge
+    // refuses one too large to observe; an issue behind it waits for an answer.
+    w.forge.put_thread(
+        "org/role",
+        ObservedThread {
+            comments: 1,
+            ..pull(1, "ann", past)
+        },
+    );
+    w.forge
+        .add_comment("org/role", comment(10, 1, "bob", later));
+    w.forge.fail_thread_reads("org/role", 1);
+    w.forge.put_thread(
+        "org/role",
+        ObservedThread {
+            comments: 1,
+            ..thread(2, "dave", "Question", past)
+        },
+    );
+    w.forge
+        .add_comment("org/role", comment(11, 2, "dave", later));
+    // Renovate pull requests: the newer one's target and reviews cannot be read.
+    w.forge
+        .put_thread("org/role", pull(3, "renovate[bot]", past));
+    w.forge
+        .put_thread("org/role", pull(4, "renovate[bot]", later));
+    w.forge.fail_thread_reads("org/role", 4);
+
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    let errors = w.orchestrator.observe_repositories_at(enrolled).unwrap();
+    // #1's history and reviews, #4's reviews and target.
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    assert_eq!(items(&mut w, enrolled), vec![people(2, "backlog")]);
+    let stored = |w: &World, number: u64| {
+        w.orchestrator
+            .db
+            .list_observed_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.number == number)
+            .unwrap()
+    };
+    assert_eq!(stored(&w, 3).target_branch.as_deref(), Some("main"));
+    assert!(stored(&w, 3).reviews_read_at.is_some());
+    assert!(!stored(&w, 1).history_known);
+    // Coverage stays incomplete, and says which thread keeps failing.
+    assert_eq!(signal(&w, "comments"), SignalStatus::CatchingUp);
+    assert!(
+        signal_detail(&w, "comments").contains("#1"),
+        "{}",
+        signal_detail(&w, "comments")
+    );
+    assert_eq!(signal(&w, "reviews"), SignalStatus::CatchingUp);
+    assert!(signal_detail(&w, "reviews").contains("2 keep failing"));
+
+    // Each failure in a row doubles the wait before the next try: the next pass tries again,
+    // the one after does not.
+    let second = enrolled + SignedDuration::from_secs(601);
+    let errors = w.orchestrator.observe_repositories_at(second).unwrap();
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    assert_eq!(stored(&w, 1).read_failures["comments"].failures, 2);
+    let third = second + SignedDuration::from_secs(601);
+    observe(&mut w, third);
+    let fourth = second + SignedDuration::from_secs(1_201);
+    let errors = w.orchestrator.observe_repositories_at(fourth).unwrap();
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    assert_eq!(items(&mut w, fourth), vec![people(2, "backlog")]);
+}

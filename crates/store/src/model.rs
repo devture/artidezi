@@ -1035,12 +1035,33 @@ pub struct StoredThread {
     /// Complete open listings in a row that did not include this open thread.
     #[serde(default)]
     pub missing_from_full: u8,
+    /// Reads of this thread alone that failed, by read (`comments`, `reviews` or `target`). Each
+    /// is retried on its own schedule while other threads are read.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub read_failures: std::collections::BTreeMap<String, ReadFailure>,
     /// Renovate dashboard and configuration issues only: the problems section of the body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
 }
 
+/// Failed reads of one thread in a row, and when to try again. The detail is trusted text from
+/// the forge adapter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadFailure {
+    pub failures: u32,
+    pub retry_at: Timestamp,
+    #[serde(default)]
+    pub detail: String,
+}
+
 impl StoredThread {
+    /// Whether the read named `read` of this thread may be tried at `now`.
+    pub fn read_due(&self, read: &str, now: Timestamp) -> bool {
+        self.read_failures
+            .get(read)
+            .is_none_or(|failure| failure.retry_at <= now)
+    }
+
     /// The most replies kept per thread.
     pub const ACTIVITY_LIMIT: usize = 20;
 

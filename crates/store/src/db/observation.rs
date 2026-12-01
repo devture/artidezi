@@ -188,6 +188,7 @@ mod tests {
             reviews_read_at: None,
             reviews_due: false,
             missing_from_full: 0,
+            read_failures: Default::default(),
             body: None,
         }
     }

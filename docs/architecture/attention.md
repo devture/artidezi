@@ -202,7 +202,13 @@ ready-for-review times and its replies from accounts the forge does not mark as 
 each signal (`observation_signals`: `threads`, `comments`, `reviews` and `renovate`, each with its
 enrollment, last attempt, last success, status and a trusted detail). A failed read keeps the
 evidence and marks its signal `failing`; credentials that cannot observe mark it `unsupported` and
-retry daily. Observation never writes to a forge and never creates, changes or releases work.
+retry daily. A read of one thread's history, reviews or target that fails for that thread alone,
+such as a conversation over the listing limit, is noted on the thread (`read_failures`) and retried
+after one interval, then twice as long after each further failure, up to the complete-listing
+interval. Meanwhile the other threads are read, the thread keeps its signal `catching_up` and the
+signal's detail names it. Rejected credentials, rate limits and backoffs stop that kind of read
+until the next pass; so does a forge that cannot be reached, which also counts against the thread
+it was reading. Observation never writes to a forge and never creates, changes or releases work.
 
 Of the replies, only what classification needs is kept: of each run of replies by one account its
 first and last, a change request among the others carried on the first, and of those the latest

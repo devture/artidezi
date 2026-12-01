@@ -43,6 +43,8 @@ struct State {
     fail_next_reviews: BTreeSet<String>,
     /// Target branches of pull requests only put where observation lists them; `main` otherwise.
     observed_targets: BTreeMap<(String, u64), String>,
+    /// Threads whose comments, reviews and target cannot be read.
+    unreadable: BTreeSet<(String, u64)>,
 }
 
 /// Clones share the same in-memory state, so a test can keep a handle after boxing one for the
@@ -198,6 +200,25 @@ impl FakeForge {
             .insert((remote.to_owned(), number), branch.to_owned());
     }
 
+    /// Makes every read of one thread's comments, reviews or target fail for good, as a forge
+    /// refuses a conversation too large to observe.
+    pub fn fail_thread_reads(&self, remote: &str, number: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .unreadable
+            .insert((remote.to_owned(), number));
+    }
+
+    fn unreadable(state: &State, remote: &str, number: u64) -> Result<()> {
+        if state.unreadable.contains(&(remote.to_owned(), number)) {
+            return Err(ForgeError::Other(format!(
+                "#{number}: more than 2000 entries; too large to observe"
+            )));
+        }
+        Ok(())
+    }
+
     /// Fails the next review listing for `remote` with a temporary error.
     pub fn fail_next_reviews(&self, remote: &str) {
         self.state
@@ -326,6 +347,7 @@ impl ForgeAdapter for FakeForge {
     }
     fn list_thread_comments(&self, remote: &str, number: u64) -> Result<Vec<ObservedComment>> {
         let state = self.observe(remote)?;
+        Self::unreadable(&state, remote, number)?;
         Ok(state
             .comments
             .iter()
@@ -359,6 +381,7 @@ impl ForgeAdapter for FakeForge {
         if state.fail_next_reviews.remove(remote) {
             return Err(ForgeError::Temporary("fake review outage".into()));
         }
+        Self::unreadable(&state, remote, number)?;
         Ok(state
             .reviews
             .get(&(remote.into(), number))
@@ -482,6 +505,7 @@ impl ForgeAdapter for FakeForge {
                     .get(&(remote.to_owned(), number))
                     .filter(|thread| thread.pull_request)
             {
+                Self::unreadable(&state, remote, number)?;
                 return Ok(MergeRequestInfo {
                     number,
                     url: format!("http://fake.invalid/{remote}/pulls/{number}"),

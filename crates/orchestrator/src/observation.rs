@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use artidezi_config::Config;
-use artidezi_config::model::{Forge, PullRequestAction};
+use artidezi_config::model::{AttentionObservation, Forge, PullRequestAction};
 use artidezi_contract::time::{SignedDuration, Timestamp};
 use artidezi_forge::{
     ForgeError, MergeRequestSummary, ObservedComment, ObservedThread, ReviewState,
@@ -189,6 +189,7 @@ pub fn ingest_thread(
             reviews_read_at: None,
             reviews_due: false,
             missing_from_full: 0,
+            read_failures: Default::default(),
             body,
         });
     };
@@ -482,6 +483,74 @@ pub fn handler_covers(config: &Config, watcher: &Watcher, thread: &StoredThread)
             .iter()
             .find(|handler| handler.matches_pull_request(&thread.author, &thread.title))
             .is_some_and(|handler| handler.action == PullRequestAction::Assess)
+}
+
+/// What a thread's failed read was: its history, its reviews or its target branch.
+const READ_COMMENTS: &str = "comments";
+const READ_REVIEWS: &str = "reviews";
+const READ_TARGET: &str = "target";
+
+/// Whether a failed read of one thread says the forge cannot be read now, so the repository's
+/// other reads of that kind wait for the next pass. Other failures concern that thread alone,
+/// such as a conversation too large to read.
+fn stops_reads(error: &ForgeError) -> bool {
+    matches!(
+        error,
+        ForgeError::AuthenticationRejected
+            | ForgeError::RetryAfter { .. }
+            | ForgeError::Unsupported(_)
+            | ForgeError::Temporary(_)
+    )
+}
+
+/// The thread with a failed read noted, unless the failure concerns the forge's credentials or
+/// limits rather than this thread. Each failure in a row doubles the wait before the next try,
+/// from one observation interval up to the complete-listing interval, and a thread waiting for
+/// its retry lets the others be read.
+fn read_failed(
+    thread: &StoredThread,
+    read: &str,
+    error: &ForgeError,
+    now: Timestamp,
+    settings: AttentionObservation,
+) -> Option<StoredThread> {
+    if stops_reads(error) && !matches!(error, ForgeError::Temporary(_)) {
+        return None;
+    }
+    let mut thread = thread.clone();
+    let failures = thread
+        .read_failures
+        .get(read)
+        .map_or(0, |failure| failure.failures)
+        .saturating_add(1);
+    let wait = u64::from(settings.interval_seconds.max(1))
+        .saturating_mul(1 << (failures - 1).min(16))
+        .min(u64::from(settings.full_reconciliation_seconds.max(1)));
+    thread.read_failures.insert(
+        read.to_owned(),
+        ReadFailure {
+            failures,
+            retry_at: now + SignedDuration::from_secs(wait as i64),
+            detail: error.to_string().chars().take(200).collect(),
+        },
+    );
+    Some(thread)
+}
+
+/// Names a thread among `behind` whose `read` keeps failing, for a signal's detail.
+fn failing_reads(behind: &[&StoredThread], read: &str) -> String {
+    let failing: Vec<(u64, &ReadFailure)> = behind
+        .iter()
+        .filter_map(|thread| Some((thread.number, thread.read_failures.get(read)?)))
+        .collect();
+    match failing.first() {
+        None => String::new(),
+        Some((number, failure)) => format!(
+            "; {} keep failing, such as #{number}: {}",
+            failing.len(),
+            failure.detail
+        ),
+    }
 }
 
 /// A conversation comment as a reply.
@@ -793,13 +862,20 @@ impl Orchestrator {
                 && !thread.history_known
                 && (thread.pull_request || !is_bot(&thread.author, thread.author_bot))
         };
-        // Threads opened since enrollment first: they are new, and only missed a comment.
+        // Threads opened since enrollment first: they are new, and only missed a comment. Threads
+        // whose reads failed wait for their retry, then come last.
         let mut backfill: Vec<&StoredThread> = pass
             .threads
             .values()
-            .filter(|thread| needs_history(thread))
+            .filter(|thread| needs_history(thread) && thread.read_due(READ_COMMENTS, now))
             .collect();
-        backfill.sort_by_key(|thread| (thread.baseline, thread.number));
+        backfill.sort_by_key(|thread| {
+            (
+                thread.read_failures.contains_key(READ_COMMENTS),
+                thread.baseline,
+                thread.number,
+            )
+        });
         let backfill: Vec<u64> = backfill
             .into_iter()
             .map(|thread| thread.number)
@@ -816,14 +892,22 @@ impl Orchestrator {
                             .map(comment_reply),
                     );
                     thread.history_known = true;
+                    thread.read_failures.remove(READ_COMMENTS);
                     pass.put(thread);
                 }
                 Err(error) => {
                     errors.push(format!("observation {} #{number}: {error}", watch.key));
-                    pass.signals
-                        .retain(|signal| signal.signal != SIGNAL_COMMENTS);
-                    pass.signals.push(failure(SIGNAL_COMMENTS, &error));
-                    break;
+                    if let Some(thread) =
+                        read_failed(&pass.threads[&number], READ_COMMENTS, &error, now, settings)
+                    {
+                        pass.put(thread);
+                    }
+                    if stops_reads(&error) {
+                        pass.signals
+                            .retain(|signal| signal.signal != SIGNAL_COMMENTS);
+                        pass.signals.push(failure(SIGNAL_COMMENTS, &error));
+                        break;
+                    }
                 }
             }
         }
@@ -832,34 +916,45 @@ impl Orchestrator {
             .iter()
             .any(|signal| signal.signal == SIGNAL_COMMENTS)
         {
-            let behind = pass
+            let behind: Vec<&StoredThread> = pass
                 .threads
                 .values()
                 .filter(|thread| needs_history(thread))
-                .count();
+                .collect();
             pass.signals.push(SignalUpdate::new(
                 SIGNAL_COMMENTS,
-                if behind > 0 {
-                    SignalStatus::CatchingUp
-                } else {
+                if behind.is_empty() {
                     SignalStatus::Current
+                } else {
+                    SignalStatus::CatchingUp
                 },
-                (behind > 0).then(|| format!("{behind} threads from before enrollment to read")),
+                (!behind.is_empty()).then(|| {
+                    format!(
+                        "{} threads from before enrollment to read{}",
+                        behind.len(),
+                        failing_reads(&behind, READ_COMMENTS)
+                    )
+                }),
             ));
         }
 
         // 4. Reviews of open pull requests that changed since their reviews were last read, or that
-        // a complete listing marked: changed ones first, newest first.
+        // a complete listing marked: changed ones first, newest first, and those whose reads
+        // failed once their retry is due, last.
         let reviews_stale = |thread: &StoredThread| {
             thread.open
                 && thread.pull_request
                 && !thread.draft
                 && (thread.reviews_read_at != Some(thread.updated_at) || thread.reviews_due)
         };
-        let mut stale_reviews: Vec<&StoredThread> =
-            pass.threads.values().filter(|t| reviews_stale(t)).collect();
+        let mut stale_reviews: Vec<&StoredThread> = pass
+            .threads
+            .values()
+            .filter(|thread| reviews_stale(thread) && thread.read_due(READ_REVIEWS, now))
+            .collect();
         stale_reviews.sort_by_key(|thread| {
             (
+                thread.read_failures.contains_key(READ_REVIEWS),
                 thread.reviews_read_at == Some(thread.updated_at),
                 std::cmp::Reverse(thread.updated_at),
             )
@@ -890,6 +985,7 @@ impl Orchestrator {
                     }));
                     thread.reviews_read_at = Some(thread.updated_at);
                     thread.reviews_due = false;
+                    thread.read_failures.remove(READ_REVIEWS);
                     pass.put(thread);
                 }
                 Err(error) => {
@@ -897,21 +993,33 @@ impl Orchestrator {
                         "observation {} #{number} reviews: {error}",
                         watch.key
                     ));
-                    reviews_status = Some(failure(SIGNAL_REVIEWS, &error));
-                    break;
+                    if let Some(thread) =
+                        read_failed(&pass.threads[&number], READ_REVIEWS, &error, now, settings)
+                    {
+                        pass.put(thread);
+                    }
+                    if stops_reads(&error) {
+                        reviews_status = Some(failure(SIGNAL_REVIEWS, &error));
+                        break;
+                    }
                 }
             }
         }
         pass.signals.push(reviews_status.unwrap_or_else(|| {
-            let behind = pass.threads.values().filter(|t| reviews_stale(t)).count();
-            if behind > 0 {
+            let behind: Vec<&StoredThread> =
+                pass.threads.values().filter(|t| reviews_stale(t)).collect();
+            if behind.is_empty() {
+                SignalUpdate::new(SIGNAL_REVIEWS, SignalStatus::Current, None)
+            } else {
                 SignalUpdate::new(
                     SIGNAL_REVIEWS,
                     SignalStatus::CatchingUp,
-                    Some(format!("{behind} pull requests' reviews to read")),
+                    Some(format!(
+                        "{} pull requests' reviews to read{}",
+                        behind.len(),
+                        failing_reads(&behind, READ_REVIEWS)
+                    )),
                 )
-            } else {
-                SignalUpdate::new(SIGNAL_REVIEWS, SignalStatus::Current, None)
             }
         }));
 
@@ -926,10 +1034,12 @@ impl Orchestrator {
                     && thread.pull_request
                     && thread.target_read_at != Some(thread.updated_at)
                     && is_bot(&thread.author, thread.author_bot)
+                    && thread.read_due(READ_TARGET, now)
             })
             .collect();
         targets.sort_by_key(|thread| {
             (
+                thread.read_failures.contains_key(READ_TARGET),
                 thread.target_branch.is_some(),
                 std::cmp::Reverse(thread.updated_at),
             )
@@ -945,6 +1055,7 @@ impl Orchestrator {
                     let mut thread = pass.threads[&number].clone();
                     thread.target_branch = Some(pull.target_branch);
                     thread.target_read_at = Some(thread.updated_at);
+                    thread.read_failures.remove(READ_TARGET);
                     pass.put(thread);
                 }
                 Err(error) => {
@@ -952,7 +1063,14 @@ impl Orchestrator {
                         "observation {} #{number} target: {error}",
                         watch.key
                     ));
-                    break;
+                    if let Some(thread) =
+                        read_failed(&pass.threads[&number], READ_TARGET, &error, now, settings)
+                    {
+                        pass.put(thread);
+                    }
+                    if stops_reads(&error) {
+                        break;
+                    }
                 }
             }
         }
