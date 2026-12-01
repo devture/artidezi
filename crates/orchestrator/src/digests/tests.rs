@@ -38,6 +38,7 @@ fn config(cap: u32) -> Config {
             from_name: None,
             max_items_per_message: cap,
         }),
+        ntfy: None,
     });
     let account = |email: &str| UiAccountConfig {
         display_name: "User".into(),
@@ -46,6 +47,7 @@ fn config(cap: u32) -> Config {
         instance_admin: false,
         grants: BTreeMap::from([("app".into(), UiProjectGrant::Read)]),
         email: Some(email.into()),
+        ntfy_topic: None,
     };
     config.ui_access = Some(UiAccessConfig {
         schema_version: 1,
@@ -122,6 +124,7 @@ fn stuck(subject: &str) -> AttentionObservation {
 fn settings(kinds: &[AttentionKind]) -> SubscriptionSettings {
     SubscriptionSettings {
         name: "Daily".into(),
+        destination: DigestDestination::Email,
         cadence: DigestCadence::Daily,
         time: "08:00".into(),
         weekday: None,
@@ -135,24 +138,42 @@ fn settings(kinds: &[AttentionKind]) -> SubscriptionSettings {
 /// Records messages, or fails each send with the queued errors first.
 #[derive(Default)]
 struct Recorder {
-    sent: Mutex<Vec<DigestEmail>>,
+    sent: Mutex<Vec<DigestMessage>>,
     failures: Mutex<Vec<SendError>>,
 }
 
-impl Mailer for Recorder {
-    fn send(&self, email: &DigestEmail) -> std::result::Result<(), SendError> {
+impl Transport for Recorder {
+    fn send(&self, message: &DigestMessage) -> std::result::Result<(), SendError> {
         let mut failures = self.failures.lock().unwrap();
         if !failures.is_empty() {
             return Err(failures.remove(0));
         }
-        self.sent.lock().unwrap().push(email.clone());
+        self.sent.lock().unwrap().push(message.clone());
         Ok(())
     }
 }
 
 impl Recorder {
+    /// The emails sent since the last call; fails on a push message.
     fn take(&self) -> Vec<DigestEmail> {
-        std::mem::take(&mut self.sent.lock().unwrap())
+        std::mem::take(&mut *self.sent.lock().unwrap())
+            .into_iter()
+            .map(|message| match message {
+                DigestMessage::Email(email) => *email,
+                DigestMessage::Ntfy(push) => panic!("expected an email, got {push:?}"),
+            })
+            .collect()
+    }
+
+    /// The push messages sent since the last call; fails on an email.
+    fn take_ntfy(&self) -> Vec<NtfyMessage> {
+        std::mem::take(&mut *self.sent.lock().unwrap())
+            .into_iter()
+            .map(|message| match message {
+                DigestMessage::Ntfy(push) => *push,
+                DigestMessage::Email(email) => panic!("expected a push, got {email:?}"),
+            })
+            .collect()
     }
 }
 
@@ -986,19 +1007,19 @@ fn the_list_id_names_the_instance_under_the_sender_domain() {
 #[test]
 fn the_smtp_transport_reports_acceptance_and_classifies_refusals() {
     let (port, received) = fake_smtp("250 OK", "250 queued");
-    smtp_mailer(port).send(&sample()).unwrap();
+    smtp_mailer(port).send_email(&sample()).unwrap();
     let raw = received.lock().unwrap().remove(0);
     assert!(raw.contains("Subject: 1 decision needed"), "{raw}");
     assert!(raw.contains("multipart/alternative"));
     assert!(raw.contains("plain part") && raw.contains("html part"));
 
     let (port, received) = fake_smtp("250 OK", "451 try again later");
-    let error = smtp_mailer(port).send(&sample()).unwrap_err();
+    let error = smtp_mailer(port).send_email(&sample()).unwrap_err();
     assert!(!error.permanent, "{error:?}");
     assert!(received.lock().unwrap().is_empty());
 
     let (port, _) = fake_smtp("550 no such user", "250 queued");
-    let error = smtp_mailer(port).send(&sample()).unwrap_err();
+    let error = smtp_mailer(port).send_email(&sample()).unwrap_err();
     assert!(error.permanent, "{error:?}");
 
     // Nobody listening: a transient failure.
@@ -1007,7 +1028,7 @@ fn the_smtp_transport_reports_acceptance_and_classifies_refusals() {
         .local_addr()
         .unwrap()
         .port();
-    let error = smtp_mailer(closed).send(&sample()).unwrap_err();
+    let error = smtp_mailer(closed).send_email(&sample()).unwrap_err();
     assert!(!error.permanent);
 }
 
@@ -1068,6 +1089,7 @@ impl Fixture {
         let sub = self.subscription();
         let mut edited = SubscriptionSettings {
             name: sub.name.clone(),
+            destination: sub.destination,
             cadence: sub.cadence,
             time: sub.time.clone(),
             weekday: sub.weekday,
@@ -1590,4 +1612,540 @@ fn people_items_reach_only_subscriptions_that_include_them_and_link_to_the_forge
             .contains("\n  https://code.example.org/org/app/issues/7\n")
     );
     assert!(sent[0].html.contains("#efe9fb"), "its own pill colour");
+}
+
+/// The test configuration with an ntfy server and a topic for `ann`, listing at most `cap` items.
+fn ntfy_config(cap: u32) -> Config {
+    let mut config = config(50);
+    config.instance.notifications.as_mut().unwrap().ntfy =
+        Some(artidezi_config::model::NtfyNotifications {
+            base_url: "https://ntfy.example.com".into(),
+            token_ref: Some("ntfy-token".into()),
+            username: None,
+            password_ref: None,
+            max_items_per_message: cap,
+            timeout_seconds: 5,
+        });
+    let accounts = &mut config.ui_access.as_mut().unwrap().accounts;
+    accounts.get_mut("ann").unwrap().ntfy_topic = Some("artidezi-ann".into());
+    config
+}
+
+fn pushed(kinds: &[AttentionKind]) -> SubscriptionSettings {
+    SubscriptionSettings {
+        name: "Phone".into(),
+        destination: DigestDestination::Ntfy,
+        ..settings(kinds)
+    }
+}
+
+fn ntfy_fixture(settings: &SubscriptionSettings, cap: u32) -> Fixture {
+    let mut f = Fixture::with(settings);
+    f.config = ntfy_config(cap);
+    f
+}
+
+#[test]
+fn an_ntfy_subscription_pushes_a_compact_message_to_the_accounts_topic() {
+    let f = ntfy_fixture(
+        &pushed(&[AttentionKind::Decision, AttentionKind::Stuck]),
+        10,
+    );
+    let mut stuck_one = stuck("source:b");
+    stuck_one.details.untrusted_title = "See https://evil.example/x and **bold** [link](x)".into();
+    f.db.apply_attention(&[decision("source:a", 0), stuck_one], at(10))
+        .unwrap();
+    f.enqueue(at(DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
+    let pushes = f.mailer.take_ntfy();
+    assert_eq!(pushes.len(), 1);
+    let push = &pushes[0];
+    assert_eq!(push.topic, "artidezi-ann");
+    assert_eq!(
+        push.title,
+        format!(
+            "ArtiDezi {}: 2 need attention (2 new)",
+            f.config.instance.name
+        )
+    );
+    assert_eq!(push.click, "https://artidezi.example.com/attention");
+    assert_eq!(
+        push.actions[1].url,
+        "https://artidezi.example.com/account#notifications"
+    );
+    // A new decision is high priority; Markdown stays off and links in forge text are defanged.
+    assert_eq!(push.priority, 4);
+    assert!(!push.markdown);
+    assert!(
+        push.message
+            .starts_with("1 decision needed, 1 stuck · Phone\n\napp\n"),
+        "{}",
+        push.message
+    );
+    assert!(
+        push.message
+            .contains("• [New] Review needed: source:a label “Title of source:a” · ")
+    );
+    assert!(
+        push.message.contains("https[:]//evil.example/x"),
+        "{}",
+        push.message
+    );
+    assert!(!push.message.contains("https://evil"));
+    let batch = &f.batches()[0];
+    assert_eq!(
+        (batch.state, batch.destination.as_str()),
+        (DigestState::Sent, "ntfy:artidezi-ann")
+    );
+    assert_eq!(f.db.attention_deliveries(&f.subscription).unwrap().len(), 2);
+
+    // The JSON ntfy receives: no Markdown, a view action and the click URL.
+    let json: serde_json::Value = serde_json::to_value(push).unwrap();
+    assert_eq!(json["markdown"], false);
+    assert_eq!(json["actions"][0]["action"], "view");
+    assert_eq!(json["tags"][0], "bell");
+}
+
+#[test]
+fn push_reminders_are_low_priority_and_say_so() {
+    let f = ntfy_fixture(&reminding(pushed(&[AttentionKind::Stuck]), 1), 10);
+    f.db.apply_attention(&[stuck("source:a")], at(10)).unwrap();
+    f.enqueue(at(DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
+    let first = f.mailer.take_ntfy().remove(0);
+    // Only stuck and people items: default priority.
+    assert_eq!(first.priority, 3);
+    f.enqueue(at(2 * DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(2 * DAY)).unwrap();
+    let reminder = f.mailer.take_ntfy().remove(0);
+    assert!(
+        reminder.title.starts_with("Reminder: ArtiDezi "),
+        "{}",
+        reminder.title
+    );
+    assert!(
+        reminder.title.ends_with(": 1 still needs attention"),
+        "{}",
+        reminder.title
+    );
+    assert!(
+        reminder
+            .message
+            .starts_with("Still open, nothing new · 1 stuck · Phone")
+    );
+    assert!(!reminder.message.contains("[New]"));
+    assert_eq!(
+        (reminder.priority, reminder.tags.as_slice()),
+        (2, &["repeat"][..])
+    );
+}
+
+#[test]
+fn push_messages_cut_what_does_not_fit_and_leave_it_undelivered() {
+    // The item cap.
+    let f = ntfy_fixture(&pushed(&[AttentionKind::Decision]), 2);
+    let items: Vec<_> = (0..5)
+        .map(|n| decision(&format!("source:{n}"), n))
+        .collect();
+    f.db.apply_attention(&items, at(10)).unwrap();
+    f.enqueue(at(DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
+    let push = f.mailer.take_ntfy().remove(0);
+    assert!(
+        push.title.contains(": 5 need attention (5 new)"),
+        "{}",
+        push.title
+    );
+    assert!(
+        push.message.ends_with("…and 3 more on the Attention page."),
+        "{}",
+        push.message
+    );
+    assert_eq!(f.db.attention_deliveries(&f.subscription).unwrap().len(), 2);
+    assert_eq!(f.batches()[0].items, 2);
+
+    // The size limit: long titles of many items stay under ntfy's limit, the rest are counted.
+    let f = ntfy_fixture(&pushed(&[AttentionKind::Decision]), 50);
+    let items: Vec<_> = (0..50)
+        .map(|n| {
+            let mut item = decision(&format!("source:{n:02}"), n);
+            item.details.untrusted_title = "x".repeat(500);
+            item.details.label = format!("{} #{n}", "owner/repository".repeat(4));
+            item
+        })
+        .collect();
+    f.db.apply_attention(&items, at(100)).unwrap();
+    f.enqueue(at(DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
+    let push = f.mailer.take_ntfy().remove(0);
+    assert!(
+        push.message.len() <= push::PUSH_BODY_LIMIT,
+        "{}",
+        push.message.len()
+    );
+    let shown = push.message.matches("• [New]").count();
+    assert!(shown > 5 && shown < 50, "{shown}");
+    assert!(
+        push.message
+            .ends_with(&format!("…and {} more on the Attention page.", 50 - shown))
+    );
+    // Titles are capped shorter than in email.
+    assert!(
+        push.message
+            .contains(&format!("“{}…”", "x".repeat(push::PUSH_TITLE_LIMIT)))
+    );
+    let delivered = f.db.attention_deliveries(&f.subscription).unwrap();
+    assert_eq!(delivered.len(), shown);
+    // The oldest, selected first, are the ones shown; the next push leads with the rest.
+    assert!(delivered.iter().any(|item| item.subject == "source:00"));
+    assert!(!delivered.iter().any(|item| item.subject == "source:49"));
+}
+
+#[test]
+fn a_subscription_whose_destination_went_away_is_not_sent() {
+    // The topic is removed from the account: the batch is cancelled and the scheduler queues
+    // nothing more.
+    let mut f = ntfy_fixture(&pushed(&[AttentionKind::Decision]), 10);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    f.enqueue(at(DAY));
+    let accounts = &mut f.config.ui_access.as_mut().unwrap().accounts;
+    accounts.get_mut("ann").unwrap().ntfy_topic = None;
+    deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
+    assert!(f.mailer.take_ntfy().is_empty());
+    let batch = &f.batches()[0];
+    assert_eq!(
+        (batch.state, batch.note.as_deref()),
+        (
+            DigestState::Cancelled,
+            Some("The account has no ntfy topic.")
+        )
+    );
+    assert_eq!(
+        DestinationStatus::of(&f.config, "ann").unavailable(DigestDestination::Ntfy),
+        Some(Unavailable::NoTopic)
+    );
+    // ntfy off on the instance.
+    f.config = config(50);
+    assert_eq!(
+        recipient(&f.config, "ann", DigestDestination::Ntfy),
+        Err(Unavailable::NtfyOff)
+    );
+    assert_eq!(
+        DestinationStatus::of(&f.config, "ann").available(),
+        [DigestDestination::Email]
+    );
+    // An unknown destination, written by a newer controller, is never guessed.
+    assert_eq!(
+        recipient(&f.config, "ann", DigestDestination::Unknown),
+        Err(Unavailable::UnknownDestination)
+    );
+}
+
+#[test]
+fn switching_a_pending_batch_to_ntfy_sends_it_there() {
+    let f = ntfy_fixture(&settings(&[AttentionKind::Decision]), 10);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    f.enqueue(at(DAY));
+    f.edit(
+        |settings| settings.destination = DigestDestination::Ntfy,
+        at(DAY),
+    );
+    deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
+    assert_eq!(f.mailer.take_ntfy()[0].topic, "artidezi-ann");
+    assert_eq!(f.batches()[0].destination, "ntfy:artidezi-ann");
+}
+
+#[test]
+fn transports_route_each_message_to_its_destination() {
+    let email = Arc::new(Recorder::default());
+    let ntfy = Arc::new(Recorder::default());
+    struct Shared(Arc<Recorder>);
+    impl Transport for Shared {
+        fn send(&self, message: &DigestMessage) -> std::result::Result<(), SendError> {
+            self.0.send(message)
+        }
+    }
+    let transports = Transports {
+        email: Some(Box::new(Shared(email.clone()))),
+        ntfy: None,
+    };
+    transports
+        .send(&DigestMessage::Email(Box::new(sample())))
+        .unwrap();
+    assert_eq!(email.take().len(), 1);
+    let push = DigestMessage::Ntfy(Box::new(sample_push()));
+    let error = transports.send(&push).unwrap_err();
+    assert!(error.permanent && error.message.contains("ntfy is not set up"));
+    let transports = Transports {
+        email: None,
+        ntfy: Some(Box::new(Shared(ntfy.clone()))),
+    };
+    transports.send(&push).unwrap();
+    assert_eq!(ntfy.take_ntfy().len(), 1);
+}
+
+fn sample_push() -> NtfyMessage {
+    NtfyMessage {
+        topic: "artidezi-ann".into(),
+        title: "ArtiDezi test: 1 needs attention (1 new)".into(),
+        message: "1 decision needed · Phone".into(),
+        priority: 4,
+        tags: vec!["bell"],
+        click: "https://artidezi.example.com/attention".into(),
+        actions: vec![],
+        markdown: false,
+    }
+}
+
+/// One request the fake ntfy server received.
+#[derive(Debug)]
+struct Received {
+    request_line: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Received {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A minimal HTTP server answering each request with the next of `replies` (status and body),
+/// then 200. Returns its port and what it received.
+fn fake_ntfy(replies: Vec<(u16, &'static str)>) -> (u16, Arc<Mutex<Vec<Received>>>) {
+    use std::io::Read as _;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let store = received.clone();
+    std::thread::spawn(move || {
+        let mut replies = replies.into_iter();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                let (key, value) = line.split_once(':').unwrap();
+                headers.push((key.trim().to_owned(), value.trim().to_owned()));
+            }
+            let length: usize = headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                .map_or(0, |(_, value)| value.parse().unwrap());
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            store.lock().unwrap().push(Received {
+                request_line: request_line.trim_end().to_owned(),
+                headers,
+                body: String::from_utf8(body).unwrap(),
+            });
+            let (status, reply) = replies.next().unwrap_or((200, r#"{"id":"x"}"#));
+            let extra = if status == 302 {
+                "Location: http://127.0.0.1:9/elsewhere\r\n"
+            } else {
+                ""
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (port, received)
+}
+
+fn ntfy_client(port: u16, credentials: ntfy::NtfyCredentials) -> ntfy::NtfyClient {
+    let config = ntfy_config(10);
+    let mut settings = config.instance.notifications.unwrap().ntfy.unwrap();
+    settings.base_url = format!("http://127.0.0.1:{port}/");
+    ntfy::NtfyClient::new(&settings, credentials).unwrap()
+}
+
+#[test]
+fn the_ntfy_transport_publishes_json_with_credentials_and_classifies_refusals() {
+    let (port, received) = fake_ntfy(vec![]);
+    let client = ntfy_client(port, ntfy::NtfyCredentials::Token("tk_secret\n".into()));
+    client.publish(&sample_push()).unwrap();
+    let request = received.lock().unwrap().remove(0);
+    assert_eq!(request.request_line, "POST / HTTP/1.1");
+    assert_eq!(request.header("authorization"), Some("Bearer tk_secret"));
+    assert_eq!(request.header("content-type"), Some("application/json"));
+    assert!(
+        request
+            .header("user-agent")
+            .unwrap()
+            .starts_with("ArtiDezi/")
+    );
+    let json: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(json["topic"], "artidezi-ann");
+    assert_eq!(json["title"], "ArtiDezi test: 1 needs attention (1 new)");
+    assert_eq!(json["priority"], 4);
+    assert_eq!(json["markdown"], false);
+    assert_eq!(json["click"], "https://artidezi.example.com/attention");
+    // The token stays out of debug output.
+    assert!(!format!("{client:?}").contains("tk_secret"));
+
+    let (port, received) = fake_ntfy(vec![]);
+    ntfy_client(
+        port,
+        ntfy::NtfyCredentials::Basic {
+            username: "artidezi".into(),
+            password: "pa:ss\n".into(),
+        },
+    )
+    .publish(&sample_push())
+    .unwrap();
+    // base64("artidezi:pa:ss")
+    assert_eq!(
+        received.lock().unwrap()[0].header("authorization"),
+        Some("Basic YXJ0aWRlemk6cGE6c3M=")
+    );
+
+    // Rejected credentials or a forbidden topic need the operator; ntfy's explanation is kept.
+    for (status, body) in [
+        (401, r#"{"code":40101,"http":401,"error":"unauthorized"}"#),
+        (403, r#"{"code":40301,"http":403,"error":"forbidden"}"#),
+        (400, "not json"),
+        // A redirect is not followed, so credentials never reach another host.
+        (302, ""),
+    ] {
+        let (port, received) = fake_ntfy(vec![(status, body)]);
+        let error = ntfy_client(port, ntfy::NtfyCredentials::Token("tk".into()))
+            .publish(&sample_push())
+            .unwrap_err();
+        assert!(error.permanent, "{status}: {error:?}");
+        assert!(
+            error.message.contains(&format!("HTTP {status}")),
+            "{error:?}"
+        );
+        assert_eq!(received.lock().unwrap().len(), 1);
+        if status == 401 {
+            assert!(
+                error.message.ends_with("(HTTP 401: unauthorized)"),
+                "{error:?}"
+            );
+        }
+    }
+    // Rate limits and server errors pass.
+    for status in [429, 500, 503] {
+        let (port, _) = fake_ntfy(vec![(status, "{}")]);
+        let error = ntfy_client(port, ntfy::NtfyCredentials::Token("tk".into()))
+            .publish(&sample_push())
+            .unwrap_err();
+        assert!(!error.permanent, "{status}");
+    }
+    // Nobody listening: a transient failure.
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let error = ntfy_client(closed, ntfy::NtfyCredentials::Token("tk".into()))
+        .publish(&sample_push())
+        .unwrap_err();
+    assert!(!error.permanent);
+    assert!(error.message.contains("could not be reached"));
+}
+
+#[test]
+fn a_push_through_the_fake_server_is_retried_and_records_failures() {
+    let f = ntfy_fixture(&pushed(&[AttentionKind::Decision]), 10);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    let (port, received) = fake_ntfy(vec![(503, r#"{"error":"busy"}"#)]);
+    let client = ntfy_client(port, ntfy::NtfyCredentials::Token("tk".into()));
+    f.enqueue(at(DAY));
+    let report = deliver(&f.db, &f.config, &client, at(DAY)).unwrap();
+    assert_eq!(report.retrying, 1);
+    assert!(
+        f.db.attention_deliveries(&f.subscription)
+            .unwrap()
+            .is_empty()
+    );
+    let subscription = f.subscription();
+    assert!(
+        subscription
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("HTTP 503: busy")),
+        "{subscription:?}"
+    );
+    let batch = &f.batches()[0];
+    assert_eq!((batch.state, batch.attempts), (DigestState::Pending, 1));
+    assert_eq!(batch.next_attempt_at, Some(at(DAY + 60)));
+
+    // The retry is built again and accepted: the item counts as delivered, the error clears.
+    let report = deliver(&f.db, &f.config, &client, at(DAY + 60)).unwrap();
+    assert_eq!(report.sent, 1);
+    assert_eq!(received.lock().unwrap().len(), 2);
+    assert_eq!(f.db.attention_deliveries(&f.subscription).unwrap().len(), 1);
+    assert_eq!(f.subscription().last_error, None);
+
+    // A refusal for good fails the batch without retries.
+    f.db.apply_attention(
+        &[decision("source:a", 0), decision("source:b", 5)],
+        at(DAY + 100),
+    )
+    .unwrap();
+    let (port, _) = fake_ntfy(vec![(403, r#"{"error":"forbidden"}"#)]);
+    let client = ntfy_client(port, ntfy::NtfyCredentials::Token("tk".into()));
+    f.enqueue(at(2 * DAY));
+    let report = deliver(&f.db, &f.config, &client, at(2 * DAY)).unwrap();
+    assert_eq!(report.failed, 1);
+    assert_eq!(f.batches()[0].state, DigestState::Failed);
+}
+
+#[test]
+fn immediate_push_subscriptions_keep_the_rate_limit() {
+    let f = ntfy_fixture(
+        &SubscriptionSettings {
+            destination: DigestDestination::Ntfy,
+            ..immediately()
+        },
+        10,
+    );
+    f.db.apply_attention(&[decision("source:a", 0)], at(0))
+        .unwrap();
+    // Something new: the coalescing wait, then one push.
+    schedule(&f.db, &f.config, at(10)).unwrap();
+    assert_eq!(
+        schedule(&f.db, &f.config, at(10 + IMMEDIATE_COALESCE_SECONDS)).unwrap(),
+        1
+    );
+    deliver(
+        &f.db,
+        &f.config,
+        &f.mailer,
+        at(10 + IMMEDIATE_COALESCE_SECONDS),
+    )
+    .unwrap();
+    assert_eq!(f.mailer.take_ntfy().len(), 1);
+    let sent = at(10 + IMMEDIATE_COALESCE_SECONDS);
+    // Another new item waits for the rate limit, not just the coalescing wait.
+    f.db.apply_attention(&[decision("source:a", 0), decision("source:b", 0)], sent)
+        .unwrap();
+    schedule(&f.db, &f.config, sent).unwrap();
+    assert_eq!(
+        f.subscription().next_run_at,
+        Some(sent + SignedDuration::from_secs(IMMEDIATE_INTERVAL_SECONDS))
+    );
 }

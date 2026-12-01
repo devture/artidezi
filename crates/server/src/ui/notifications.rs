@@ -4,13 +4,20 @@
 //! The Notifications section of the Account page and the digest note on the Attention page.
 
 use super::*;
+use artidezi_orchestrator::digests::DestinationStatus;
 
 /// What the Notifications section shows.
 pub(in super::super) struct NotificationsView {
     /// The operator configured email digests.
     pub email_enabled: bool,
+    /// The operator configured ntfy digests: the server's host, shown with the topic.
+    pub ntfy_server: Option<String>,
     /// The user's address, set by the operator.
     pub address: Option<String>,
+    /// The user's ntfy topic, set by the operator.
+    pub topic: Option<String>,
+    /// Which destinations digests can be sent to now.
+    pub destinations: DestinationStatus,
     pub subscriptions: Vec<AttentionSubscription>,
     /// The user's recent batches, newest first.
     pub digests: Vec<DigestBatch>,
@@ -23,24 +30,27 @@ pub(in super::super) struct NotificationsView {
 }
 
 impl NotificationsView {
-    /// Why digests are not sent to this account now, if they are not.
-    pub fn unavailable(&self) -> Option<&'static str> {
-        unavailable(self.email_enabled, self.address.is_some())
+    /// Why a subscription with this destination is not sent now, if it is not.
+    pub fn unavailable(&self, destination: DigestDestination) -> Option<&'static str> {
+        self.destinations
+            .unavailable(destination)
+            .map(|reason| reason.reason())
     }
 }
 
-/// Why digests are not sent to an account, given whether email is configured on the instance and
-/// whether the account has an address.
-pub(in super::super) fn unavailable(
-    email_enabled: bool,
-    has_address: bool,
-) -> Option<&'static str> {
-    if !email_enabled {
-        Some("email is not set up on this instance")
-    } else if !has_address {
-        Some("your account has no email address")
-    } else {
-        None
+/// How a destination is named on cards and in the form.
+pub(in super::super) fn destination_label(destination: DigestDestination) -> &'static str {
+    match destination {
+        DigestDestination::Email => "Email",
+        DigestDestination::Ntfy => "ntfy",
+        DigestDestination::Unknown => "Unknown destination",
+    }
+}
+
+fn destination_icon(destination: DigestDestination) -> &'static str {
+    match destination {
+        DigestDestination::Ntfy => "phone",
+        _ => "mail",
     }
 }
 
@@ -50,6 +60,7 @@ pub(in super::super) struct SubscriptionForm {
     pub id: Option<String>,
     pub version: i64,
     pub name: String,
+    pub destination: DigestDestination,
     pub cadence: DigestCadence,
     pub time: String,
     /// ISO weekday for weekly digests; shown preselected for the others.
@@ -68,6 +79,7 @@ impl SubscriptionForm {
             id: None,
             version: 0,
             name: "Daily".into(),
+            destination: DigestDestination::Email,
             cadence: DigestCadence::Daily,
             time: "09:00".into(),
             weekday: 1,
@@ -87,6 +99,7 @@ impl SubscriptionForm {
             id: Some(subscription.id.clone()),
             version: subscription.version,
             name: subscription.name.clone(),
+            destination: subscription.destination,
             cadence: subscription.cadence,
             time: subscription.time.clone(),
             weekday: subscription.weekday.unwrap_or(1),
@@ -302,7 +315,7 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
         ("resume", "Resume", "play")
     };
     format!(
-        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span>{reminder}<span class="chip">{}</span><span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
+        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span><span class="chip">{}{}</span>{reminder}<span class="chip">{}</span><span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
         if subscription.enabled { "" } else { " paused" },
         e(&subscription.id),
         e(&subscription.name),
@@ -311,6 +324,8 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
         } else {
             r#" <span class="badge paused">Paused</span>"#.to_owned()
         },
+        icon(destination_icon(subscription.destination)),
+        destination_label(subscription.destination),
         icon("clock"),
         schedule_chip(subscription),
         kinds_chip(&subscription.kinds),
@@ -319,7 +334,7 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
         status_line(
             subscription,
             latest,
-            view.unavailable(),
+            view.unavailable(subscription.destination),
             &token.access.timezone
         ),
         url(&subscription.id),
@@ -446,8 +461,9 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
         )
         .unwrap();
     }
+    let destinations = destination_choices(view, form);
     format!(
-        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required><fieldset><legend>When</legend>{when}<p class="field-help">Times are in your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><fieldset><legend>Reminders</legend><div class="when-row"><select id="subscription-reminder" name="reminder" aria-label="Reminders">{reminders}</select></div><p class="field-help reminder-help-neutral">Open items are sent again once this long has passed without a digest; daily and weekly digests send them with their next run.</p><p class="field-help reminder-help-scheduled">Open items are sent again with the next scheduled digest once this long has passed without one.</p><p class="field-help reminder-help-immediate">Open items are sent again once this long has passed without a digest.</p><p class="field-help">Snoozed items are left out, and nothing is sent when nothing is open.</p></fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a><button class="button primary" type="submit">{}Save subscription</button></div></form>"##,
+        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required>{destinations}<fieldset><legend>When</legend>{when}<p class="field-help">Times are in your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><fieldset><legend>Reminders</legend><div class="when-row"><select id="subscription-reminder" name="reminder" aria-label="Reminders">{reminders}</select></div><p class="field-help reminder-help-neutral">Open items are sent again once this long has passed without a digest; daily and weekly digests send them with their next run.</p><p class="field-help reminder-help-scheduled">Open items are sent again with the next scheduled digest once this long has passed without one.</p><p class="field-help reminder-help-immediate">Open items are sent again once this long has passed without a digest.</p><p class="field-help">Snoozed items are left out, and nothing is sent when nothing is open.</p></fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a><button class="button primary" type="submit">{}Save subscription</button></div></form>"##,
         csrf(token),
         e(form.id.as_deref().unwrap_or("")),
         form.version,
@@ -465,6 +481,59 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
     )
 }
 
+/// The "Send to" choice: the destinations set up for the account. A destination the subscription
+/// used that went away is named but cannot be chosen again.
+fn destination_choices(view: &NotificationsView, form: &SubscriptionForm) -> String {
+    let available = view.destinations.available();
+    let mut choices = String::new();
+    for destination in &available {
+        let help = match destination {
+            DigestDestination::Email => format!(
+                "Full digest to {}",
+                e(view.address.as_deref().unwrap_or(""))
+            ),
+            _ => format!(
+                "Short push to your topic <code>{}</code> on {}, with the top items",
+                e(view.topic.as_deref().unwrap_or("")),
+                e(view.ntfy_server.as_deref().unwrap_or("the ntfy server"))
+            ),
+        };
+        write!(
+            choices,
+            r#"<label class="choice"><input type="radio" name="destination" value="{}"{}{}> <span class="destination-name">{}{}</span> <span class="choice-help">{help}</span></label>"#,
+            match destination {
+                DigestDestination::Ntfy => "ntfy",
+                _ => "email",
+            },
+            if form.destination == *destination || available.len() == 1 {
+                " checked"
+            } else {
+                ""
+            },
+            if available.len() > 1 { " required" } else { "" },
+            icon(destination_icon(*destination)),
+            destination_label(*destination),
+        )
+        .unwrap();
+    }
+    let gone = view
+        .unavailable(form.destination)
+        .filter(|_| form.id.is_some())
+        .map(|reason| {
+            format!(
+                r#"<p class="field-help">This subscription sent to {}, which is not available now: {reason}.</p>"#,
+                destination_label(form.destination)
+            )
+        })
+        .unwrap_or_default();
+    if available.is_empty() {
+        choices = r#"<p class="field-help">No destination is set up for your account. The operator sets your email address or ntfy topic in the ArtiDezi configuration.</p>"#.into();
+    }
+    format!(
+        r#"<fieldset><legend>Send to</legend><div class="destination-choices">{choices}</div>{gone}</fieldset>"#
+    )
+}
+
 fn confirm_delete(token: &Session, subscription: &AttentionSubscription) -> String {
     format!(
         r#"<div class="task-attention" id="delete-subscription" role="alert"><h2 tabindex="-1" data-focus>Delete “{}”?</h2><p>Its delivery history goes with it.</p><form method="post" action="/account/notifications/state#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><input type="hidden" name="confirmed" value="true"><button class="button danger" type="submit" name="action" value="delete">Delete subscription</button> <a class="button secondary" href="/account#notifications">Cancel</a></form></div>"#,
@@ -476,8 +545,7 @@ fn confirm_delete(token: &Session, subscription: &AttentionSubscription) -> Stri
 }
 
 pub(in super::super) fn section(token: &Session, view: &NotificationsView) -> String {
-    let can_add = view.email_enabled
-        && view.address.is_some()
+    let can_add = !view.destinations.available().is_empty()
         && view.form.is_none()
         && view.subscriptions.len() < artidezi_orchestrator::digests::MAX_SUBSCRIPTIONS_PER_USER;
     let add = if can_add && !view.subscriptions.is_empty() {
@@ -492,20 +560,7 @@ pub(in super::super) fn section(token: &Session, view: &NotificationsView) -> St
         r#"<section class="panel" id="notifications"><header class="card-header notifications-header"><h2>Notifications</h2><div class="notifications-actions"><a class="button secondary" href="/account/coverage">{}What can I stop watching?</a>{add}</div></header>"#,
         icon("eye")
     );
-    match (&view.address, view.email_enabled) {
-        (_, false) => body.push_str(
-            r#"<p class="muted">Email digests are not set up on this instance. The operator enables them by configuring an SMTP server and each account’s email address.</p>"#,
-        ),
-        (None, true) => body.push_str(
-            r#"<p class="muted">Digests of what needs a person are sent by email, but your account has no email address. The operator must set one for your account in the ArtiDezi configuration.</p>"#,
-        ),
-        (Some(address), true) => write!(
-            body,
-            r#"<p class="muted notifications-intro">Digests of what needs a person, sent to <strong>{}</strong> (set by the operator). A digest is sent only when something is new, unless you turn on reminders for items still open.</p>"#,
-            e(address)
-        )
-        .unwrap(),
-    }
+    body.push_str(&intro(view));
     let confirming = view
         .confirm_delete
         .as_ref()
@@ -548,20 +603,74 @@ pub(in super::super) fn section(token: &Session, view: &NotificationsView) -> St
     body
 }
 
+/// The section's opening line: where digests go, or why they cannot go anywhere.
+fn intro(view: &NotificationsView) -> String {
+    let ntfy_enabled = view.ntfy_server.is_some();
+    if !view.email_enabled && !ntfy_enabled {
+        return r#"<p class="muted">Digests are not set up on this instance. The operator enables them by configuring an SMTP server for email or an ntfy server for push messages, and each account’s email address or ntfy topic.</p>"#.into();
+    }
+    let mut to = Vec::new();
+    if view.destinations.email.is_none() {
+        to.push(format!(
+            "by email to <strong>{}</strong>",
+            e(view.address.as_deref().unwrap_or(""))
+        ));
+    }
+    if view.destinations.ntfy.is_none() {
+        to.push(format!(
+            "by ntfy to your topic <strong>{}</strong> on {}",
+            e(view.topic.as_deref().unwrap_or("")),
+            e(view.ntfy_server.as_deref().unwrap_or(""))
+        ));
+    }
+    if to.is_empty() {
+        let (by, missing) = match (view.email_enabled, ntfy_enabled) {
+            (true, true) => ("email or ntfy", "email address or ntfy topic"),
+            (true, false) => ("email", "email address"),
+            _ => ("ntfy", "ntfy topic"),
+        };
+        return format!(
+            r#"<p class="muted">Digests of what needs a person are sent by {by}, but your account has no {missing}. The operator must set one for your account in the ArtiDezi configuration.</p>"#
+        );
+    }
+    format!(
+        r#"<p class="muted notifications-intro">Digests of what needs a person, sent {} (set by the operator). A digest is sent only when something is new, unless you turn on reminders for items still open.</p>"#,
+        to.join(" or ")
+    )
+}
+
 /// A short line about the user's digests for the Attention page, if they have any.
 pub(in super::super) fn attention_note(
     token: &Session,
     subscriptions: &[AttentionSubscription],
     digests: &[DigestBatch],
-    unavailable: Option<&str>,
+    destinations: &DestinationStatus,
 ) -> String {
     let active: Vec<_> = subscriptions.iter().filter(|s| s.enabled).collect();
     if active.is_empty() {
         return String::new();
     }
-    if let Some(reason) = unavailable {
+    let unsendable: Vec<(&AttentionSubscription, &'static str)> = active
+        .iter()
+        .filter_map(|subscription| {
+            destinations
+                .unavailable(subscription.destination)
+                .map(|reason| (*subscription, reason.reason()))
+        })
+        .collect();
+    if let Some((subscription, reason)) = unsendable.first() {
+        let text = if unsendable.len() == active.len()
+            && unsendable.iter().all(|(_, other)| other == reason)
+        {
+            format!("Digests are not sent: {reason}.")
+        } else {
+            format!(
+                "Your digest “{}” is not sent: {reason}.",
+                e(&subscription.name)
+            )
+        };
         return format!(
-            r##"<p class="digest-note failing" role="status">{}Digests are not sent: {reason}. <a class="text-link" href="/account#notifications">Notifications</a></p>"##,
+            r##"<p class="digest-note failing" role="status">{}{text} <a class="text-link" href="/account#notifications">Notifications</a></p>"##,
             icon("alert"),
         );
     }
@@ -582,7 +691,7 @@ pub(in super::super) fn attention_note(
             e(subscription
                 .last_error
                 .as_deref()
-                .unwrap_or("the mail server did not accept it"))
+                .unwrap_or("the server did not accept it"))
         );
     }
     let timezone = &token.access.timezone;
@@ -599,7 +708,7 @@ pub(in super::super) fn attention_note(
         return String::new();
     }
     format!(
-        r##"<p class="digest-note muted">Email digests: {}. Snoozed items are left out. <a class="text-link" href="/account#notifications">Notifications</a></p>"##,
+        r##"<p class="digest-note muted">Digests: {}. Snoozed items are left out. <a class="text-link" href="/account#notifications">Notifications</a></p>"##,
         parts.join(", ")
     )
 }

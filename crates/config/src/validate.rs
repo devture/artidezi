@@ -11,8 +11,8 @@ use regex::Regex;
 
 use crate::model::{
     CONFIG_SCHEMA_VERSION, Config, DeliveryMode, ForgeProvider, MAX_ATTENTION_GRACE_SECONDS,
-    MAX_ITEMS_PER_MESSAGE, MAX_OBSERVATION_DAYS, MIN_OBSERVATION_INTERVAL_SECONDS, ModelProvider,
-    Notifications, SmtpTls,
+    MAX_ITEMS_PER_MESSAGE, MAX_NTFY_ITEMS_PER_MESSAGE, MAX_OBSERVATION_DAYS,
+    MIN_OBSERVATION_INTERVAL_SECONDS, ModelProvider, Notifications, NtfyNotifications, SmtpTls,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -79,11 +79,98 @@ pub fn valid_web_base_url(value: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || "?#@\\\"<>'`".contains(c))
 }
 
+/// An ntfy topic name as the server accepts it: 1 to 64 letters, digits, `-` and `_`.
+pub fn valid_ntfy_topic(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+fn validate_ntfy(config: &Config, ntfy: &NtfyNotifications, problems: &mut Vec<Problem>) {
+    if config.instance.web_base_url.is_none() {
+        problems.push(problem(
+            "instance.notifications.ntfy requires instance.web_base_url for links",
+        ));
+    }
+    let host = ntfy
+        .base_url
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+        .unwrap_or("");
+    let host = host.rsplit_once(':').map_or(host, |(name, port)| {
+        if port.bytes().all(|b| b.is_ascii_digit()) && !name.is_empty() {
+            name
+        } else {
+            host
+        }
+    });
+    if !valid_web_base_url(&ntfy.base_url) {
+        problems.push(problem(
+            "instance.notifications.ntfy.base_url must be an http(s) URL without credentials, query or fragment",
+        ));
+    } else if ntfy.base_url.starts_with("http://") && !loopback_host(host) {
+        problems.push(problem(
+            "instance.notifications.ntfy.base_url must use https unless the server is on a loopback address",
+        ));
+    }
+    match (&ntfy.token_ref, &ntfy.username, &ntfy.password_ref) {
+        (Some(token_ref), None, None) => {
+            if !is_plain_name(token_ref) {
+                problems.push(problem(
+                    "instance.notifications.ntfy.token_ref must be a plain secret name",
+                ));
+            }
+        }
+        (None, Some(username), Some(password_ref)) => {
+            if username.is_empty()
+                || username.contains(':')
+                || username.chars().any(char::is_control)
+            {
+                problems.push(problem(
+                    "instance.notifications.ntfy.username must not be empty or contain ':' or control characters",
+                ));
+            }
+            if !is_plain_name(password_ref) {
+                problems.push(problem(
+                    "instance.notifications.ntfy.password_ref must be a plain secret name",
+                ));
+            }
+        }
+        (None, None, None) => problems.push(problem(
+            "instance.notifications.ntfy needs credentials: token_ref, or username and password_ref; topics must be access-controlled",
+        )),
+        (Some(_), _, _) => problems.push(problem(
+            "instance.notifications.ntfy: use token_ref or username and password_ref, not both",
+        )),
+        _ => problems.push(problem(
+            "instance.notifications.ntfy.username and password_ref go together",
+        )),
+    }
+    if ntfy.max_items_per_message == 0 || ntfy.max_items_per_message > MAX_NTFY_ITEMS_PER_MESSAGE {
+        problems.push(problem(format!(
+            "instance.notifications.ntfy.max_items_per_message must be between 1 and {MAX_NTFY_ITEMS_PER_MESSAGE}"
+        )));
+    }
+    if ntfy.timeout_seconds == 0 || ntfy.timeout_seconds > 600 {
+        problems.push(problem(
+            "instance.notifications.ntfy.timeout_seconds must be between 1 and 600",
+        ));
+    }
+}
+
 fn validate_notifications(
     config: &Config,
     notifications: &Notifications,
     problems: &mut Vec<Problem>,
 ) {
+    if let Some(ntfy) = &notifications.ntfy {
+        validate_ntfy(config, ntfy, problems);
+    }
     let Some(email) = &notifications.email else {
         return;
     };
@@ -524,6 +611,20 @@ pub fn validate(config: &Config) -> Vec<Problem> {
                 problems.push(problem(format!(
                     "ui_access account {id:?} has an invalid email; use a plain address such as alice@example.com"
                 )));
+            }
+            if let Some(topic) = &account.ntfy_topic {
+                if !valid_ntfy_topic(topic) {
+                    problems.push(problem(format!(
+                        "ui_access account {id:?} has an invalid ntfy_topic; use 1 to 64 letters, digits, '-' or '_'"
+                    )));
+                } else if let Some(other) = ui.accounts.iter().find(|(other, account)| {
+                    other.as_str() < id.as_str() && account.ntfy_topic.as_ref() == Some(topic)
+                }) {
+                    problems.push(problem(format!(
+                        "ui_access accounts {:?} and {id:?} share an ntfy_topic; each person needs a topic of their own",
+                        other.0
+                    )));
+                }
             }
         }
     }

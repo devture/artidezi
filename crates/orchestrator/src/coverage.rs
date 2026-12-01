@@ -12,11 +12,12 @@ use artidezi_config::Config;
 use artidezi_config::model::{PullRequestAction, PullRequestMode};
 use artidezi_contract::time::Timestamp;
 use artidezi_store::model::{
-    AttentionKind, AttentionSubscription, DigestBatch, DigestCadence, DigestState,
-    ObservationSignal, ObservedRepository, SignalStatus, StoredThread, SubscriptionScope,
-    TrackedPullRequest, attention_age,
+    AttentionKind, AttentionSubscription, DigestBatch, DigestCadence, DigestDestination,
+    DigestState, ObservationSignal, ObservedRepository, SignalStatus, StoredThread,
+    SubscriptionScope, TrackedPullRequest, attention_age,
 };
 
+use crate::digests::DestinationStatus;
 use crate::observation::{
     SIGNAL_COMMENTS, SIGNAL_RENOVATE, SIGNAL_REVIEWS, SIGNAL_TARGETS, SIGNAL_THREADS,
     repository_key,
@@ -115,7 +116,7 @@ pub enum DigestHealth {
     Paused,
     /// Its latest digest failed or is being retried.
     Failing,
-    /// Email is not configured, or the account has no address.
+    /// Its destination is not configured, or the account has no address or topic for it.
     Unsendable,
     /// Recorded by a newer controller: unknown schedule or scope.
     Unknown,
@@ -127,6 +128,7 @@ pub enum DigestHealth {
 pub struct DigestUse {
     pub id: String,
     pub name: String,
+    pub destination: DigestDestination,
     pub kinds: Vec<AttentionKind>,
     pub health: DigestHealth,
 }
@@ -164,8 +166,8 @@ pub struct CoverageInput<'a> {
     pub subscriptions: &'a [AttentionSubscription],
     /// The latest digest of each of the user's subscriptions.
     pub digests: &'a [DigestBatch],
-    /// Why digests cannot be sent to the user, if they cannot.
-    pub undeliverable: Option<&'a str>,
+    /// Which of the user's destinations digests can be sent to.
+    pub destinations: DestinationStatus,
     /// Open sources whose latest task is a dry-run assessment awaiting review or done.
     pub dry_runs: &'a [TrackedPullRequest],
     /// Automatic work is paused on the instance: discovery assesses nothing new meanwhile.
@@ -341,17 +343,18 @@ fn covered(label: &str, signal: Option<&ObservationSignal>, now: Timestamp) -> C
 fn health(
     subscription: &AttentionSubscription,
     digests: &[DigestBatch],
-    undeliverable: Option<&str>,
+    destinations: &DestinationStatus,
 ) -> DigestHealth {
     if subscription.cadence == DigestCadence::Unknown
         || subscription.scope == SubscriptionScope::Unknown
+        || subscription.destination == DigestDestination::Unknown
     {
         return DigestHealth::Unknown;
     }
     if !subscription.enabled {
         return DigestHealth::Paused;
     }
-    if undeliverable.is_some() {
+    if destinations.unavailable(subscription.destination).is_some() {
         return DigestHealth::Unsendable;
     }
     // A failure stays recorded on the subscription until a message is accepted, also once its
@@ -387,12 +390,13 @@ fn digest_reasons(
         .map(|subscription| DigestUse {
             id: subscription.id.clone(),
             name: subscription.name.clone(),
+            destination: subscription.destination,
             kinds: required
                 .iter()
                 .copied()
                 .filter(|kind| subscription.kinds.contains(kind))
                 .collect(),
-            health: health(subscription, input.digests, input.undeliverable),
+            health: health(subscription, input.digests, &input.destinations),
         })
         .collect();
     let working: Vec<&DigestUse> = uses
@@ -417,6 +421,7 @@ fn digest_reasons(
             subscription.enabled
                 && subscription.scope != SubscriptionScope::Unknown
                 && subscription.cadence != DigestCadence::Unknown
+                && subscription.destination != DigestDestination::Unknown
         })
         .collect();
     if uses.is_empty()
@@ -460,7 +465,10 @@ fn digest_reasons(
                 "Keep watching: digests are not sent".to_owned(),
                 format!(
                     "Digests are not sent: {}.",
-                    input.undeliverable.unwrap_or("email is not available")
+                    input
+                        .destinations
+                        .unavailable(digest.destination)
+                        .map_or("the destination is not available", |reason| reason.reason())
                 ),
                 Fix::Notifications,
             ),

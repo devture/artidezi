@@ -49,6 +49,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_digest_schedules.sql"),
     include_str!("../migrations/0021_attention_observation.sql"),
     include_str!("../migrations/0022_observed_thread_overflow.sql"),
+    include_str!("../migrations/0023_subscription_destinations.sql"),
 ];
 
 /// Brings the schema up to date in one transaction. `user_version` counts the applied migrations.

@@ -576,7 +576,16 @@ async fn account(
         let mut view = subscriptions::view(o, &access, None, None)?;
         view.form = match query.subscription.as_str() {
             "" => None,
-            "new" => Some(render::SubscriptionForm::daily()),
+            "new" => Some(render::SubscriptionForm {
+                // The first destination set up for the account: email if it has one.
+                destination: view
+                    .destinations
+                    .available()
+                    .first()
+                    .copied()
+                    .unwrap_or(DigestDestination::Email),
+                ..render::SubscriptionForm::daily()
+            }),
             id => view
                 .subscriptions
                 .iter()
@@ -636,14 +645,8 @@ async fn coverage(State(state): State<UiState>, headers: HeaderMap) -> Result<Re
         let repositories = o.db.list_observed_repositories()?;
         let signals = o.db.list_observation_signals()?;
         let overflowing = o.db.count_overflowing_threads()?;
-        let undeliverable = render::digests_unavailable(
-            config
-                .instance
-                .notifications
-                .as_ref()
-                .is_some_and(|n| n.email.is_some()),
-            artidezi_orchestrator::digests::destination(&config, &access.id).is_some(),
-        );
+        let destinations =
+            artidezi_orchestrator::digests::DestinationStatus::of(&config, &access.id);
         let rows = artidezi_orchestrator::coverage::preview(
             &artidezi_orchestrator::coverage::CoverageInput {
                 config: &config,
@@ -653,7 +656,7 @@ async fn coverage(State(state): State<UiState>, headers: HeaderMap) -> Result<Re
                 overflowing: &overflowing,
                 subscriptions: &subscriptions,
                 digests: &digests,
-                undeliverable,
+                destinations,
                 dry_runs: &dry_runs,
                 discovery_paused: o.db.discovery_paused()?,
                 now: Timestamp::now(),
@@ -1450,14 +1453,7 @@ async fn attention(
         .filter(|item| render::attention_visible(access, item))
         .collect();
     let in_state = |state: TaskState| tasks.iter().filter(|task| task.state == state).count();
-    let unavailable = render::digests_unavailable(
-        config
-            .instance
-            .notifications
-            .as_ref()
-            .is_some_and(|n| n.email.is_some()),
-        artidezi_orchestrator::digests::destination(&config, &access.id).is_some(),
-    );
+    let destinations = artidezi_orchestrator::digests::DestinationStatus::of(&config, &access.id);
     let config = visible_config(config, access, false);
     let ttl = state.api.lease_ttl.as_secs() as i64;
     let configured: Vec<(&String, &String)> = config
@@ -1491,7 +1487,7 @@ async fn attention(
         workers_total: configured.len(),
     };
     let tab = attention_tab(&query.tab, access);
-    let note = render::attention_note(&session, &subscriptions, &digests, unavailable);
+    let note = render::attention_note(&session, &subscriptions, &digests, &destinations);
     Ok(Html(render::attention(
         &session, &items, &snoozes, &summary, tab, &note, now,
     ))

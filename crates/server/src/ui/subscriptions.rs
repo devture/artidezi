@@ -20,12 +20,7 @@ pub(super) fn view(
     form: Option<SubscriptionForm>,
     error: Option<String>,
 ) -> Result<NotificationsView, ApiError> {
-    let email_enabled = o
-        .config
-        .instance
-        .notifications
-        .as_ref()
-        .is_some_and(|n| n.email.is_some());
+    let notifications = o.config.instance.notifications.as_ref();
     let mut projects: Vec<String> = o
         .config
         .projects
@@ -35,8 +30,13 @@ pub(super) fn view(
         .collect();
     projects.sort();
     Ok(NotificationsView {
-        email_enabled,
-        address: digests::destination(&o.config, &access.id).map(str::to_owned),
+        email_enabled: notifications.is_some_and(|n| n.email.is_some()),
+        ntfy_server: notifications
+            .and_then(|n| n.ntfy.as_ref())
+            .map(|ntfy| ntfy_server_name(&ntfy.base_url)),
+        address: digests::email_address(&o.config, &access.id).map(str::to_owned),
+        topic: digests::ntfy_topic(&o.config, &access.id).map(str::to_owned),
+        destinations: digests::DestinationStatus::of(&o.config, &access.id),
         subscriptions: o.db.list_attention_subscriptions(Some(&access.id))?,
         digests: o.db.list_attention_digests(&access.id, 100)?,
         projects,
@@ -44,6 +44,15 @@ pub(super) fn view(
         error,
         confirm_delete: None,
     })
+}
+
+/// The ntfy server as users know it: its host, and path if any, without the scheme.
+fn ntfy_server_name(base_url: &str) -> String {
+    let rest = base_url
+        .split_once("://")
+        .map_or(base_url, |(_, rest)| rest)
+        .trim_end_matches('/');
+    rest.to_owned()
 }
 
 /// Validates submitted values into settings, or explains what to fix.
@@ -105,10 +114,18 @@ pub(super) fn parse(
             .map(Some)
             .ok_or(()),
     };
+    // Forms from before destinations existed post none: they meant email.
+    let destination = match one("destination") {
+        "" | "email" => Some(DigestDestination::Email),
+        "ntfy" => Some(DigestDestination::Ntfy),
+        _ => None,
+    };
+    let available = digests::DestinationStatus::of(config, &access.id).available();
     let form = SubscriptionForm {
         id: Some(one("id").to_owned()).filter(|id| !id.is_empty()),
         version: one("version").parse().unwrap_or(0),
         name: one("name").trim().to_owned(),
+        destination: destination.unwrap_or(DigestDestination::Email),
         cadence: cadence.unwrap_or(DigestCadence::Daily),
         time: time.trim().to_owned(),
         weekday: weekday.unwrap_or(1),
@@ -125,6 +142,13 @@ pub(super) fn parse(
         {
             return Err(format!("Enter a name of 1 to {NAME_LIMIT} characters."));
         }
+        let Some(destination) = destination.filter(|chosen| available.contains(chosen)) else {
+            return Err(if available.is_empty() {
+                "No destination is set up for your account.".into()
+            } else {
+                "Choose where the digest is sent: a destination set up for your account.".into()
+            });
+        };
         let Some(cadence) = cadence else {
             return Err("Choose when the digest is sent.".into());
         };
@@ -174,6 +198,7 @@ pub(super) fn parse(
         };
         Ok(SubscriptionSettings {
             name: name.clone(),
+            destination,
             cadence,
             time,
             weekday,

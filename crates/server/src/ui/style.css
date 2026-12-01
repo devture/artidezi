@@ -739,6 +739,8 @@ p.coverage-why { padding-left: 0; }
 .choice { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; font-weight: 500; margin: 0 0 8px; min-height: 28px; }
 .choice input { width: auto; margin: 0; accent-color: var(--accent); }
 .choice-help { color: var(--muted); font-weight: 400; }
+.destination-name { white-space: nowrap; }
+.destination-name svg { width: 18px; height: 18px; margin-right: 6px; vertical-align: -3px; }
 .project-choices { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0 16px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; max-height: 240px; overflow-y: auto; }
 @media (max-width: 720px) {
   .subscription-card { flex-direction: column; }

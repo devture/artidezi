@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: 2026 Slavi Pantaleev
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! The factual push message for ntfy: a title and a compact plain-text body built by the
+//! controller.
+//!
+//! Every label, count and link is built from trusted identifiers and configuration. Untrusted text
+//! (forge titles, the first line of a task) is quoted, stripped of control and formatting
+//! characters, defanged so apps do not turn it into links, and capped shorter than in email.
+//! Markdown stays off, so nothing in it is interpreted. The title never carries untrusted text.
+//! The body stays under ntfy's message size limit: items that do not fit are summarized like
+//! those beyond the item cap, and are not marked delivered.
+
+use std::fmt::Write;
+
+use artidezi_config::Config;
+use artidezi_contract::time::Timestamp;
+use artidezi_store::model::*;
+use serde::Serialize;
+
+use super::Selection;
+use super::render::{plain, summary, untrusted};
+
+/// The longest untrusted title shown in a push message, in characters.
+pub const PUSH_TITLE_LIMIT: usize = 80;
+/// The longest message body, in bytes. ntfy turns larger messages into attachments or refuses
+/// them (its default limit is 4,096 bytes).
+pub const PUSH_BODY_LIMIT: usize = 3_800;
+
+/// A link button on the notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NtfyAction {
+    /// Always `view`: opens the URL.
+    pub action: &'static str,
+    pub label: &'static str,
+    pub url: String,
+}
+
+/// One message for ntfy's JSON publishing API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NtfyMessage {
+    pub topic: String,
+    pub title: String,
+    pub message: String,
+    /// 1 (min) to 5 (max); see [`priority`].
+    pub priority: u8,
+    pub tags: Vec<&'static str>,
+    /// Opened when the notification is tapped: the Attention page.
+    pub click: String,
+    pub actions: Vec<NtfyAction>,
+    /// Always false: untrusted text must not be interpreted as Markdown.
+    pub markdown: bool,
+}
+
+/// Which priority a message gets: low for a reminder (nothing new), high when a listed new item
+/// needs a decision or is a system problem, and the default otherwise.
+pub fn priority(selection: &Selection<'_>) -> u8 {
+    if selection.reminder {
+        2
+    } else if selection.listed.iter().any(|(item, new)| {
+        *new && matches!(item.kind, AttentionKind::Decision | AttentionKind::System)
+    }) {
+        4
+    } else {
+        3
+    }
+}
+
+/// `ArtiDezi main: 3 need attention (1 new)`, or a reminder.
+fn title(instance: &str, selection: &Selection<'_>) -> String {
+    let total = selection.listed.len() + selection.more;
+    let verb = if total == 1 { "needs" } else { "need" };
+    if selection.reminder {
+        format!("Reminder: ArtiDezi {instance}: {total} still {verb} attention")
+    } else {
+        format!(
+            "ArtiDezi {instance}: {total} {verb} attention ({} new)",
+            selection.new
+        )
+    }
+}
+
+/// Renders the push message of one subscription for one user. Returns the message and how many
+/// of the selection's listed items it shows: those after them did not fit and are counted as more.
+pub fn render(
+    config: &Config,
+    subscription: &AttentionSubscription,
+    topic: &str,
+    selection: &Selection<'_>,
+    now: Timestamp,
+) -> (NtfyMessage, usize) {
+    let base = config
+        .instance
+        .web_base_url
+        .as_deref()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let instance: String = plain(&config.instance.name).chars().take(40).collect();
+    let name: String = plain(&subscription.name).chars().take(40).collect();
+    let summary = summary(selection);
+    let mut message = if selection.reminder {
+        format!("Still open, nothing new · {summary} · {name}\n")
+    } else {
+        format!("{summary} · {name}\n")
+    };
+
+    // Items are shown by project, but cut in selection order, so the ones a cut leaves out are
+    // the last selected: never-delivered items stay ahead of the rest.
+    struct Line<'a> {
+        /// Instance items last, then by project.
+        group: (bool, &'a str),
+        index: usize,
+        text: String,
+    }
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    for (index, (item, new)) in selection.listed.iter().enumerate() {
+        let project = item.project.as_deref();
+        let title = untrusted(&item.details.untrusted_title, PUSH_TITLE_LIMIT);
+        let quoted = if title.is_empty() {
+            String::new()
+        } else {
+            format!(" “{title}”")
+        };
+        lines.push(Line {
+            group: (project.is_none(), project.unwrap_or("")),
+            index,
+            text: format!(
+                "• {}{}: {}{quoted} · {}\n",
+                if *new { "[New] " } else { "" },
+                item.needed(),
+                plain(&item.details.label),
+                attention_age(item.opened_at, now)
+            ),
+        });
+    }
+    lines.sort_by(|a, b| a.group.cmp(&b.group).then(a.index.cmp(&b.index)));
+    let more_line = |more: usize| format!("\n…and {more} more on the Attention page.");
+    // Shows the longest prefix of the selection order that fits with its headings and the
+    // overflow line it would need.
+    let mut shown = selection.listed.len();
+    let body = loop {
+        let mut body = message.clone();
+        let mut group = None;
+        for line in lines.iter().filter(|line| line.index < shown) {
+            if group != Some(line.group) {
+                let heading: String = match line.group {
+                    (true, _) => "Instance".into(),
+                    (false, project) => plain(project).chars().take(60).collect(),
+                };
+                write!(body, "\n{heading}\n").unwrap();
+                group = Some(line.group);
+            }
+            body.push_str(&line.text);
+        }
+        let more = selection.more + selection.listed.len() - shown;
+        if more > 0 {
+            body.push_str(&more_line(more));
+        }
+        if body.len() <= PUSH_BODY_LIMIT || shown == 0 {
+            break body;
+        }
+        shown -= 1;
+    };
+    message = body.trim_end().to_owned();
+    let attention = format!("{base}/attention");
+    let ntfy = NtfyMessage {
+        topic: topic.to_owned(),
+        title: title(&instance, selection),
+        message,
+        priority: priority(selection),
+        tags: vec![if selection.reminder { "repeat" } else { "bell" }],
+        click: attention.clone(),
+        actions: vec![
+            NtfyAction {
+                action: "view",
+                label: "Attention page",
+                url: attention,
+            },
+            NtfyAction {
+                action: "view",
+                label: "Notification settings",
+                url: format!("{base}/account#notifications"),
+            },
+        ],
+        markdown: false,
+    };
+    (ntfy, shown)
+}

@@ -12,7 +12,7 @@ const DIGEST_HISTORY_SECONDS: i64 = 90 * 86_400;
 
 const SUBSCRIPTION_COLUMNS: &str = "id, user_id, name, cadence, time, scope, projects, kinds,
     enabled, version, created_at, updated_at, next_run_at, next_run_timezone, last_sent_at,
-    last_error, last_error_at, weekday, reminder_days";
+    last_error, last_error_at, weekday, reminder_days, destination";
 
 const DIGEST_COLUMNS: &str = "id, subscription_id, user_id, subscription_version, destination,
     due_at, state, attempts, next_attempt_at, note, items, new_items, created_at, finished_at,
@@ -32,6 +32,7 @@ fn subscription_from_row(row: &Row<'_>) -> rusqlite::Result<AttentionSubscriptio
         id: row.get(0)?,
         user_id: row.get(1)?,
         name: row.get(2)?,
+        destination: enum_from_str(&row.get::<_, String>(19)?)?,
         cadence: enum_from_str(&row.get::<_, String>(3)?)?,
         time: row.get(4)?,
         weekday: row.get(17)?,
@@ -149,8 +150,8 @@ impl ConnectionDb {
         tx.execute(
             "INSERT INTO attention_subscriptions (id, user_id, name, cadence, time, scope, projects,
              kinds, enabled, version, created_at, updated_at, next_run_at, next_run_timezone,
-             weekday, reminder_days)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?9, ?10, ?11, ?12, ?13)",
+             weekday, reminder_days, destination)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 id,
                 user_id,
@@ -164,7 +165,8 @@ impl ConnectionDb {
                 next.0.map(ts),
                 next.1,
                 settings.weekday,
-                settings.reminder_days
+                settings.reminder_days,
+                enum_to_str(&settings.destination)
             ],
         )?;
         tx.commit()?;
@@ -184,7 +186,8 @@ impl ConnectionDb {
         Ok(self.conn.execute(
             "UPDATE attention_subscriptions SET name = ?4, cadence = ?5, time = ?6, scope = ?7,
              projects = ?8, kinds = ?9, version = version + 1, updated_at = ?10,
-             next_run_at = ?11, next_run_timezone = ?12, weekday = ?13, reminder_days = ?14
+             next_run_at = ?11, next_run_timezone = ?12, weekday = ?13, reminder_days = ?14,
+             destination = ?15
              WHERE id = ?1 AND user_id = ?2 AND version = ?3",
             params![
                 id,
@@ -200,7 +203,8 @@ impl ConnectionDb {
                 next.0.map(ts),
                 next.1,
                 settings.weekday,
-                settings.reminder_days
+                settings.reminder_days,
+                enum_to_str(&settings.destination)
             ],
         )? > 0)
     }
@@ -634,6 +638,8 @@ mod tests {
         assert_eq!(sub.cadence, DigestCadence::Daily);
         assert_eq!((sub.time.as_str(), sub.version), ("08:00", 3));
         assert_eq!((sub.weekday, sub.reminder_days), (None, None));
+        // Subscriptions from before destinations existed keep sending email.
+        assert_eq!(sub.destination, DigestDestination::Email);
         assert!(sub.next_run_at.is_some() && sub.last_sent_at.is_some());
         let batch = db.get_attention_digest("d").unwrap().unwrap();
         assert_eq!(batch.state, DigestState::Sent);

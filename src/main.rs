@@ -442,42 +442,66 @@ fn serve(
                 .map_err(anyhow::Error::msg)?;
         }
     }
-    let email = orchestrator
-        .config
-        .instance
-        .notifications
-        .as_ref()
-        .and_then(|notifications| notifications.email.as_ref());
-    let mailer: Option<std::sync::Arc<dyn artidezi_orchestrator::digests::Mailer>> = match email {
-        Some(_) if ui.is_none() => {
-            tracing::warn!(
-                "attention digests need --ui-enabled: accounts and subscriptions live in the UI"
-            );
-            None
-        }
-        Some(email) => {
-            let password = email
-                .smtp
-                .password_ref
-                .as_deref()
-                .map(|name| secrets.get(name).context("SMTP password"))
-                .transpose()?;
-            Some(std::sync::Arc::new(
-                artidezi_orchestrator::digests::smtp::SmtpMailer::new(email, password)?,
-            ))
-        }
-        None => None,
-    };
+    let transport = digest_transports(&orchestrator.config, &secrets, ui.is_some())?;
     let server_config = artidezi_server::ServerConfig {
         listen,
         lease_ttl: Duration::from_secs(lease_ttl_seconds),
         tick_interval: Duration::from_secs(tick_seconds),
         ui,
-        mailer,
+        transport,
     };
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(artidezi_server::serve(orchestrator, tokens, server_config))?;
     Ok(())
+}
+
+/// The transports of the configured digest destinations, if any can be used.
+fn digest_transports(
+    config: &artidezi_config::Config,
+    secrets: &artidezi_orchestrator::secrets::SecretsDir,
+    ui: bool,
+) -> anyhow::Result<Option<std::sync::Arc<dyn artidezi_orchestrator::digests::Transport>>> {
+    use artidezi_orchestrator::digests::{Transports, ntfy, smtp};
+    let Some(notifications) = config.instance.notifications.as_ref() else {
+        return Ok(None);
+    };
+    if notifications.email.is_none() && notifications.ntfy.is_none() {
+        return Ok(None);
+    }
+    if !ui {
+        tracing::warn!(
+            "attention digests need --ui-enabled: accounts and subscriptions live in the UI"
+        );
+        return Ok(None);
+    }
+    let mut transports = Transports::default();
+    if let Some(email) = &notifications.email {
+        let password = email
+            .smtp
+            .password_ref
+            .as_deref()
+            .map(|name| secrets.get(name).context("SMTP password"))
+            .transpose()?;
+        transports.email = Some(Box::new(smtp::SmtpMailer::new(email, password)?));
+    }
+    if let Some(settings) = &notifications.ntfy {
+        let credentials = match (
+            &settings.token_ref,
+            &settings.username,
+            &settings.password_ref,
+        ) {
+            (Some(token_ref), _, _) => {
+                ntfy::NtfyCredentials::Token(secrets.get(token_ref).context("ntfy token")?)
+            }
+            (None, Some(username), Some(password_ref)) => ntfy::NtfyCredentials::Basic {
+                username: username.clone(),
+                password: secrets.get(password_ref).context("ntfy password")?,
+            },
+            _ => anyhow::bail!("instance.notifications.ntfy needs credentials"),
+        };
+        transports.ntfy = Some(Box::new(ntfy::NtfyClient::new(settings, credentials)?));
+    }
+    Ok(Some(std::sync::Arc::new(transports)))
 }
 
 fn ui_user(command: UiUserCommand) -> anyhow::Result<()> {

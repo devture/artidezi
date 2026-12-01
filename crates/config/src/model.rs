@@ -57,6 +57,11 @@ pub struct UiAccountConfig {
     /// Where this account's attention digests go. Set by the operator, never by the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// This account's topic on the ntfy server of `instance.notifications.ntfy`, for push digests.
+    /// Set by the operator, never by the user. Anyone who can read the topic reads the digests, so
+    /// the server must restrict it to this person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ntfy_topic: Option<String>,
 }
 
 impl std::fmt::Debug for UiAccountConfig {
@@ -68,6 +73,8 @@ impl std::fmt::Debug for UiAccountConfig {
             .field("instance_admin", &self.instance_admin)
             .field("grants", &self.grants)
             .field("email", &self.email)
+            // A topic name is enough to subscribe where the server lets anyone read it.
+            .field("ntfy_topic", &self.ntfy_topic.as_ref().map(|_| "[set]"))
             .finish()
     }
 }
@@ -115,7 +122,47 @@ pub struct Notifications {
     /// Email digests through an SMTP server. Recipients are each account's `email` in `ui_access`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<EmailNotifications>,
+    /// Push digests through an ntfy server. Topics are each account's `ntfy_topic` in `ui_access`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ntfy: Option<NtfyNotifications>,
 }
+
+/// An ntfy server (<https://ntfy.sh/>) that publishes push digests to the accounts' topics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NtfyNotifications {
+    /// Root URL of the server, such as `https://ntfy.example.com`. Plain `http` only for a server
+    /// on a loopback address.
+    pub base_url: String,
+    /// Opaque secret-file name holding an access token, sent as a bearer token. Use this or
+    /// `username` and `password_ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_ref: Option<String>,
+    /// Login for basic authentication; requires `password_ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Opaque secret-file name holding the password of `username`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_ref: Option<String>,
+    /// Items listed in one push message; the rest are summarized as "N more". Messages are also
+    /// kept under ntfy's size limit.
+    #[serde(default = "default_ntfy_max_items_per_message")]
+    pub max_items_per_message: u32,
+    /// Limit for one publish request.
+    #[serde(default = "default_ntfy_timeout_seconds")]
+    pub timeout_seconds: u32,
+}
+
+fn default_ntfy_max_items_per_message() -> u32 {
+    10
+}
+
+fn default_ntfy_timeout_seconds() -> u32 {
+    30
+}
+
+/// The most items one push message may list.
+pub const MAX_NTFY_ITEMS_PER_MESSAGE: u32 = 50;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

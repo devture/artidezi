@@ -126,6 +126,7 @@ fn subscription(id: &str, scope: SubscriptionScope, projects: &[&str]) -> Attent
         id: id.into(),
         user_id: "ann".into(),
         name: format!("Digest {id}"),
+        destination: DigestDestination::Email,
         cadence: DigestCadence::Daily,
         time: "09:00".into(),
         weekday: None,
@@ -178,7 +179,7 @@ struct World {
     overflowing: BTreeMap<String, u64>,
     subscriptions: Vec<AttentionSubscription>,
     digests: Vec<DigestBatch>,
-    undeliverable: Option<&'static str>,
+    destinations: DestinationStatus,
     dry_runs: Vec<TrackedPullRequest>,
     paused: bool,
 }
@@ -194,7 +195,7 @@ impl World {
             overflowing: BTreeMap::new(),
             subscriptions: vec![subscription("daily", SubscriptionScope::All, &[])],
             digests: vec![batch("daily", DigestState::Sent, 1)],
-            undeliverable: None,
+            destinations: DestinationStatus::default(),
             dry_runs: vec![],
             paused: false,
         }
@@ -209,7 +210,7 @@ impl World {
             overflowing: &self.overflowing,
             subscriptions: &self.subscriptions,
             digests: &self.digests,
-            undeliverable: self.undeliverable,
+            destinations: self.destinations,
             dry_runs: &self.dry_runs,
             discovery_paused: self.paused,
             now: now(),
@@ -819,7 +820,7 @@ fn digests_that_cannot_deliver_do_not_count() {
         world.digests[0].attempts = 2;
     }
     fn no_address(world: &mut World) {
-        world.undeliverable = Some("your account has no email address");
+        world.destinations.email = Some(crate::digests::Unavailable::NoAddress);
     }
     // The subscription records its failure until a message is accepted, also once the failed
     // batch is forgotten or the latest batch is cancelled for having nothing new.
@@ -875,7 +876,7 @@ fn digests_that_cannot_deliver_do_not_count() {
         assert_eq!(row.reasons[0].fix, Fix::Notifications);
         // Another working digest with the same kinds makes it irrelevant; without an address, a
         // second digest is no better, and the reason is given once.
-        if world.undeliverable.is_some() {
+        if world.destinations != DestinationStatus::default() {
             let mut people = subscription("people", SubscriptionScope::All, &[]);
             people.kinds = vec![AttentionKind::People];
             world.subscriptions[0].kinds = vec![AttentionKind::Decision, AttentionKind::Stuck];
@@ -896,7 +897,50 @@ fn digests_that_cannot_deliver_do_not_count() {
 }
 
 #[test]
+fn each_digest_is_judged_by_its_own_destination() {
+    use crate::digests::Unavailable;
+    // Email is gone, but an ntfy digest with the same kinds still delivers.
+    let mut world = World::safe();
+    world.destinations.email = Some(Unavailable::EmailOff);
+    let mut push = subscription("push", SubscriptionScope::All, &[]);
+    push.destination = DigestDestination::Ntfy;
+    world.subscriptions.push(push);
+    let row = world.web();
+    assert_eq!(row.verdict, Verdict::Safe);
+    assert_eq!(
+        row.digests
+            .iter()
+            .map(|digest| (digest.destination, digest.health))
+            .collect::<Vec<_>>(),
+        [
+            (DigestDestination::Email, DigestHealth::Unsendable),
+            (DigestDestination::Ntfy, DigestHealth::Working)
+        ]
+    );
+    // Without a topic, the ntfy digest says why it is not sent.
+    world.subscriptions.remove(0);
+    world.destinations.ntfy = Some(Unavailable::NoTopic);
+    let row = world.web();
+    assert_eq!(
+        (row.verdict, texts(&row)),
+        (
+            Verdict::Delivery,
+            vec!["Digests are not sent: your account has no ntfy topic."]
+        )
+    );
+    assert_eq!(row.reasons[0].fix, Fix::Notifications);
+}
+
+#[test]
 fn digests_from_a_newer_controller_fail_closed() {
+    // A destination this controller does not know.
+    let mut world = World::safe();
+    world.subscriptions[0].destination = DigestDestination::Unknown;
+    let row = world.web();
+    assert_eq!(
+        (row.verdict, row.digests[0].health),
+        (Verdict::Delivery, DigestHealth::Unknown)
+    );
     let mut world = World::safe();
     world.subscriptions[0].cadence = DigestCadence::Unknown;
     let row = world.web();

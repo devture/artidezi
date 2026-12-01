@@ -18,7 +18,7 @@ pub(super) use coverage::coverage;
 #[path = "notifications.rs"]
 mod notifications;
 pub(super) use notifications::{
-    KINDS, NotificationsView, SubscriptionForm, attention_note, unavailable as digests_unavailable,
+    KINDS, NotificationsView, SubscriptionForm, attention_note, destination_label,
 };
 
 #[path = "diff.rs"]
@@ -157,6 +157,8 @@ fn icon(name: &str) -> String {
         "file" => r#"<path d="M14 3H5v18h14V8Zm0 0v5h5M8 12h8m-8 4h6"/>"#,
         "clock" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
         "bell" => r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4Z"/><path d="M10 21h4"/>"#,
+        "mail" => r#"<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/>"#,
+        "phone" => r#"<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18h2"/>"#,
         "minus" => r#"<path d="M5 12h14"/>"#,
         "closed" => r#"<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>"#,
         "check" => r#"<path d="m5 12 4 4L19 6"/>"#,

@@ -815,12 +815,26 @@ pub enum SubscriptionScope {
     Unknown,
 }
 
+/// Where a subscription's digests go. The address or topic itself is the account's, set by the
+/// operator in configuration; a subscription only chooses which of them it uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestDestination {
+    /// The account's `email`, through the instance's SMTP server.
+    Email,
+    /// The account's `ntfy_topic`, on the instance's ntfy server.
+    Ntfy,
+    #[serde(other)]
+    Unknown,
+}
+
 /// A user's digest subscription: a personal preference, kept across account reconciliation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttentionSubscription {
     pub id: String,
     pub user_id: String,
     pub name: String,
+    pub destination: DigestDestination,
     pub cadence: DigestCadence,
     /// Local time of day in the user's time zone, `HH:MM`. Kept, unused, by immediate ones.
     pub time: String,
@@ -866,6 +880,7 @@ impl AttentionSubscription {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscriptionSettings {
     pub name: String,
+    pub destination: DigestDestination,
     pub cadence: DigestCadence,
     pub time: String,
     pub weekday: Option<u8>,

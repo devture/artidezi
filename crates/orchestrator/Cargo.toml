@@ -22,6 +22,9 @@ jiff.workspace = true
 lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls", "ring", "rustls-platform-verifier"] }
 sha2.workspace = true
 git2.workspace = true
+# ntfy push digests; basic authentication.
+ureq = { version = "3.5", features = ["platform-verifier"] }
+base64 = "0.23"
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -44,8 +44,9 @@ pub struct ServerConfig {
     pub lease_ttl: Duration,
     pub tick_interval: Duration,
     pub ui: Option<ui::UiConfig>,
-    /// Sends attention digests; absent when email is not configured or the UI is off.
-    pub mailer: Option<Arc<dyn artidezi_orchestrator::digests::Mailer>>,
+    /// Sends attention digests by email or ntfy; absent when neither is configured or the UI is
+    /// off.
+    pub transport: Option<Arc<dyn artidezi_orchestrator::digests::Transport>>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -55,7 +56,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("lease_ttl", &self.lease_ttl)
             .field("tick_interval", &self.tick_interval)
             .field("ui", &self.ui)
-            .field("mailer", &self.mailer.is_some())
+            .field("transport", &self.transport.is_some())
             .finish()
     }
 }
@@ -67,7 +68,7 @@ impl Default for ServerConfig {
             lease_ttl: Duration::from_secs(120),
             tick_interval: Duration::from_secs(30),
             ui: None,
-            mailer: None,
+            transport: None,
         }
     }
 }
@@ -339,21 +340,21 @@ const DIGEST_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Schedules and sends attention digests. Runs beside the maintenance tick, not inside the
 /// serialized controller operation, and regardless of the automatic-work pause. It reads only the
-/// database; the mail server is contacted without holding the database lock.
+/// database; the mail or ntfy server is contacted without holding the database lock.
 async fn deliver_digests(
     state: SharedState,
-    mailer: Arc<dyn artidezi_orchestrator::digests::Mailer>,
+    transport: Arc<dyn artidezi_orchestrator::digests::Transport>,
 ) {
     let mut interval = tokio::time::interval(DIGEST_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let mailer = mailer.clone();
+        let transport = transport.clone();
         let result = with_state(&state, move |o| {
             use artidezi_orchestrator::digests;
             let now = Timestamp::now();
             digests::schedule(&o.db, &o.config, now)?;
-            Ok(digests::deliver(&o.db, &o.config, mailer.as_ref(), now)?)
+            Ok(digests::deliver(&o.db, &o.config, transport.as_ref(), now)?)
         })
         .await;
         match result {
@@ -414,8 +415,8 @@ pub async fn serve(
         }
     });
 
-    if let Some(mailer) = config.mailer {
-        tokio::spawn(deliver_digests(state.clone(), mailer));
+    if let Some(transport) = config.transport {
+        tokio::spawn(deliver_digests(state.clone(), transport));
     }
 
     // `docker stop` and systemd send SIGTERM, which PID 1 in a container ignores unless handled.

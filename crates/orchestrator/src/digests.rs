@@ -12,8 +12,14 @@
 //! accounts, subscriptions, addresses, snoozes and resolutions are always checked again. Delivery
 //! reads only the database and the configuration, never the forge, and does not depend on the
 //! automatic-work pause. Callers run it outside the serialized controller operation; the mail
-//! server is contacted without holding the database lock.
+//! or ntfy server is contacted without holding the database lock.
+//!
+//! Each subscription chooses its destination, email or ntfy; the address and topic are the
+//! account's, from configuration. Both share scheduling, coalescing, rate limits, reminders,
+//! retries and failure records: only the rendering and the transport differ.
 
+pub mod ntfy;
+pub mod push;
 mod render;
 pub mod smtp;
 
@@ -26,6 +32,7 @@ use artidezi_store::db::{DigestClaim, DigestSnapshot, UiUser};
 use artidezi_store::model::*;
 use jiff::tz::TimeZone;
 
+pub use push::NtfyMessage;
 pub use render::{DigestEmail, render};
 
 use crate::Result;
@@ -48,17 +55,55 @@ const DAY_SECONDS: i64 = 86_400;
 /// day is not pushed to the next day by sending delays, daylight saving or a late digest.
 const REMINDER_SLACK_SECONDS: i64 = 12 * 3_600;
 
-/// A failed hand-over to the mail server.
+/// A failed hand-over to the mail or ntfy server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendError {
     pub message: String,
-    /// The server refused for good (a 5xx reply): retrying would not help.
+    /// The server refused for good (a 5xx SMTP reply, or an HTTP refusal other than a rate limit,
+    /// timeout or server error): retrying would not help.
     pub permanent: bool,
 }
 
-/// Hands a message to a mail server. `Ok` means the server accepted it.
-pub trait Mailer: Send + Sync {
-    fn send(&self, email: &DigestEmail) -> std::result::Result<(), SendError>;
+/// A rendered digest for its destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DigestMessage {
+    Email(Box<DigestEmail>),
+    Ntfy(Box<NtfyMessage>),
+}
+
+/// Hands a message to the server of its destination. `Ok` means the server accepted it.
+pub trait Transport: Send + Sync {
+    fn send(&self, message: &DigestMessage) -> std::result::Result<(), SendError>;
+}
+
+/// The configured transports, each used for the messages of its destination.
+#[derive(Default)]
+pub struct Transports {
+    pub email: Option<Box<dyn Transport>>,
+    pub ntfy: Option<Box<dyn Transport>>,
+}
+
+impl Transports {
+    /// Whether any destination can be sent to.
+    pub fn is_empty(&self) -> bool {
+        self.email.is_none() && self.ntfy.is_none()
+    }
+}
+
+impl Transport for Transports {
+    fn send(&self, message: &DigestMessage) -> std::result::Result<(), SendError> {
+        let (transport, name) = match message {
+            DigestMessage::Email(_) => (&self.email, "email"),
+            DigestMessage::Ntfy(_) => (&self.ntfy, "ntfy"),
+        };
+        match transport {
+            Some(transport) => transport.send(message),
+            None => Err(SendError {
+                message: format!("{name} is not set up on this instance"),
+                permanent: true,
+            }),
+        }
+    }
 }
 
 /// The bundled time zone database, so names do not depend on the host's tzdata.
@@ -298,8 +343,8 @@ pub fn select<'a>(
     selection
 }
 
-/// The address of an account, from configuration.
-pub fn destination<'a>(config: &'a Config, user_id: &str) -> Option<&'a str> {
+/// The email address of an account, from configuration.
+pub fn email_address<'a>(config: &'a Config, user_id: &str) -> Option<&'a str> {
     config
         .ui_access
         .as_ref()?
@@ -307,6 +352,131 @@ pub fn destination<'a>(config: &'a Config, user_id: &str) -> Option<&'a str> {
         .get(user_id)?
         .email
         .as_deref()
+}
+
+/// The ntfy topic of an account, from configuration.
+pub fn ntfy_topic<'a>(config: &'a Config, user_id: &str) -> Option<&'a str> {
+    config
+        .ui_access
+        .as_ref()?
+        .accounts
+        .get(user_id)?
+        .ntfy_topic
+        .as_deref()
+}
+
+/// Where a subscription's digests go now: the account's address or topic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recipient<'a> {
+    Email(&'a str),
+    Ntfy(&'a str),
+}
+
+impl Recipient<'_> {
+    /// Recorded on the batch: the address, or `ntfy:<topic>`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Email(address) => (*address).to_owned(),
+            Self::Ntfy(topic) => format!("ntfy:{topic}"),
+        }
+    }
+}
+
+/// Why a subscription's digests cannot be sent to its destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unavailable {
+    EmailOff,
+    NoAddress,
+    NtfyOff,
+    NoTopic,
+    /// Saved by a newer controller with a destination this one does not know.
+    UnknownDestination,
+}
+
+impl Unavailable {
+    /// Completes "Digests are not sent: …".
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::EmailOff => "email is not set up on this instance",
+            Self::NoAddress => "your account has no email address",
+            Self::NtfyOff => "ntfy is not set up on this instance",
+            Self::NoTopic => "your account has no ntfy topic",
+            Self::UnknownDestination => "its destination is unknown to this version of ArtiDezi",
+        }
+    }
+
+    /// Why a batch was cancelled, as recorded on it.
+    fn note(self) -> &'static str {
+        match self {
+            Self::EmailOff => "Email is not configured on this instance.",
+            Self::NoAddress => "The account has no email address.",
+            Self::NtfyOff => "ntfy is not configured on this instance.",
+            Self::NoTopic => "The account has no ntfy topic.",
+            Self::UnknownDestination => "The subscription's destination is unknown.",
+        }
+    }
+}
+
+/// The recipient of a destination for an account, or why it has none. The instance must have the
+/// destination's transport configured, and the account its address or topic.
+pub fn recipient<'a>(
+    config: &'a Config,
+    user_id: &str,
+    destination: DigestDestination,
+) -> std::result::Result<Recipient<'a>, Unavailable> {
+    let notifications = config.instance.notifications.as_ref();
+    match destination {
+        DigestDestination::Email => {
+            if !notifications.is_some_and(|n| n.email.is_some()) {
+                return Err(Unavailable::EmailOff);
+            }
+            email_address(config, user_id)
+                .map(Recipient::Email)
+                .ok_or(Unavailable::NoAddress)
+        }
+        DigestDestination::Ntfy => {
+            if !notifications.is_some_and(|n| n.ntfy.is_some()) {
+                return Err(Unavailable::NtfyOff);
+            }
+            ntfy_topic(config, user_id)
+                .map(Recipient::Ntfy)
+                .ok_or(Unavailable::NoTopic)
+        }
+        DigestDestination::Unknown => Err(Unavailable::UnknownDestination),
+    }
+}
+
+/// Why each destination cannot be used by an account now; `None` where it can.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DestinationStatus {
+    pub email: Option<Unavailable>,
+    pub ntfy: Option<Unavailable>,
+}
+
+impl DestinationStatus {
+    pub fn of(config: &Config, user_id: &str) -> Self {
+        Self {
+            email: recipient(config, user_id, DigestDestination::Email).err(),
+            ntfy: recipient(config, user_id, DigestDestination::Ntfy).err(),
+        }
+    }
+
+    /// Why a subscription with this destination is not sent, if it is not.
+    pub fn unavailable(&self, destination: DigestDestination) -> Option<Unavailable> {
+        match destination {
+            DigestDestination::Email => self.email,
+            DigestDestination::Ntfy => self.ntfy,
+            DigestDestination::Unknown => Some(Unavailable::UnknownDestination),
+        }
+    }
+
+    /// Destinations the account can choose, in the order offered.
+    pub fn available(&self) -> Vec<DigestDestination> {
+        [DigestDestination::Email, DigestDestination::Ntfy]
+            .into_iter()
+            .filter(|destination| self.unavailable(*destination).is_none())
+            .collect()
+    }
 }
 
 /// Moves due subscriptions to their next run and queues a batch for each run that came due.
@@ -319,11 +489,6 @@ pub fn schedule(db: &Db, config: &Config, now: Timestamp) -> Result<usize> {
         .into_iter()
         .map(|user| (user.id.clone(), user))
         .collect();
-    let emails = config
-        .instance
-        .notifications
-        .as_ref()
-        .is_some_and(|n| n.email.is_some());
     let pending = db.pending_attention_digest_subscriptions()?;
     // Read once per pass, and only if an immediate subscription needs them.
     let mut items: Option<Vec<AttentionItem>> = None;
@@ -335,7 +500,11 @@ pub fn schedule(db: &Db, config: &Config, now: Timestamp) -> Result<usize> {
         let Some(user) = users.get(&subscription.user_id) else {
             continue;
         };
-        let address = destination(config, &user.id).filter(|_| emails && !user.disabled);
+        let recipient = recipient(config, &user.id, subscription.destination)
+            .ok()
+            .filter(|_| !user.disabled)
+            .map(|recipient| recipient.label());
+        let address = recipient.as_deref();
         match subscription.cadence {
             DigestCadence::Daily | DigestCadence::Weekly => {
                 queued += usize::from(scheduled(db, &subscription, user, address, now)?);
@@ -498,7 +667,7 @@ pub fn retry_delay(attempts: u32, cadence: DigestCadence) -> Option<SignedDurati
 /// What one attempt of a batch would send now, or why it is cancelled.
 pub enum Prepared {
     Send {
-        email: Box<DigestEmail>,
+        message: DigestMessage,
         delivered: Vec<DeliveredItem>,
         /// The subscription's cadence as built, which decides how soon a failure is retried.
         cadence: DigestCadence,
@@ -553,7 +722,7 @@ fn prepare_with(
         before_claim();
         if db.claim_attention_digest(batch_id, &built.claim())? {
             return Ok(Prepared::Send {
-                email: built.email,
+                message: built.message,
                 delivered: built.delivered,
                 cadence: built.cadence,
             });
@@ -564,7 +733,9 @@ fn prepare_with(
 
 /// One build of a batch, before it is released.
 struct Built {
-    email: Box<DigestEmail>,
+    message: DigestMessage,
+    /// The address or topic, as recorded on the batch.
+    destination: String,
     delivered: Vec<DeliveredItem>,
     cadence: DigestCadence,
     subscription_version: i64,
@@ -579,7 +750,7 @@ impl Built {
         DigestClaim {
             subscription_version: self.subscription_version,
             user_revision: self.user_revision,
-            destination: &self.email.to,
+            destination: &self.destination,
             items: self.items,
             new_items: self.new_items,
             reminder: self.reminder,
@@ -605,14 +776,18 @@ fn build(
         .as_ref()
         .filter(|user| !user.disabled && user.id == subscription.user_id)
         .ok_or("The account is disabled.")?;
-    let settings = config
-        .instance
-        .notifications
-        .as_ref()
-        .and_then(|n| n.email.as_ref())
-        .ok_or("Email is not configured on this instance.")?;
-    let address = destination(config, &user.id).ok_or("The account has no email address.")?;
-    let cap = settings.max_items_per_message as usize;
+    let recipient =
+        recipient(config, &user.id, subscription.destination).map_err(Unavailable::note)?;
+    let notifications = config.instance.notifications.as_ref();
+    let cap = match recipient {
+        Recipient::Email(_) => notifications
+            .and_then(|n| n.email.as_ref())
+            .map(|email| email.max_items_per_message),
+        Recipient::Ntfy(_) => notifications
+            .and_then(|n| n.ntfy.as_ref())
+            .map(|ntfy| ntfy.max_items_per_message),
+    }
+    .unwrap_or(1) as usize;
     let mut selection = select(
         &snapshot.items,
         &snapshot.snoozes,
@@ -629,8 +804,26 @@ fn build(
     if selection.new == 0 && !selection.reminder {
         return Err("Nothing new.");
     }
+    let message = match recipient {
+        Recipient::Email(address) => DigestMessage::Email(Box::new(render(
+            config,
+            user,
+            subscription,
+            address,
+            &selection,
+            now,
+        ))),
+        Recipient::Ntfy(topic) => {
+            let (message, shown) = push::render(config, subscription, topic, &selection, now);
+            // What did not fit is summarized as more and not delivered.
+            selection.more += selection.listed.len() - shown;
+            selection.listed.truncate(shown);
+            DigestMessage::Ntfy(Box::new(message))
+        }
+    };
     Ok(Built {
-        email: Box::new(render(config, user, subscription, address, &selection, now)),
+        message,
+        destination: recipient.label(),
         delivered: selection.delivered(),
         cadence: subscription.cadence,
         subscription_version: subscription.version,
@@ -641,28 +834,28 @@ fn build(
     })
 }
 
-/// Attempts every due batch. The mail server is contacted between short database operations,
-/// never while the database lock is held. An item counts as delivered only after the server
-/// accepted the message; a crash between acceptance and recording it can send a duplicate.
+/// Attempts every due batch. The mail or ntfy server is contacted between short database
+/// operations, never while the database lock is held. An item counts as delivered only after the
+/// server accepted the message; a crash between acceptance and recording it can send a duplicate.
 pub fn deliver(
     db: &Db,
     config: &Config,
-    mailer: &dyn Mailer,
+    transport: &dyn Transport,
     now: Timestamp,
 ) -> Result<DeliveryReport> {
-    deliver_with(db, config, mailer, now, &mut || {})
+    deliver_with(db, config, transport, now, &mut || {})
 }
 
 fn deliver_with(
     db: &Db,
     config: &Config,
-    mailer: &dyn Mailer,
+    transport: &dyn Transport,
     now: Timestamp,
     before_claim: &mut dyn FnMut(),
 ) -> Result<DeliveryReport> {
     let mut report = DeliveryReport::default();
     for batch in db.due_attention_digests(now)? {
-        let (email, delivered, cadence) =
+        let (message, delivered, cadence) =
             match prepare_with(db, config, &batch.id, now, before_claim)? {
                 Prepared::Cancel(reason) => {
                     if db.cancel_attention_digest(&batch.id, reason, now)? {
@@ -672,12 +865,12 @@ fn deliver_with(
                 }
                 Prepared::Skip => continue,
                 Prepared::Send {
-                    email,
+                    message,
                     delivered,
                     cadence,
-                } => (email, delivered, cadence),
+                } => (message, delivered, cadence),
             };
-        match mailer.send(&email) {
+        match transport.send(&message) {
             Ok(()) => {
                 db.attention_digest_sent(&batch.id, &delivered, now)?;
                 report.sent += 1;

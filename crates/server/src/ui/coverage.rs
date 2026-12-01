@@ -49,9 +49,10 @@ fn digests_cell(row: &RepositoryCoverage) -> String {
         };
         write!(
             body,
-            r##"<span class="coverage-digest"><a class="text-link" href="/account?subscription={}#subscription-form">{}</a>{health}<span class="coverage-detail">{}</span></span>"##,
+            r##"<span class="coverage-digest"><a class="text-link" href="/account?subscription={}#subscription-form">{}</a>{health}<span class="coverage-detail">{} · {}</span></span>"##,
             url(&digest.id),
             e(&digest.name),
+            super::destination_label(digest.destination),
             if kinds.is_empty() {
                 "None of these kinds".to_owned()
             } else {

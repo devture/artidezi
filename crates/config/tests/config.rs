@@ -1419,3 +1419,84 @@ fn email_notifications_need_a_base_url_valid_addresses_and_safe_credentials() {
         .is_empty()
     );
 }
+
+#[test]
+fn ntfy_notifications_need_https_credentials_and_a_topic_per_person() {
+    let hash = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let text = format!(
+        "{VALID}\nui_access:\n  schema_version: 1\n  accounts:\n    alice:\n      display_name: Alice\n      initial_password_hash: '{hash}'\n      instance_admin: true\n      ntfy_topic: artidezi-alice\n    bob:\n      display_name: Bob\n      initial_password_hash: '{hash}'\n      ntfy_topic: artidezi-bob\n"
+    )
+    .replace(
+        "  admin_token_ref: admin-token\n",
+        "  admin_token_ref: admin-token\n  web_base_url: https://artidezi.example.com\n  notifications:\n    ntfy:\n      base_url: https://ntfy.example.com\n      token_ref: ntfy-token\n",
+    );
+    let config = parse(&text).unwrap();
+    let ntfy = config
+        .instance
+        .notifications
+        .as_ref()
+        .unwrap()
+        .ntfy
+        .clone()
+        .unwrap();
+    assert_eq!(ntfy.max_items_per_message, 10);
+    assert_eq!(ntfy.timeout_seconds, 30);
+    assert_eq!(ntfy.token_ref.as_deref(), Some("ntfy-token"));
+    let accounts = &config.ui_access.as_ref().unwrap().accounts;
+    assert_eq!(accounts["bob"].ntfy_topic.as_deref(), Some("artidezi-bob"));
+    // Topic names are disclosure: debug output does not show them.
+    assert!(!format!("{:?}", accounts["bob"]).contains("artidezi-bob"));
+
+    let fails = |from: &str, to: &str, needle: &str| {
+        let problems = problems_of(&text.replace(from, to));
+        assert!(
+            problems.iter().any(|p| p.contains(needle)),
+            "{to:?}: {problems:?}"
+        );
+    };
+    fails(
+        "  web_base_url: https://artidezi.example.com\n",
+        "",
+        "ntfy requires instance.web_base_url",
+    );
+    fails(
+        "https://ntfy.example.com",
+        "http://ntfy.example.com",
+        "must use https",
+    );
+    fails(
+        "https://ntfy.example.com",
+        "https://user:pw@ntfy.example.com",
+        "ntfy.base_url",
+    );
+    fails("ntfy-token\n", "../token\n", "token_ref must be a plain");
+    fails("      token_ref: ntfy-token\n", "", "needs credentials");
+    fails(
+        "      token_ref: ntfy-token\n",
+        "      token_ref: ntfy-token\n      username: artidezi\n      password_ref: ntfy-password\n",
+        "not both",
+    );
+    fails(
+        "      token_ref: ntfy-token\n",
+        "      username: artidezi\n",
+        "go together",
+    );
+    fails(
+        "      token_ref: ntfy-token\n",
+        "      token_ref: ntfy-token\n      max_items_per_message: 51\n",
+        "max_items_per_message",
+    );
+    fails("artidezi-bob", "bob/../alice", "invalid ntfy_topic");
+    fails("artidezi-bob", "artidezi-alice", "share an ntfy_topic");
+    // Basic authentication, and plain HTTP to a server on the same host.
+    assert!(
+        problems_of(&text.replace(
+            "      base_url: https://ntfy.example.com\n      token_ref: ntfy-token\n",
+            "      base_url: http://127.0.0.1:8090\n      username: artidezi\n      password_ref: ntfy-password\n",
+        ))
+        .is_empty()
+    );
+    assert!(
+        problems_of(&text.replace("https://ntfy.example.com", "http://localhost:2586")).is_empty()
+    );
+}

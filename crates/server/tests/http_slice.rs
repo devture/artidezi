@@ -3482,6 +3482,7 @@ fn notifications_config(email: bool) -> artidezi_config::Config {
                 from_name: None,
                 max_items_per_message: 50,
             }),
+            ntfy: None,
         });
     }
     let account = |email: Option<&str>| UiAccountConfig {
@@ -3491,6 +3492,7 @@ fn notifications_config(email: bool) -> artidezi_config::Config {
         instance_admin: false,
         grants: BTreeMap::new(),
         email: email.map(str::to_owned),
+        ntfy_topic: None,
     };
     config.ui_access = Some(UiAccessConfig {
         schema_version: 1,
@@ -3500,6 +3502,197 @@ fn notifications_config(email: bool) -> artidezi_config::Config {
         ]),
     });
     config
+}
+
+/// [`notifications_config`] with an ntfy server and a topic for every account, or none.
+fn with_ntfy(mut config: artidezi_config::Config, topics: bool) -> artidezi_config::Config {
+    let notifications = config.instance.notifications.get_or_insert_default();
+    notifications.ntfy = Some(artidezi_config::model::NtfyNotifications {
+        base_url: "https://ntfy.example.com".into(),
+        token_ref: Some("ntfy-token".into()),
+        username: None,
+        password_ref: None,
+        max_items_per_message: 10,
+        timeout_seconds: 5,
+    });
+    if topics {
+        for (id, account) in &mut config.ui_access.as_mut().unwrap().accounts {
+            account.ntfy_topic = Some(format!("artidezi-{id}"));
+        }
+    }
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscriptions_choose_email_or_ntfy_among_the_accounts_destinations() {
+    use artidezi_store::model::DigestDestination;
+    let w = world_configured_with(
+        Some(UiConfig::new(false)),
+        Duration::from_secs(60),
+        with_ntfy(notifications_config(true), true),
+        |_| {},
+    )
+    .await;
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        for user in [
+            test_ui_user("owner", "Owner", true, BTreeMap::new()),
+            test_ui_user(
+                "reader",
+                "Reader",
+                false,
+                BTreeMap::from([("roles".into(), UiGrant::Read)]),
+            ),
+        ] {
+            o.db.create_ui_user(&user).unwrap();
+        }
+    }
+    let base = &w.base_url;
+    let reader = login_named_browser(base, "reader", UI_PASSWORD);
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(page.contains(
+        "sent by email to <strong>reader@example.com</strong> or by ntfy to your topic <strong>artidezi-reader</strong> on ntfy.example.com (set by the operator)"
+    ), "{page}");
+    let csrf = page_csrf(&page);
+    // Both destinations are offered, email first; nothing lets the user type one.
+    let (_, _, page) =
+        browser_request(base, "/account?subscription=new", Some(&reader), None, None);
+    assert!(page.contains("<legend>Send to</legend>"));
+    assert!(
+        page.contains(r#"<input type="radio" name="destination" value="email" checked required>"#),
+        "{page}"
+    );
+    assert!(page.contains(r#"<input type="radio" name="destination" value="ntfy" required>"#));
+    assert!(
+        page.contains("Short push to your topic <code>artidezi-reader</code> on ntfy.example.com")
+    );
+    assert!(!page.contains(r#"name="topic""#) && !page.contains(r#"type="url""#));
+
+    let save = |cookie: &str, csrf: &str, destination: &str| {
+        let fields: Vec<(&str, &str)> = vec![
+            ("csrf", csrf),
+            ("id", ""),
+            ("version", "0"),
+            ("name", "Phone"),
+            ("destination", destination),
+            ("cadence", "immediate"),
+            ("time", "09:00"),
+            ("scope", "all"),
+            ("kind", "decision"),
+        ];
+        browser_request(
+            base,
+            "/account/notifications",
+            Some(cookie),
+            Some(base),
+            Some(&fields),
+        )
+    };
+    assert_eq!(save(&reader, &csrf, "webhook").0, 400);
+    assert_eq!(save(&reader, &csrf, "ntfy").0, 303);
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(
+        page.contains(r#"</svg>ntfy</span>"#),
+        "the card names the destination"
+    );
+    let stored = {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.list_attention_subscriptions(Some("reader")).unwrap()
+    };
+    assert_eq!(stored[0].destination, DigestDestination::Ntfy);
+    let edit = format!("/account?subscription={}", stored[0].id);
+    let (_, _, page) = browser_request(base, &edit, Some(&reader), None, None);
+    assert!(page.contains(r#"value="ntfy" checked required>"#));
+
+    // ntfy goes away: the subscription stays, says why it is not sent, and is not silently
+    // switched to email; coverage counts it as not sent.
+    let off = reopen_with_ui(&w, notifications_config(true), UiConfig::new(false)).await;
+    let reader = login_named_browser(&off, "reader", UI_PASSWORD);
+    let (_, _, page) = browser_request(&off, "/account", Some(&reader), None, None);
+    assert!(page.contains("Digests are not sent: ntfy is not set up on this instance"));
+    assert!(
+        page.contains("sent by email to <strong>reader@example.com</strong> (set by the operator)")
+    );
+    let (_, _, page) = browser_request(&off, &edit, Some(&reader), None, None);
+    assert!(page.contains("This subscription sent to ntfy, which is not available now: ntfy is not set up on this instance."));
+    assert!(
+        page.contains(r#"value="email" checked>"#),
+        "the only destination left"
+    );
+    let (_, _, page) = browser_request(&off, "/attention", Some(&reader), None, None);
+    assert!(page.contains("Digests are not sent: ntfy is not set up on this instance."));
+    let (_, _, page) = browser_request(&off, "/account/coverage", Some(&reader), None, None);
+    assert!(
+        page.contains(r#"<span class="badge failing">Not sent</span>"#),
+        "{page}"
+    );
+    assert!(page.contains("ntfy · Needs a decision"));
+    assert!(page.contains("Digests are not sent: ntfy is not set up on this instance."));
+
+    // An account with a topic only is offered ntfy alone, preselected; email is refused.
+    let mut config = with_ntfy(notifications_config(true), true);
+    config
+        .ui_access
+        .as_mut()
+        .unwrap()
+        .accounts
+        .get_mut("reader")
+        .unwrap()
+        .email = None;
+    let push_only = reopen_with_ui(&w, config, UiConfig::new(false)).await;
+    let reader = login_named_browser(&push_only, "reader", UI_PASSWORD);
+    let (_, _, page) = browser_request(
+        &push_only,
+        "/account?subscription=new",
+        Some(&reader),
+        None,
+        None,
+    );
+    assert!(
+        page.contains(r#"<input type="radio" name="destination" value="ntfy" checked>"#),
+        "{page}"
+    );
+    assert!(!page.contains(r#"value="email""#));
+    let csrf = page_csrf(&page);
+    let (code, _, page) = {
+        let fields: Vec<(&str, &str)> = vec![
+            ("csrf", &csrf),
+            ("id", ""),
+            ("version", "0"),
+            ("name", "Mail"),
+            ("destination", "email"),
+            ("cadence", "daily"),
+            ("time", "09:00"),
+            ("scope", "all"),
+            ("kind", "decision"),
+        ];
+        browser_request(
+            &push_only,
+            "/account/notifications",
+            Some(&reader),
+            Some(&push_only),
+            Some(&fields),
+        )
+    };
+    assert_eq!(code, 400);
+    assert!(page.contains("Choose where the digest is sent"));
+    // The instance has both, the account neither.
+    let mut config = with_ntfy(notifications_config(true), false);
+    config
+        .ui_access
+        .as_mut()
+        .unwrap()
+        .accounts
+        .get_mut("reader")
+        .unwrap()
+        .email = None;
+    let neither = reopen_with_ui(&w, config, UiConfig::new(false)).await;
+    let reader = login_named_browser(&neither, "reader", UI_PASSWORD);
+    let (_, _, page) = browser_request(&neither, "/account", Some(&reader), None, None);
+    assert!(
+        page.contains("sent by email or ntfy, but your account has no email address or ntfy topic")
+    );
+    assert!(!page.contains("Add subscription"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3747,7 +3940,9 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
     let (code, _, page) = browser_request(base, "/account", Some(&reader), None, None);
     assert_eq!(code, 200);
     assert!(page.contains("<h2>Notifications</h2>"));
-    assert!(page.contains("sent to <strong>reader@example.com</strong> (set by the operator)"));
+    assert!(
+        page.contains("sent by email to <strong>reader@example.com</strong> (set by the operator)")
+    );
     assert!(page.contains("No digests yet") && page.contains("Add a daily digest"));
     let csrf = page_csrf(&page);
 
@@ -3957,6 +4152,7 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
         };
         let o = w.state.orchestrator.lock().unwrap();
         let mut settings = SubscriptionSettings {
+            destination: artidezi_store::model::DigestDestination::Email,
             name: "Evenings".into(),
             cadence: DigestCadence::Daily,
             time: "18:00".into(),
@@ -3996,7 +4192,7 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
     let off = reopen_with_ui(&w, notifications_config(false), UiConfig::new(false)).await;
     let reader = login_named_browser(&off, "reader", UI_PASSWORD);
     let (_, _, page) = browser_request(&off, "/account", Some(&reader), None, None);
-    assert!(page.contains("Email digests are not set up on this instance"));
+    assert!(page.contains("Digests are not set up on this instance"));
     assert!(!page.contains("Add a daily digest"));
     assert!(page.contains("Digests are not sent: email is not set up on this instance"));
     assert!(!page.contains("Next <time"));
@@ -4085,6 +4281,7 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
         o.db.create_attention_subscription(
             "reader",
             &SubscriptionSettings {
+                destination: artidezi_store::model::DigestDestination::Email,
                 name: "Earlier".into(),
                 cadence: artidezi_store::model::DigestCadence::Daily,
                 time: "09:00".into(),
@@ -4205,6 +4402,7 @@ async fn coverage_preview_reports_what_each_user_can_stop_watching() {
     )
     .await;
     let settings = |kinds: Vec<AttentionKind>, scope, projects: Vec<String>| SubscriptionSettings {
+        destination: artidezi_store::model::DigestDestination::Email,
         name: "<b>Daily</b>".into(),
         cadence: DigestCadence::Daily,
         time: "09:00".into(),

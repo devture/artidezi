@@ -11,9 +11,9 @@ use lettre::message::header::{ContentType, Header, HeaderName, HeaderValue};
 use lettre::message::{Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::Tls;
-use lettre::{Address, Message, SmtpTransport, Transport};
+use lettre::{Address, Message, SmtpTransport, Transport as _};
 
-use super::{DigestEmail, Mailer, SendError};
+use super::{DigestEmail, DigestMessage, SendError};
 use crate::{OrchestratorError, Result};
 
 /// `Auto-Submitted: auto-generated` (RFC 3834), so that auto-responders stay quiet.
@@ -126,8 +126,9 @@ pub fn message(from: &Mailbox, email: &DigestEmail) -> std::result::Result<Messa
         .map_err(|error| permanent(format!("cannot build the message: {error}")))
 }
 
-impl Mailer for SmtpMailer {
-    fn send(&self, email: &DigestEmail) -> std::result::Result<(), SendError> {
+impl SmtpMailer {
+    /// Hands one message to the mail server. `Ok` means the server accepted it.
+    pub fn send_email(&self, email: &DigestEmail) -> std::result::Result<(), SendError> {
         let message = message(&self.from, email)?;
         self.transport
             .send(&message)
@@ -136,5 +137,17 @@ impl Mailer for SmtpMailer {
                 message: format!("the mail server did not accept the digest: {error}"),
                 permanent: error.is_permanent(),
             })
+    }
+}
+
+impl super::Transport for SmtpMailer {
+    fn send(&self, message: &DigestMessage) -> std::result::Result<(), SendError> {
+        match message {
+            DigestMessage::Email(email) => self.send_email(email),
+            DigestMessage::Ntfy(_) => Err(SendError {
+                message: "push messages are not sent by email".into(),
+                permanent: true,
+            }),
+        }
     }
 }
