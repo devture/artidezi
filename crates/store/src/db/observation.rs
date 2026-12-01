@@ -184,6 +184,7 @@ mod tests {
             reopened_at: None,
             ready_at: None,
             activity: vec![],
+            folded: None,
             reviews_read_at: None,
             reviews_due: false,
             missing_from_full: 0,
@@ -280,14 +281,22 @@ mod tests {
     #[test]
     fn threads_keep_their_latest_replies_once_each() {
         let mut thread = thread(1, true, 0);
-        // Replies by turns, recorded newest first, as a backfill may.
-        for n in 0..30 {
+        // Replies by turns, read newest first in one listing.
+        thread.record_all((0..30).map(|n| {
             let login = if n % 2 == 0 { "bob" } else { "ann" };
-            thread.record(reply(n, login, 100 - n as i64));
-        }
+            reply(n, login, 100 - n as i64)
+        }));
         assert_eq!(thread.activity.len(), StoredThread::ACTIVITY_LIMIT);
         assert_eq!(thread.activity.last().unwrap().at, at(100));
         assert!(thread.activity.windows(2).all(|w| w[0].at <= w[1].at));
+        // The older ones are folded, and folded ones read again change nothing.
+        assert_eq!(thread.folded.as_ref().unwrap().through, at(80));
+        let before = thread.clone();
+        thread.record(reply(25, "ann", 75));
+        assert_eq!(thread, before);
+        let stored: StoredThread =
+            serde_json::from_str(&serde_json::to_string(&thread).unwrap()).unwrap();
+        assert_eq!(stored, thread);
         // An edited comment replaces its earlier copy; a review with the same ID is another reply.
         thread.record(reply(0, "bob", 100));
         thread.record(ThreadActivity {

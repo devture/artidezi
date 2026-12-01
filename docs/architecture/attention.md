@@ -206,9 +206,13 @@ retry daily. Observation never writes to a forge and never creates, changes or r
 
 Of the replies, only what classification needs is kept: of each run of replies by one account its
 first and last, a change request among the others carried on the first, and of those the latest
-20. Who answered last and when the author's follow-ups began stay known however long a run grows.
-Only a bot's pull request reopened in the middle of one person's run of comments may wait from that
-run's last reply instead of its first one after the reopening.
+20. Older ones are folded, in time order, into what classification needs of them (`folded`): the
+state of the runs on a bot's pull request, the latest answer to the author and the author's first
+reply since. A long conversation therefore classifies as if every reply were kept. Replies are
+recorded per thread and listing, in any order; a reply older than the newest folded one counts as
+read already, since review listings repeat old reviews. Only a thread reopened or made ready in the
+middle of the folded replies, or of one person's run, may wait from a different reply than its
+first one after that.
 
 ### People and bots
 
@@ -225,8 +229,9 @@ Every open thread of a watched repository is classified for each project that wa
 have items of their own and are skipped.
 
 - A pull request from a bot gives `changes_requested` or `bot_comment` from the first reply by a
-  person after it opened or was reopened until a different person replies, and otherwise
-  `uncovered_bot` when no `assess` handler of the project matches its author and title, or it
+  person after it opened or was reopened until a different person replies; the run after that
+  answer asks again, while follow-ups within one person's run neither ask nor answer. Otherwise it
+  gives `uncovered_bot` when no `assess` handler of the project matches its author and title, or it
   targets another branch than the configured one. A request still unanswered at enrollment counts
   too, waiting from enrollment. A bot's issue, such as a dashboard, gives nothing.
 - A thread from a person waits from the earliest of its opening, reopening, leaving draft and its

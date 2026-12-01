@@ -1022,6 +1022,9 @@ pub struct StoredThread {
     /// by one account only the first and the last, and of those the latest few.
     #[serde(default)]
     pub activity: Vec<ThreadActivity>,
+    /// What the replies older than `activity` left for classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded: Option<FoldedReplies>,
     /// Pull requests: the update time at which their reviews were last read.
     #[serde(default)]
     pub reviews_read_at: Option<Timestamp>,
@@ -1041,25 +1044,40 @@ impl StoredThread {
     /// The most replies kept per thread.
     pub const ACTIVITY_LIMIT: usize = 20;
 
-    /// Adds or updates a reply, keeping the latest ones in time order.
+    /// Adds or updates a reply. See [`StoredThread::record_all`].
+    pub fn record(&mut self, activity: ThreadActivity) {
+        self.record_all([activity]);
+    }
+
+    /// Adds or updates replies read together, in any order, keeping the latest ones in time
+    /// order.
     ///
     /// Whether a thread waits depends on who replied last, when that account's run of replies
     /// began and whether it requested changes. So within a run of replies by one account only the
-    /// first and the last are kept, with a change request among the others kept on the first;
-    /// then the oldest go beyond the limit. However many times the author follows up, the answer
-    /// before stays known.
-    pub fn record(&mut self, mut activity: ThreadActivity) {
-        if let Some(known) = self
-            .activity
-            .iter()
-            .position(|known| known.id == activity.id && known.review == activity.review)
-        {
-            // A change request folded into this reply stays with it.
-            activity.changes_requested |= self.activity.remove(known).changes_requested;
+    /// first and the last are kept, with a change request among the others kept on the first.
+    /// Beyond the limit the oldest are folded into [`FoldedReplies`], so a long conversation
+    /// classifies as if every reply were kept. A reply no newer than the newest folded one is
+    /// taken as folded already: a listing read again repeats old replies.
+    pub fn record_all(&mut self, activities: impl IntoIterator<Item = ThreadActivity>) {
+        for mut activity in activities {
+            if self
+                .folded
+                .as_ref()
+                .is_some_and(|folded| folded.covers(&activity))
+            {
+                continue;
+            }
+            if let Some(known) = self
+                .activity
+                .iter()
+                .position(|known| known.id == activity.id && known.review == activity.review)
+            {
+                // A change request folded into this reply stays with it.
+                activity.changes_requested |= self.activity.remove(known).changes_requested;
+            }
+            self.activity.push(activity);
         }
-        self.activity.push(activity);
-        self.activity
-            .sort_by(|a, b| a.at.cmp(&b.at).then(a.id.cmp(&b.id)));
+        self.activity.sort_by_key(ThreadActivity::order);
         let mut kept: Vec<ThreadActivity> = Vec::with_capacity(self.activity.len());
         for activity in self.activity.drain(..) {
             let n = kept.len();
@@ -1072,8 +1090,116 @@ impl StoredThread {
             kept.push(activity);
         }
         let excess = kept.len().saturating_sub(Self::ACTIVITY_LIMIT);
-        kept.drain(..excess);
+        for activity in kept.drain(..excess) {
+            self.folded
+                .get_or_insert_with(|| FoldedReplies::new(&activity))
+                .fold(&activity, &self.author);
+        }
         self.activity = kept;
+    }
+}
+
+impl ThreadActivity {
+    /// The order replies are kept and folded in.
+    pub fn order(&self) -> (Timestamp, u64, bool) {
+        (self.at, self.id, self.review)
+    }
+}
+
+/// Runs of replies on a bot's pull request, read in time order. A run of replies by one person
+/// waits for someone else; a run by a different person answers it, and the run after that asks
+/// again. Follow-ups within a run neither answer nor ask.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyRuns {
+    /// Whose run the latest reply belongs to.
+    #[serde(default)]
+    pub last_login: Option<String>,
+    /// The run waiting for someone else's reply, if the latest run is not an answer.
+    #[serde(default)]
+    pub pending: Option<PendingRun>,
+}
+
+/// A run of replies waiting for someone else: since its first reply, and whether any of its
+/// replies requested changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRun {
+    pub since: Timestamp,
+    #[serde(default)]
+    pub changes_requested: bool,
+}
+
+impl ReplyRuns {
+    pub fn step(&mut self, activity: &ThreadActivity) {
+        if self
+            .last_login
+            .as_deref()
+            .is_some_and(|login| login.eq_ignore_ascii_case(&activity.login))
+        {
+            if let Some(pending) = &mut self.pending {
+                pending.changes_requested |= activity.changes_requested;
+            }
+            return;
+        }
+        self.last_login = Some(activity.login.clone());
+        self.pending = match self.pending {
+            Some(_) => None,
+            None => Some(PendingRun {
+                since: activity.at,
+                changes_requested: activity.changes_requested,
+            }),
+        };
+    }
+}
+
+/// What a thread's replies older than the kept ones left for classification, folded in time
+/// order. Replies are stored only from accounts that counted as people when they were read, so
+/// the fold treats every folded reply as a person's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldedReplies {
+    /// The newest reply folded, in [`ThreadActivity::order`]: every kept reply comes after it.
+    pub through: Timestamp,
+    pub through_id: u64,
+    #[serde(default)]
+    pub through_review: bool,
+    /// Bot pull requests: the runs of the folded replies.
+    #[serde(default)]
+    pub runs: ReplyRuns,
+    /// Threads from people: the latest folded reply by someone other than the author.
+    #[serde(default)]
+    pub answered_at: Option<Timestamp>,
+    /// Threads from people: the author's first folded reply after `answered_at`.
+    #[serde(default)]
+    pub author_since: Option<Timestamp>,
+}
+
+impl FoldedReplies {
+    fn new(first: &ThreadActivity) -> Self {
+        Self {
+            through: first.at,
+            through_id: first.id,
+            through_review: first.review,
+            runs: ReplyRuns::default(),
+            answered_at: None,
+            author_since: None,
+        }
+    }
+
+    /// Whether `activity` is no newer than the newest folded reply.
+    pub fn covers(&self, activity: &ThreadActivity) -> bool {
+        activity.order() <= (self.through, self.through_id, self.through_review)
+    }
+
+    fn fold(&mut self, activity: &ThreadActivity, author: &str) {
+        self.through = activity.at;
+        self.through_id = activity.id;
+        self.through_review = activity.review;
+        self.runs.step(activity);
+        if activity.login.eq_ignore_ascii_case(author) {
+            self.author_since.get_or_insert(activity.at);
+        } else {
+            self.answered_at = Some(activity.at);
+            self.author_since = None;
+        }
     }
 }
 

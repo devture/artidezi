@@ -18,7 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use artidezi_config::Config;
 use artidezi_config::model::{Forge, PullRequestAction};
 use artidezi_contract::time::{SignedDuration, Timestamp};
-use artidezi_forge::{ForgeError, MergeRequestSummary, ObservedThread, ReviewState};
+use artidezi_forge::{
+    ForgeError, MergeRequestSummary, ObservedComment, ObservedThread, ReviewState,
+};
 use artidezi_store::db::SignalUpdate;
 use artidezi_store::model::*;
 
@@ -183,6 +185,7 @@ pub fn ingest_thread(
             reopened_at,
             ready_at: None,
             activity: Vec::new(),
+            folded: None,
             reviews_read_at: None,
             reviews_due: false,
             missing_from_full: 0,
@@ -373,24 +376,25 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
         } else {
             start
         };
-        let mut pending: Option<(Timestamp, &str, bool)> = None;
+        // Replies folded beyond the kept ones continue into them, unless they all came before
+        // the start.
+        let mut runs = thread
+            .folded
+            .as_ref()
+            .filter(|folded| folded.through > start)
+            .map(|folded| folded.runs.clone())
+            .unwrap_or_default();
         for activity in thread
             .activity
             .iter()
             .filter(human)
             .filter(|a| a.at > start)
         {
-            pending = match pending {
-                None => Some((activity.at, &activity.login, activity.changes_requested)),
-                Some((since, login, changes)) if login.eq_ignore_ascii_case(&activity.login) => {
-                    Some((since, login, changes || activity.changes_requested))
-                }
-                Some(_) => None,
-            };
+            runs.step(activity);
         }
-        return match pending {
-            Some((since, _, true)) => people("changes_requested", since.max(floor)),
-            Some((since, _, false)) => people("bot_comment", since.max(floor)),
+        return match runs.pending {
+            Some(run) if run.changes_requested => people("changes_requested", run.since.max(floor)),
+            Some(run) => people("bot_comment", run.since.max(floor)),
             None if !ctx.covered => people("uncovered_bot", floor),
             None => None,
         };
@@ -399,12 +403,14 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
         return None;
     }
     let author = thread.author.as_str();
+    let folded = thread.folded.as_ref();
     let last_reply = thread
         .activity
         .iter()
         .filter(human)
         .filter(|activity| !activity.login.eq_ignore_ascii_case(author))
         .map(|activity| activity.at)
+        .chain(folded.and_then(|folded| folded.answered_at))
         .max();
     let mut waits: Vec<(Timestamp, &'static str)> = Vec::new();
     waits.push((
@@ -420,6 +426,11 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
     }
     if let Some(at) = thread.ready_at {
         waits.push((at, "ready_for_review"));
+    }
+    // Of the folded replies, the author's first one since the latest answer among them stands
+    // for all of them.
+    if let Some(at) = folded.and_then(|folded| folded.author_since) {
+        waits.push((at, "comment"));
     }
     for activity in &thread.activity {
         if activity.login.eq_ignore_ascii_case(author) {
@@ -471,6 +482,17 @@ pub fn handler_covers(config: &Config, watcher: &Watcher, thread: &StoredThread)
             .iter()
             .find(|handler| handler.matches_pull_request(&thread.author, &thread.title))
             .is_some_and(|handler| handler.action == PullRequestAction::Assess)
+}
+
+/// A conversation comment as a reply.
+fn comment_reply(comment: &ObservedComment) -> ThreadActivity {
+    ThreadActivity {
+        id: comment.id,
+        review: false,
+        at: comment.created_at,
+        login: comment.author.login.clone(),
+        changes_requested: false,
+    }
 }
 
 fn failure(signal: &'static str, error: &ForgeError) -> SignalUpdate {
@@ -714,11 +736,13 @@ impl Orchestrator {
             .unwrap_or(enrolled_at - SignedDuration::from_secs(CLOCK_SKEW_SECONDS));
         match forge.list_comments_since(&remote, comments_since) {
             Ok(comments) => {
+                // Each thread's replies are recorded together, whatever order the forge lists.
+                let mut replies: BTreeMap<u64, Vec<ThreadActivity>> = BTreeMap::new();
                 for comment in &comments {
                     if is_bot(&comment.author.login, comment.author.bot) {
                         continue;
                     }
-                    let Some(thread) = pass.threads.get(&comment.number) else {
+                    if !pass.threads.contains_key(&comment.number) {
                         // Its thread was opened or changed after the listing: the watermark moves
                         // past this comment, so its whole conversation is read once it is listed.
                         let seen = pass
@@ -728,16 +752,16 @@ impl Orchestrator {
                             .or_insert(comment.created_at);
                         *seen = (*seen).max(comment.created_at);
                         continue;
-                    };
-                    let mut thread = thread.clone();
-                    thread.record(ThreadActivity {
-                        id: comment.id,
-                        review: false,
-                        at: comment.created_at,
-                        login: comment.author.login.clone(),
-                        changes_requested: false,
-                    });
-                    if thread != pass.threads[&comment.number] {
+                    }
+                    replies
+                        .entry(comment.number)
+                        .or_default()
+                        .push(comment_reply(comment));
+                }
+                for (number, replies) in replies {
+                    let mut thread = pass.threads[&number].clone();
+                    thread.record_all(replies);
+                    if thread != pass.threads[&number] {
                         pass.put(thread);
                     }
                 }
@@ -785,18 +809,12 @@ impl Orchestrator {
             match forge.list_thread_comments(&remote, number) {
                 Ok(comments) => {
                     let mut thread = pass.threads[&number].clone();
-                    for comment in comments
-                        .iter()
-                        .filter(|comment| !is_bot(&comment.author.login, comment.author.bot))
-                    {
-                        thread.record(ThreadActivity {
-                            id: comment.id,
-                            review: false,
-                            at: comment.created_at,
-                            login: comment.author.login.clone(),
-                            changes_requested: false,
-                        });
-                    }
+                    thread.record_all(
+                        comments
+                            .iter()
+                            .filter(|comment| !is_bot(&comment.author.login, comment.author.bot))
+                            .map(comment_reply),
+                    );
                     thread.history_known = true;
                     pass.put(thread);
                 }
@@ -856,23 +874,20 @@ impl Orchestrator {
             match forge.list_reviews(&remote, number) {
                 Ok(reviews) => {
                     let mut thread = pass.threads[&number].clone();
-                    for review in reviews {
+                    thread.record_all(reviews.into_iter().filter_map(|review| {
                         if is_bot(&review.author_login, review.author_bot)
                             || review.state == ReviewState::Dismissed
                         {
-                            continue;
+                            return None;
                         }
-                        let Some(at) = review.submitted_at else {
-                            continue;
-                        };
-                        thread.record(ThreadActivity {
+                        Some(ThreadActivity {
                             id: review.id,
                             review: true,
-                            at,
+                            at: review.submitted_at?,
                             login: review.author_login,
                             changes_requested: review.state == ReviewState::ChangesRequested,
-                        });
-                    }
+                        })
+                    }));
                     thread.reviews_read_at = Some(thread.updated_at);
                     thread.reviews_due = false;
                     pass.put(thread);
@@ -1324,6 +1339,89 @@ mod tests {
             classify_at(&thread, true, 1_100),
             Some(("ready_for_review", at(1_000)))
         );
+    }
+
+    /// A small deterministic generator, so the property test needs no extra dependency.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    #[test]
+    fn people_answering_each_other_on_a_bot_pull_request_beyond_the_kept_replies() {
+        // Ann and Bob answer each other 20 times; Ann's 21st comment waits for an answer.
+        let mut bot = stored(15, "renovate", 100);
+        bot.pull_request = true;
+        for n in 0..21 {
+            let login = if n % 2 == 0 { "ann" } else { "bob" };
+            bot.record(reply(n + 1, login, 200 + n as i64));
+        }
+        assert_eq!(bot.activity.len(), StoredThread::ACTIVITY_LIMIT);
+        assert_eq!(classify_at(&bot, true, 400), Some(("bot_comment", at(220))));
+        bot.record(reply(30, "bob", 300));
+        assert_eq!(classify_at(&bot, true, 400), None);
+    }
+
+    #[test]
+    fn folded_replies_classify_like_the_whole_history() {
+        let logins = ["ann", "bob", "Bob", "carl"];
+        let mut rng = Lcg(7);
+        for case in 0..3_000 {
+            let bot = case % 2 == 1;
+            let mut replies: Vec<ThreadActivity> = Vec::new();
+            let mut seconds = 100;
+            for id in 1..=rng.below(70) {
+                seconds += 1 + rng.below(3) as i64;
+                // Runs of one account are common: half the time the same one replies again.
+                let login = match replies.last() {
+                    Some(last) if rng.below(2) == 0 => last.login.clone(),
+                    _ => logins[rng.below(logins.len() as u64) as usize].to_owned(),
+                };
+                let review = rng.below(4) == 0;
+                replies.push(ThreadActivity {
+                    id,
+                    review,
+                    at: at(seconds),
+                    login,
+                    changes_requested: review && rng.below(3) == 0,
+                });
+            }
+            let author = if bot { "renovate" } else { "ann" };
+            let mut whole = stored(1, author, 100);
+            whole.pull_request = bot;
+            whole.activity = replies.clone();
+            // Recorded in batches in any order, as listings and backfills read them, and with
+            // older replies read again, as review listings are.
+            let mut kept = stored(1, author, 100);
+            kept.pull_request = bot;
+            let mut rest = &replies[..];
+            while !rest.is_empty() {
+                let n = (1 + rng.below(8) as usize).min(rest.len());
+                let mut batch = rest[..n].to_vec();
+                batch.reverse();
+                kept.record_all(batch);
+                rest = &rest[n..];
+                let again = rng.below(replies.len() as u64 + 1) as usize;
+                kept.record_all(replies[..again].iter().cloned());
+            }
+            assert!(kept.activity.len() <= StoredThread::ACTIVITY_LIMIT);
+            for now in [seconds + 10, seconds + 4 * DAY] {
+                for covered in [true, false] {
+                    assert_eq!(
+                        classify_at(&kept, covered, now),
+                        classify_at(&whole, covered, now),
+                        "case {case}: {replies:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
