@@ -6,8 +6,8 @@
 //!
 //! Every link and label is built from trusted identifiers. Untrusted text (forge titles, the first
 //! line of a task) is quoted, stripped of control and formatting characters, defanged (schemes
-//! and host names broken up) so mail clients do not turn it into links, capped and, in the HTML part, escaped. Headers are never
-//! built from untrusted text.
+//! and host names broken up) so mail clients do not turn it into links, capped and, in the HTML
+//! part, escaped. Headers are never built from untrusted text.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -82,43 +82,27 @@ pub fn plain(text: &str) -> String {
         .join(" ")
 }
 
-/// Whether a run of letters, digits, dots and hyphens looks like a host name that apps turn into
-/// a link: at least two labels and an alphabetic last label, such as `evil.example`. File names
-/// such as `README.md` match too; breaking them up costs little.
-fn host_like(run: &str) -> bool {
-    let labels: Vec<&str> = run.split('.').collect();
-    let last = labels.last().copied().unwrap_or("");
-    labels.len() >= 2
-        && labels.iter().all(|label| !label.is_empty())
-        && (2..=63).contains(&last.len())
-        && last.bytes().all(|b| b.is_ascii_alphabetic())
-}
-
 /// Breaks up host names so that apps do not turn them into links: `evil.example` becomes
-/// `evil[.]example`, with or without a scheme in front.
+/// `evil[.]example`, with or without a scheme in front. A dot is broken when it follows a letter,
+/// digit or hyphen and two letters follow it, in any script: every top-level domain starts so,
+/// including `xn--` ones. Versions (`v1.0.219`) and abbreviations (`e.g.`) stay as they are; file
+/// names such as `README.md` are broken up too, which costs little.
 fn defang_hosts(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let mut run = String::new();
-    let flush = |run: &mut String, out: &mut String| {
-        // A sentence's full stop is not part of the name.
-        let name = run.trim_end_matches('.');
-        if host_like(name) {
-            out.push_str(&name.replace('.', "[.]"));
-            out.push_str(&run[name.len()..]);
+    for (index, &c) in chars.iter().enumerate() {
+        let after_label = index
+            .checked_sub(1)
+            .is_some_and(|before| chars[before].is_alphanumeric() || chars[before] == '-');
+        let before_letters = chars
+            .get(index + 1..index + 3)
+            .is_some_and(|next| next.iter().all(|c| c.is_alphabetic()));
+        if c == '.' && after_label && before_letters {
+            out.push_str("[.]");
         } else {
-            out.push_str(run);
-        }
-        run.clear();
-    };
-    for c in text.chars() {
-        if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-            run.push(c);
-        } else {
-            flush(&mut run, &mut out);
             out.push(c);
         }
     }
-    flush(&mut run, &mut out);
     out
 }
 
@@ -354,14 +338,32 @@ mod defang_tests {
             ("mail me@sub.evil.example", "mail me@sub[.]evil[.]example"),
             ("Fix typo in README.md", "Fix typo in README[.]md"),
             ("EVIL.EXAMPLE", "EVIL[.]EXAMPLE"),
+            // Odd dots and hyphens around a host name do not hide it.
+            (".evil.com", ".evil[.]com"),
+            ("a..evil.com", "a..evil[.]com"),
+            ("evil.com-", "evil[.]com-"),
+            ("evil.com.1", "evil[.]com.1"),
+            ("evil.com.x", "evil[.]com.x"),
+            ("my-host.example", "my-host[.]example"),
+            ("1.2.3.example", "1.2.3[.]example"),
+            // Internationalized top-level domains, encoded or not.
+            ("evil.xn--p1ai", "evil[.]xn--p1ai"),
+            ("пример.рф", "пример[.]рф"),
+            ("例子.测试", "例子[.]测试"),
+            // A version's word suffix is broken up, its numbers are not.
+            ("Update to 5.6.15.Final", "Update to 5.6.15[.]Final"),
+            ("Bump to 2.0.beta", "Bump to 2.0[.]beta"),
             // Not host names: versions, abbreviations, numbers and single letters.
             ("Update serde to v1.0.219", "Update serde to v1.0.219"),
             (
                 "Bump 2.3.4 to 2.4.0, e.g. now",
                 "Bump 2.3.4 to 2.4.0, e.g. now",
             ),
+            ("Made in the U.S.A. today", "Made in the U.S.A. today"),
             ("Ends with a dot.", "Ends with a dot."),
+            ("Ends. Then more", "Ends. Then more"),
             ("a.b", "a.b"),
+            ("v1.0-rc.1", "v1.0-rc.1"),
         ] {
             assert_eq!(untrusted(input, 200), expected, "{input}");
         }
