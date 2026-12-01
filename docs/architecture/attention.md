@@ -11,9 +11,10 @@ Attention page ([user guide](../user-guide/attention.md)). Email digests from ph
 implemented too: self-service subscriptions with daily, weekly and immediate schedules and optional
 reminders ([user guide](../user-guide/attention.md#email-digests),
 [operator setup](../user-guide/operations.md#email-digests)). From phase 3,
-[observation](#observation) of people's activity and Renovate health is implemented. Everything
-else on this page remains a proposal: the coverage preview, ntfy, a minimum item age and model
-commentary.
+[observation](#observation) of people's activity and Renovate health is implemented, and so is the
+per-user [coverage preview](#coverage) ([user guide](../user-guide/attention.md#what-can-i-stop-watching)).
+Everything else on this page remains a proposal: coverage gaps for administrators, ntfy, a minimum
+item age and model commentary.
 
 ## Goal
 
@@ -420,12 +421,70 @@ summaries and links are filtered the same way. Disabled accounts receive nothing
 
 ### Coverage
 
-Coverage is computed per repository and kind from enabled users with current grants, matching
-subscriptions and usable destinations. Administrators see gaps, such as a project whose
-subscriptions only cover updater health. A per-user preview for each repository shows the observed
-kinds, unsupported signals, observation freshness and the matching subscription and destination. A
-missing updater expectation or unreadable run data shows as uncovered. Intentional exclusions stay
-explicit.
+Proposed: coverage is computed per repository and kind from enabled users with current grants,
+matching subscriptions and usable destinations, and administrators see gaps, such as a project whose
+subscriptions only cover updater health.
+
+Implemented: the per-user preview, **What can I stop watching?** (`/account/coverage`, linked from
+the Account page's Notifications section). It answers one question per repository: would ArtiDezi
+still tell this user what watching it on the forge shows? Unwatching stays the user's own action on
+the forge; the page changes nothing there.
+
+[`coverage::preview`](../../crates/orchestrator/src/coverage.rs) builds one row for every
+repository of every project the user can read, grouped by project; a repository in two projects has
+a row in each, since items and subscription scopes are per project. It reads configuration and
+SQLite only: the observation inventory and signals, the count of open threads marked
+`replies_overflow`, the instance's pause, and the user's subscriptions with their latest digest. It
+makes no forge request. Grants are applied when the page is built, like on the Attention page.
+
+A row needs these kinds: **Needs a decision** and **Stuck** always (manual tasks, assessments and
+Renovate problems), and **From people** when the project observes people. System items are
+instance-wide, offered to administrators only, and never decide a row. Columns and their checks:
+
+- **Decisions & stuck**: the repository is in the project's `pull_requests.repositories`
+  (otherwise nothing of it is observed); with `assess` handlers, none is in dry run (a dry run
+  raises no review or merge item) and automatic work is not paused (discovery assesses nothing
+  new meanwhile). Without `assess` handlers bot pull requests arrive as `uncovered_bot` From people
+  items, so that alone is not a gap. Discovery's own failures are not recorded durably yet, so this
+  column reflects configuration and the pause only.
+- **From people**: the project observes people; the `threads` signal is fresh and the repository is
+  enrolled; people's activity is enrolled (`people_enrolled_at`); `comments` and `reviews` are
+  fresh; and no open thread has dropped its replies.
+- **Renovate**: the project observes Renovate; the `threads` signal is fresh, since health is
+  derived from the stored threads; and the `renovate` signal is fresh. `unknown` (no dashboard)
+  counts as not covered: without a dashboard ArtiDezi cannot tell whether Renovate works.
+- **Your digests**: the subscriptions whose scope includes the project, with the needed kinds they
+  include and whether they deliver. A subscription delivers when it is enabled, its schedule and
+  scope are known, email is configured and the account has an address, and its latest digest
+  neither failed nor waits for a retry.
+
+A signal is fresh when its status is `current` and its last success is at most three observation
+intervals old (`interval_seconds`, at least 30 minutes); `renovate` may also be one
+`renovate_interval_seconds` older. `catching_up`, `unsupported`, `failing`, `not_observed`, a
+missing signal or a repository not read yet are behind. A failing listing is reported once, in each
+column that depends on it.
+
+Each problem is a reason with a verdict and, where one exists, a link to fix it. The worst reason
+decides the row, in this order:
+
+1. **Your choice**: no subscription includes the project, and an enabled one chooses its projects
+   ("Only…" or "All except…"). This outranks everything, since the user does not want this
+   project's items. Paused subscriptions are no choice.
+2. **Keep watching: not observed** (or **not fully observed**, **assessments are a dry run**,
+   **Renovate health unknown**): configuration leaves out what watching shows, or threads too long
+   to follow give no item. Links lead to the project on the Projects page or to Renovate's
+   dashboard documentation.
+3. **Keep watching: observation is behind**: a needed signal is not fresh, or automatic work is
+   paused (linking to Workers).
+4. **Keep watching** because a subscription that would cover a missing kind is paused, cannot be
+   sent or failed (linking to Notifications), or was saved by a newer controller (linking to its
+   form).
+5. **Add “…” to a digest**, naming the missing kinds and linking to a delivering subscription's
+   form, or **Add a digest** when none includes the project.
+6. **Safe to unwatch**: no reason at all.
+
+Anything the preview cannot confirm fails closed: unknown statuses, schedules, scopes or digest
+states never count as covered.
 
 ## Delivery
 
@@ -532,7 +591,8 @@ note shows when the user's digests were last sent and run next, or that the last
    **Implemented**, except durable forge and discovery failure outcomes for System items.
 2. Subscriptions: email digests with the factual renderer and per-item snoozes, on daily, weekly or
    immediate schedules with optional reminders (**implemented**). Then ntfy (proposed).
-3. Observation-only human activity and updater health (**implemented**), then the coverage
-   preview. After that, users can stop watching repositories one at a time.
+3. Observation-only human activity and updater health, then the per-user coverage preview
+   (**implemented**). Users can now stop watching repositories one at a time. Coverage gaps for
+   administrators remain proposed.
 4. Optional model commentary; later, read-only query tools scoped to the user's grants and a
    two-way chat integration.

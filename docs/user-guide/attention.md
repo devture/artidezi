@@ -280,3 +280,43 @@ no address, cards and the **Attention** page say "Digests are not sent" instead 
 a half, then gives up until the next run; an immediate subscription's retries also keep to its
 30-minute limit. A refusal by the mail server, such as an unknown
 recipient, is not retried. Failures are never reported by email.
+
+## What can I stop watching?
+
+Watching a repository on the forge sends you every update, most of them from bots. Once ArtiDezi
+observes a repository and your digests cover it, you can stop watching it there and still learn what
+needs you. **Account › Notifications › What can I stop watching?** shows, for each repository of the
+projects you can read, whether that is the case. Unwatching remains your own action on the forge:
+ArtiDezi only reports its coverage, from its own records, without asking the forge.
+
+Repositories are grouped by project; one used by two projects appears in both, since each project
+has its own items and your digests choose projects. Each row links to the repository on the forge
+and has these columns:
+
+| Column | What it shows |
+| --- | --- |
+| **Decisions & stuck** | **Assessed** when the project discovers pull requests here and its handlers publish. **Dry run** is not covered: a dry run raises no review or merge item. **Paused** while automatic work is paused on **Workers**. **Not assessed** when no handler assesses pull requests here; bots' pull requests then arrive as **From people** items |
+| **From people** | **Observed** when issues, pull requests, comments and reviews were read recently. Otherwise why not: **Catching up** while history from before observation began is read, **Stale**, **Failing**, **Unsupported** (for example a GitHub App without **Issues: Read**), **Not read yet**, **Long threads** (threads with more than 500 replies, which give no item), or **Off** when the project does not observe people |
+| **Renovate** | **Observed** with the Dependency Dashboard found; **No dashboard**, **Off**, or why it is behind, as above |
+| **Your digests** | Your subscriptions that include the project, the kinds the row needs that each includes, whether one is paused or not delivered, and what is missing |
+| **Verdict** | See below, with every reason and a link to fix it |
+
+The verdict:
+
+- **Safe to unwatch**: ArtiDezi observes everything watching would show here, read it recently, and
+  a working digest sends you **Needs a decision**, **Stuck** and, when the project observes people,
+  **From people**. **System** items never matter here.
+- **Add “From people” to a digest** (or other kinds), or **Add a digest**: the link opens the form
+  of a digest that includes the project, or a new one.
+- **Keep watching**: something ArtiDezi cannot confirm. Either it does not observe what watching
+  shows (the repository is not in the project's discovery, the project turned a kind off, Renovate
+  has no dashboard, assessments are a dry run), observation is behind, or the digests that would
+  cover it are paused or cannot be sent. Observation that is behind usually recovers by itself; if
+  it stays failing or unsupported, ask the operator. Changing what a project observes is
+  configuration, also for the operator.
+- **Your choice**: your digests leave the project out on purpose (**Only…** or **All except…**).
+
+Anything unknown counts as not covered. Observation is fresh for three observation intervals (30
+minutes by default) after its last successful read; Renovate health also for its own six-hour
+check interval. A repository can move back to **Keep watching**, for example after a forge outage
+or when an operator changes the project: check the page again before relying on it for long.

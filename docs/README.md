@@ -25,7 +25,7 @@ Start with the [user guide](user-guide/README.md) to operate an instance, the
 | Developers | [Worker contract](architecture/worker-contract.md) | Immutable inputs, execution, collection and validation |
 | Developers | [PR discovery internals](architecture/pr-discovery.md) | Routing, scheduling, source tracking and freshness |
 | Design | [Project composition proposal](architecture/project-composition.md) | Reusable repository definitions and adaptations across components and consumers |
-| Design | [Attention and notifications](architecture/attention.md) | Attention items and the Attention page (implemented); per-user digests instead of forge notification noise (proposal) |
+| Design | [Attention and notifications](architecture/attention.md) | Attention items, the Attention page, email digests, observation and the coverage preview (implemented); ntfy and model commentary (proposal) |
 | Operators and developers | [Web access](architecture/web-access.md) | Local user identities, project permissions and future SSO |
 | Developers | [Security and storage](architecture/security-and-storage.md) | Trust assumptions, credentials, persistence and verification limits |
 | Maintainers | [Development and local stack](maintainers/README.md) | Builds, test layers, UI iteration and documentation maintenance |

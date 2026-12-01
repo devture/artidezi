@@ -16,7 +16,8 @@ permissions; the coding agent does not choose its own access.
 4. [Configure the instance and authentication](operations.md), including [artifact retention](artifact-retention.md).
 5. [Submit tasks, review evidence and request revisions](tasks.md).
 6. [Optionally configure Incoming changes](pr-discovery.md).
-7. [See what needs a person on the Attention page](attention.md), and snooze what can wait.
+7. [See what needs a person on the Attention page](attention.md), snooze what can wait, and check
+   [what you can stop watching](attention.md#what-can-i-stop-watching) on the forge.
 
 Current support: Forgejo delivery, GitHub App intake, Codex, Pi, Claude Code and a scripted test harness; a
 web UI with named accounts and per-project grants; manual single- and multi-repository proposals; evaluation of existing
