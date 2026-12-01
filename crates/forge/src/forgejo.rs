@@ -68,7 +68,84 @@ struct PullResponse {
 #[derive(Deserialize)]
 struct UserRef {
     login: String,
+    #[serde(default)]
+    id: i64,
+    /// Gitea's user type (`User`, `Organization` or `Bot`); Forgejo has none.
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
 }
+
+impl UserRef {
+    /// Forgejo has no bot mark of its own. System accounts (the Ghost of a deleted user, the
+    /// Actions user) have negative IDs on Forgejo and Gitea, and Gitea marks bot users by type.
+    fn actor(self) -> Actor {
+        let bot = self.id < 0
+            || self.kind.as_deref() == Some("Bot")
+            || crate::bot_login_suffix(&self.login);
+        Actor {
+            login: self.login,
+            bot,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct IssueResponse {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    user: UserRef,
+    state: String,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    #[serde(default)]
+    closed_at: Option<Timestamp>,
+    #[serde(default)]
+    comments: u64,
+    #[serde(default)]
+    pull_request: Option<IssuePullMeta>,
+}
+
+#[derive(Deserialize)]
+struct IssuePullMeta {
+    #[serde(default)]
+    merged: bool,
+    #[serde(default)]
+    draft: bool,
+}
+
+#[derive(Deserialize)]
+struct CommentResponse {
+    id: u64,
+    user: UserRef,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    #[serde(default)]
+    issue_url: String,
+    #[serde(default)]
+    pull_request_url: String,
+}
+
+impl CommentResponse {
+    fn into_comment(self, number: Option<u64>) -> Result<ObservedComment> {
+        let number = number
+            .or_else(|| crate::number_from_url(&self.issue_url))
+            .or_else(|| crate::number_from_url(&self.pull_request_url))
+            .ok_or_else(|| ForgeError::Other("Forgejo comment without its issue".into()))?;
+        Ok(ObservedComment {
+            id: self.id,
+            number,
+            author: self.user.actor(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+/// Pages of a listing read before refusing it as too large for one observation pass.
+const MAX_OBSERVATION_PAGES: u32 = 40;
 
 #[derive(Deserialize)]
 struct RefInfo {
@@ -203,6 +280,60 @@ impl ForgejoForge {
             .map_err(transport_error)?;
         self.check(status, &body, path)?;
         serde_json::from_str(&body).map_err(|e| ForgeError::Other(format!("{path}: bad JSON: {e}")))
+    }
+
+    /// Reads every page of a listing that reports its size in `X-Total-Count`. A size that changes
+    /// between pages means the listing moved under the reader, so it is refused as incomplete.
+    /// Forgejo and Gitea answer list endpoints without validators, so nothing is conditional.
+    fn get_all<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let mut items = Vec::new();
+        let mut expected: Option<usize> = None;
+        for page in 1..=MAX_OBSERVATION_PAGES {
+            let url = format!("{path}{separator}limit=50&page={page}");
+            let mut response = self
+                .agent
+                .get(self.api(&url))
+                .header("Authorization", &self.auth())
+                .call()
+                .map_err(transport_error)?;
+            let status = response.status().as_u16();
+            let total = response
+                .headers()
+                .get("x-total-count")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<usize>().ok());
+            let body = response
+                .body_mut()
+                .read_to_string()
+                .map_err(transport_error)?;
+            self.check(status, &body, path)?;
+            let batch: Vec<T> = serde_json::from_str(&body)
+                .map_err(|e| ForgeError::Other(format!("{path}: bad JSON: {e}")))?;
+            if expected.is_some_and(|count| Some(count) != total) {
+                return Err(ForgeError::Temporary(format!(
+                    "{path}: the listing changed while reading it; retry"
+                )));
+            }
+            expected = total;
+            let short = batch.is_empty();
+            items.extend(batch);
+            match total {
+                Some(total) if items.len() >= total => return Ok(items),
+                // Without a count, a short page ends the listing.
+                None if short || items.len() % 50 != 0 => return Ok(items),
+                _ if short => {
+                    return Err(ForgeError::Temporary(format!(
+                        "{path}: the listing ended before its reported size; retry"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Err(ForgeError::Other(format!(
+            "{path}: more than {} entries; too large to observe",
+            MAX_OBSERVATION_PAGES * 50
+        )))
     }
 
     /// Streams a plaintext job log into `consume`, bounded like every collected CI log.
@@ -408,6 +539,8 @@ struct ReviewResponse {
     state: String,
     #[serde(default)]
     dismissed: bool,
+    #[serde(default)]
+    submitted_at: Option<Timestamp>,
 }
 impl ReviewResponse {
     /// Pending drafts and review requests are not submitted reviews, so they carry no decision.
@@ -430,12 +563,15 @@ impl ReviewResponse {
             ("REQUEST_CHANGES", false) => ReviewState::ChangesRequested,
             _ => ReviewState::Other,
         };
+        let author = user.actor();
         Ok(MergeRequestReview {
             state,
             id: self.id,
-            author_login: user.login,
+            author_login: author.login,
             head_commit,
             body: self.body,
+            submitted_at: self.submitted_at,
+            author_bot: author.bot,
         })
     }
 }
@@ -714,6 +850,72 @@ impl ForgeAdapter for ForgejoForge {
         Ok(())
     }
 
+    fn observation_support(&self) -> ObservationSupport {
+        ObservationSupport {
+            threads: true,
+            conditional_requests: false,
+        }
+    }
+
+    fn list_threads(&self, remote: &str, since: Option<Timestamp>) -> Result<Vec<ObservedThread>> {
+        let (owner, repo) = Self::split(remote)?;
+        let path = match since {
+            // `since` compares the update time. Without `type`, issues and pull requests both list.
+            Some(since) => format!(
+                "/repos/{owner}/{repo}/issues?state=all&since={}",
+                crate::query_time(since)
+            ),
+            None => format!("/repos/{owner}/{repo}/issues?state=open"),
+        };
+        let mut seen = BTreeSet::new();
+        let mut threads = Vec::new();
+        for issue in self.get_all::<IssueResponse>(&path)? {
+            // A listing that shifted can repeat an entry; the later copy is as new.
+            if !seen.insert(issue.number) {
+                continue;
+            }
+            let pull = issue.pull_request.as_ref();
+            threads.push(ObservedThread {
+                number: issue.number,
+                pull_request: pull.is_some(),
+                title: issue.title,
+                body: issue.body.unwrap_or_default(),
+                author: issue.user.actor(),
+                open: issue.state == "open",
+                merged: pull.is_some_and(|p| p.merged),
+                draft: pull.is_some_and(|p| p.draft),
+                created_at: issue.created_at,
+                updated_at: issue.updated_at,
+                closed_at: issue.closed_at,
+                comments: issue.comments,
+            });
+        }
+        Ok(threads)
+    }
+
+    fn list_comments_since(&self, remote: &str, since: Timestamp) -> Result<Vec<ObservedComment>> {
+        let (owner, repo) = Self::split(remote)?;
+        // Conversation comments of issues and pull requests; reviews are listed per pull request.
+        self.get_all::<CommentResponse>(&format!(
+            "/repos/{owner}/{repo}/issues/comments?since={}",
+            crate::query_time(since)
+        ))?
+        .into_iter()
+        .map(|comment| comment.into_comment(None))
+        .collect()
+    }
+
+    fn list_thread_comments(&self, remote: &str, number: u64) -> Result<Vec<ObservedComment>> {
+        let (owner, repo) = Self::split(remote)?;
+        // This endpoint has no pages: it returns every comment.
+        let comments: Vec<CommentResponse> =
+            self.get_json(&format!("/repos/{owner}/{repo}/issues/{number}/comments"))?;
+        comments
+            .into_iter()
+            .map(|comment| comment.into_comment(Some(number)))
+            .collect()
+    }
+
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
         let (owner, repo) = Self::split(remote)?;
         let pull: PullResponse = self.get_json(&format!("/repos/{owner}/{repo}/pulls/{number}"))?;
@@ -963,6 +1165,110 @@ mod tests {
             }
         });
         url
+    }
+
+    /// Loopback API answering GETs from `routes` by path and query, with `X-Total-Count`.
+    fn serve_listing(routes: Vec<(String, usize, Value)>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let (total, reply) = routes
+                    .iter()
+                    .find(|(route, ..)| path.ends_with(route.as_str()))
+                    .map(|(_, total, reply)| (*total, reply.to_string()))
+                    .unwrap_or_else(|| panic!("unexpected stub request: {path}"));
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Total-Count: {total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        url
+    }
+
+    fn issue(number: u64, login: &str, id: i64, kind: Option<&str>, pull: bool) -> Value {
+        let mut issue = json!({"number": number, "title": "Crash", "body": "text",
+            "user": {"login": login, "id": id}, "state": "open",
+            "created_at": "2026-01-01T10:00:00+02:00", "updated_at": "2026-01-02T00:00:00Z",
+            "closed_at": null, "comments": 2});
+        if let Some(kind) = kind {
+            issue["user"]["type"] = json!(kind);
+        }
+        if pull {
+            issue["pull_request"] = json!({"merged": false, "draft": true});
+        }
+        issue
+    }
+
+    #[test]
+    fn observation_lists_every_page_and_marks_system_and_bot_accounts() {
+        let first: Vec<Value> = (1..=50).map(|n| issue(n, "ann", 7, None, false)).collect();
+        let url = serve_listing(vec![
+            (
+                "/issues?state=open&limit=50&page=1".into(),
+                52,
+                Value::Array(first),
+            ),
+            (
+                "/issues?state=open&limit=50&page=2".into(),
+                52,
+                json!([
+                    issue(51, "forgejo-actions", -2, None, false),
+                    issue(52, "renovate", 9, Some("Bot"), true)
+                ]),
+            ),
+            (
+                "/issues/comments?since=2026-01-01T00:00:00Z&limit=50&page=1".into(),
+                1,
+                json!([{"id": 3, "user": {"login": "bob", "id": 4},
+                    "created_at": "2026-01-03T00:00:00Z", "updated_at": "2026-01-03T00:00:00Z",
+                    "issue_url": "", "pull_request_url": "http://forge.invalid/api/v1/repos/o/r/pulls/52"}]),
+            ),
+        ]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        let threads = forge.list_threads("o/r", None).unwrap();
+        assert_eq!(threads.len(), 52);
+        let first = &threads[0];
+        assert!(!first.author.bot && !first.pull_request && first.open);
+        assert_eq!(first.created_at, "2026-01-01T08:00:00Z".parse().unwrap());
+        assert_eq!(first.comments, 2);
+        // The Actions user has a negative ID; Gitea marks bot users by type.
+        assert!(threads[50].author.bot);
+        assert!(threads[51].author.bot && threads[51].pull_request && threads[51].draft);
+
+        let since = "2026-01-01T00:00:00Z".parse().unwrap();
+        let comments = forge.list_comments_since("o/r", since).unwrap();
+        assert_eq!((comments[0].number, comments[0].author.bot), (52, false));
+    }
+
+    #[test]
+    fn a_listing_that_changes_size_while_paged_is_incomplete() {
+        let first: Vec<Value> = (1..=50).map(|n| issue(n, "ann", 7, None, false)).collect();
+        let url = serve_listing(vec![
+            (
+                "/issues?state=open&limit=50&page=1".into(),
+                52,
+                Value::Array(first),
+            ),
+            (
+                "/issues?state=open&limit=50&page=2".into(),
+                53,
+                json!([issue(51, "ann", 7, None, false)]),
+            ),
+        ]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        let error = forge.list_threads("o/r", None).unwrap_err();
+        assert!(error.is_temporary(), "{error}");
     }
 
     #[test]

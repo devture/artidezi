@@ -91,6 +91,7 @@ pub struct GithubForge {
     repositories: BTreeSet<String>,
     tokens: Mutex<BTreeMap<String, Token>>,
     actions_tokens: Mutex<BTreeMap<String, Token>>,
+    observation_tokens: Mutex<BTreeMap<String, Token>>,
     publication_repositories: BTreeSet<String>,
     approval_repositories: BTreeSet<String>,
     /// Authors per repository whose pull requests a merge handler may merge.
@@ -107,6 +108,8 @@ pub struct GithubForge {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TokenScope {
     Read,
+    /// Issues as well as pull requests, for attention observation only.
+    Observation,
     ActionsRead,
     Publication,
     WorkflowPublication,
@@ -193,6 +196,7 @@ impl GithubForge {
             repositories,
             tokens: Mutex::new(BTreeMap::new()),
             actions_tokens: Mutex::new(BTreeMap::new()),
+            observation_tokens: Mutex::new(BTreeMap::new()),
             publication_repositories: BTreeSet::new(),
             approval_repositories: BTreeSet::new(),
             merge_authors: SourceMergeAuthors::default(),
@@ -316,6 +320,7 @@ impl GithubForge {
         let mut tokens = match scope {
             TokenScope::Read => self.tokens.lock().unwrap(),
             TokenScope::ActionsRead => self.actions_tokens.lock().unwrap(),
+            TokenScope::Observation => self.observation_tokens.lock().unwrap(),
             TokenScope::Publication => self.write_tokens.lock().unwrap(),
             TokenScope::WorkflowPublication => self.workflow_write_tokens.lock().unwrap(),
         };
@@ -362,6 +367,13 @@ impl GithubForge {
                 ("actions".into(), "read".into()),
             ]
             .into()
+        } else if scope == TokenScope::Observation {
+            [
+                ("metadata".into(), "read".into()),
+                ("issues".into(), "read".into()),
+                ("pull_requests".into(), "read".into()),
+            ]
+            .into()
         } else if scope == TokenScope::WorkflowPublication {
             [
                 ("metadata".into(), "read".into()),
@@ -383,6 +395,12 @@ impl GithubForge {
             let actual = installation.permissions.get(name).map(String::as_str);
             if actual != Some(required.as_str()) && !(required == "read" && actual == Some("write"))
             {
+                if scope == TokenScope::Observation {
+                    return Err(ForgeError::Unsupported(
+                        "the GitHub App installation lacks Issues: Read, which observation needs"
+                            .into(),
+                    ));
+                }
                 return Err(invalid(LACKS_PERMISSIONS));
             }
         }
@@ -406,6 +424,7 @@ impl GithubForge {
             || reply.permissions.keys().any(|k| {
                 !READ_PERMISSIONS.contains(&k.as_str())
                     && !(scope == TokenScope::ActionsRead && k == "actions")
+                    && !(scope == TokenScope::Observation && k == "issues")
                     && !(scope == TokenScope::WorkflowPublication && k == "workflows")
             })
             || reply.token.is_empty()
@@ -430,8 +449,17 @@ impl GithubForge {
     }
 
     fn read<T>(&self, remote: &str, f: impl FnOnce(&GithubReader) -> Result<T>) -> Result<T> {
+        self.read_as(remote, TokenScope::Read, f)
+    }
+
+    fn read_as<T>(
+        &self,
+        remote: &str,
+        scope: TokenScope,
+        f: impl FnOnce(&GithubReader) -> Result<T>,
+    ) -> Result<T> {
         let reader = GithubReader {
-            token: Some(self.token(remote)?),
+            token: Some(self.scoped_token(remote, scope)?),
             http: self.http.clone(),
             conditional: true,
         };
@@ -449,6 +477,10 @@ impl GithubForge {
         })();
         if matches!(result, Err(ForgeError::AuthenticationRejected)) {
             self.tokens.lock().unwrap().remove(&remote.to_lowercase());
+            self.observation_tokens
+                .lock()
+                .unwrap()
+                .remove(&remote.to_lowercase());
             self.http.clear_cache();
         }
         result
@@ -641,6 +673,72 @@ impl ForgeAdapter for GithubForge {
     }
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
         self.read(remote, |reader| self.pull(reader, remote, number))
+    }
+    fn observation_support(&self) -> crate::ObservationSupport {
+        crate::ObservationSupport {
+            threads: true,
+            conditional_requests: true,
+        }
+    }
+    fn list_threads(
+        &self,
+        remote: &str,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<crate::ObservedThread>> {
+        // Newest first by creation (the default order): an issue updated during pagination keeps
+        // its place, so the pages cannot skip it. An unchanged listing is answered with 304.
+        let query = match since {
+            Some(since) => format!("state=all&since={}", crate::query_time(since)),
+            None => "state=open".to_owned(),
+        };
+        self.read_as(remote, TokenScope::Observation, |reader| {
+            let mut seen = BTreeSet::new();
+            let mut threads = Vec::new();
+            for page in 1..=super::MAX_OBSERVATION_PAGES {
+                let issues: Vec<super::Issue> = reader.get(&format!(
+                    "/repos/{remote}/issues?{query}&per_page=100&page={page}"
+                ))?;
+                let count = issues.len();
+                for issue in issues {
+                    if issue.number == 0 {
+                        return Err(invalid("GitHub issue listing has an invalid number"));
+                    }
+                    if seen.insert(issue.number) {
+                        threads.push(issue.into_thread());
+                    }
+                }
+                if count < 100 {
+                    return Ok(threads);
+                }
+            }
+            Err(invalid(
+                "GitHub issue listing is too large to observe in one pass",
+            ))
+        })
+    }
+    fn list_comments_since(
+        &self,
+        remote: &str,
+        since: Timestamp,
+    ) -> Result<Vec<crate::ObservedComment>> {
+        // Oldest first by ID: new comments are appended, so the pages cannot skip one.
+        let path = format!(
+            "/repos/{remote}/issues/comments?since={}",
+            crate::query_time(since)
+        );
+        self.read_as(remote, TokenScope::Observation, |reader| {
+            super::all_comments(reader, &path, None)
+        })
+    }
+    fn list_thread_comments(
+        &self,
+        remote: &str,
+        number: u64,
+    ) -> Result<Vec<crate::ObservedComment>> {
+        let path = format!("/repos/{remote}/issues/{number}/comments");
+        self.read_as(remote, TokenScope::Observation, |reader| {
+            super::all_comments(reader, &path, Some(number))
+        })
     }
     fn list_open_merge_request_summaries(
         &self,
@@ -1062,6 +1160,8 @@ struct ReviewResponse {
     #[serde(default)]
     body: String,
     state: String,
+    #[serde(default)]
+    submitted_at: Option<Timestamp>,
 }
 impl ReviewResponse {
     fn into_review(self) -> Result<crate::MergeRequestReview> {
@@ -1078,9 +1178,11 @@ impl ReviewResponse {
                 _ => crate::ReviewState::Other,
             },
             id: self.id,
+            author_bot: self.author.is_bot(),
             author_login: self.author.login,
             head_commit,
             body: self.body,
+            submitted_at: self.submitted_at,
         })
     }
 }

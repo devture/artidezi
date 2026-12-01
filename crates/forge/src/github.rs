@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 
 const API_VERSION: &str = "2026-03-10";
 const MAX_PAGES: usize = 10;
+/// Pages of 100 read by one observation listing before it is refused as too large.
+const MAX_OBSERVATION_PAGES: usize = 20;
 
 pub struct GithubReader {
     token: Option<String>,
@@ -40,6 +42,117 @@ pub struct Author {
     pub login: String,
     #[serde(rename = "type")]
     pub kind: String,
+}
+
+impl Author {
+    /// GitHub App accounts have the `Bot` type and a `[bot]` suffix.
+    pub fn is_bot(&self) -> bool {
+        self.kind == "Bot" || crate::bot_login_suffix(&self.login)
+    }
+
+    fn actor(self) -> crate::Actor {
+        crate::Actor {
+            bot: self.is_bot(),
+            login: self.login,
+        }
+    }
+}
+
+/// An issue or pull request of the issues listing.
+#[derive(Deserialize)]
+struct Issue {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    user: Author,
+    state: String,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    #[serde(default)]
+    closed_at: Option<Timestamp>,
+    #[serde(default)]
+    comments: u64,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    pull_request: Option<IssuePull>,
+}
+
+#[derive(Deserialize)]
+struct IssuePull {
+    #[serde(default)]
+    merged_at: Option<String>,
+}
+
+impl Issue {
+    fn into_thread(self) -> crate::ObservedThread {
+        crate::ObservedThread {
+            number: self.number,
+            pull_request: self.pull_request.is_some(),
+            merged: self
+                .pull_request
+                .as_ref()
+                .is_some_and(|pull| pull.merged_at.is_some()),
+            draft: self.pull_request.is_some() && self.draft,
+            title: self.title,
+            body: self.body.unwrap_or_default(),
+            author: self.user.actor(),
+            open: self.state == "open",
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            closed_at: self.closed_at,
+            comments: self.comments,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Comment {
+    id: u64,
+    user: Author,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    #[serde(default)]
+    issue_url: String,
+}
+
+/// Every comment of a paginated comment listing.
+fn all_comments(
+    reader: &GithubReader,
+    path: &str,
+    number: Option<u64>,
+) -> Result<Vec<crate::ObservedComment>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut comments = Vec::new();
+    for page in 1..=MAX_OBSERVATION_PAGES {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let batch: Vec<Comment> =
+            reader.get(&format!("{path}{separator}per_page=100&page={page}"))?;
+        let count = batch.len();
+        for comment in batch {
+            let Some(on) = number.or_else(|| crate::number_from_url(&comment.issue_url)) else {
+                return Err(ForgeError::Other("GitHub comment without its issue".into()));
+            };
+            if comment.id == 0 || !seen.insert(comment.id) {
+                continue;
+            }
+            comments.push(crate::ObservedComment {
+                id: comment.id,
+                number: on,
+                author: comment.user.actor(),
+                created_at: comment.created_at,
+                updated_at: comment.updated_at,
+            });
+        }
+        if count < 100 {
+            return Ok(comments);
+        }
+    }
+    Err(ForgeError::Other(
+        "GitHub comment listing is too large to observe in one pass".into(),
+    ))
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -1039,3 +1039,59 @@ fn only_outages_and_rate_limits_are_temporary() {
     let error = forge.branch_head("org/app", "main").unwrap_err();
     assert!(error.is_temporary(), "unreachable: {error}");
 }
+
+#[test]
+fn observation_needs_issues_read_and_lists_conditionally() {
+    let fixture = fixture();
+    let forge = fixture.forge();
+    let since: Timestamp = "2026-01-01T00:00:00.5Z".parse().unwrap();
+    // Without Issues: Read the installation cannot observe: unsupported, not a failure to retry.
+    let error = forge.list_threads("org/app", Some(since)).unwrap_err();
+    assert!(matches!(error, ForgeError::Unsupported(_)), "{error}");
+
+    let issue = |number: u64, login: &str, kind: &str| {
+        json!({"number": number, "title": "Crash", "body": null,
+            "user": {"login": login, "type": kind}, "state": "open",
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z",
+            "closed_at": null, "comments": 1, "draft": true,
+            "pull_request": {"url": "x", "merged_at": null}})
+    };
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.issues_permission = true;
+        state.overrides.insert(
+            "/repos/org/app/issues?state=all&since=2026-01-01T00:00:00Z&per_page=100&page=1".into(),
+            Reply::new(
+                200,
+                json!([issue(7, "renovate[bot]", "Bot"), issue(8, "ann", "User")]),
+            ),
+        );
+        state.overrides.insert(
+            "/repos/org/app/issues/comments?since=2026-01-01T00:00:00Z&per_page=100&page=1".into(),
+            Reply::new(
+                200,
+                json!([{"id": 5, "user": {"login": "bob", "type": "User"},
+                    "created_at": "2026-01-03T00:00:00Z", "updated_at": "2026-01-03T00:00:00Z",
+                    "issue_url": "https://api.github.com/repos/org/app/issues/8"}]),
+            ),
+        );
+    }
+    let threads = forge.list_threads("org/app", Some(since)).unwrap();
+    assert_eq!(threads.len(), 2);
+    assert!(threads[0].author.bot && threads[0].pull_request && threads[0].draft);
+    assert!(!threads[1].author.bot);
+    let comments = forge.list_comments_since("org/app", since).unwrap();
+    assert_eq!((comments[0].number, comments[0].id), (8, 5));
+    // The same unchanged listing again is answered from the cache.
+    forge.list_threads("org/app", Some(since)).unwrap();
+    let state = fixture.state.lock().unwrap();
+    assert!(state.not_modified >= 1);
+    assert!(
+        state
+            .requests
+            .iter()
+            .filter(|r| r.method == "POST")
+            .all(|r| r.body["permissions"] == crate::github::fixture::observation_permissions()),
+        "observation tokens are narrow"
+    );
+}

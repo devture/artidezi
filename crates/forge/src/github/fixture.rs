@@ -63,6 +63,8 @@ pub struct State {
     pub publication: bool,
     pub workflow_permission: bool,
     pub actions_permission: bool,
+    /// The installation grants Issues: Read, which attention observation needs.
+    pub issues_permission: bool,
     pub branches: BTreeMap<String, String>,
     pub proposals: BTreeMap<u64, Value>,
     pub reviews: Vec<Value>,
@@ -111,6 +113,7 @@ impl Fixture {
             publication: false,
             workflow_permission: false,
             actions_permission: false,
+            issues_permission: false,
             branches: BTreeMap::new(),
             proposals: BTreeMap::new(),
             reviews: vec![],
@@ -293,7 +296,7 @@ fn reply(r: &Request, state: &mut State) -> Reply {
     let body = match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/app") => json!({"id":17,"client_id":"Iv.fixture","slug":"artidezi-fixture"}),
         ("GET", "/app/installations/42") => {
-            json!({"id":42,"app_id":17,"account":{"login":"org"},"repository_selection":"selected","permissions":if state.workflow_permission { installation_with_workflow_permissions() } else if state.actions_permission { installation_with_actions_permissions() } else if state.publication { write_permissions() } else { permissions() },"suspended_at":null})
+            json!({"id":42,"app_id":17,"account":{"login":"org"},"repository_selection":"selected","permissions":if state.issues_permission { installation_with_issues_permissions() } else if state.workflow_permission { installation_with_workflow_permissions() } else if state.actions_permission { installation_with_actions_permissions() } else if state.publication { write_permissions() } else { permissions() },"suspended_at":null})
         }
         ("POST", "/app/installations/42/access_tokens") => {
             assert_eq!(r.body["repositories"], json!(["app"]));
@@ -304,6 +307,8 @@ fn reply(r: &Request, state: &mut State) -> Reply {
                         && r.body["permissions"] == workflow_write_permissions())
                     || (state.actions_permission
                         && r.body["permissions"] == actions_read_permissions())
+                    || (state.issues_permission
+                        && r.body["permissions"] == observation_permissions())
             );
             state.issued += 1;
             return Reply::new(
@@ -552,6 +557,14 @@ pub fn workflow_write_permissions() -> Value {
 
 fn installation_with_workflow_permissions() -> Value {
     json!({"metadata":"read", "contents":"write", "pull_requests":"write", "checks":"read", "statuses":"read", "workflows":"write"})
+}
+
+pub fn observation_permissions() -> Value {
+    json!({"metadata":"read", "issues":"read", "pull_requests":"read"})
+}
+
+fn installation_with_issues_permissions() -> Value {
+    json!({"metadata":"read", "contents":"read", "pull_requests":"read", "checks":"read", "statuses":"read", "issues":"read"})
 }
 
 pub fn actions_read_permissions() -> Value {

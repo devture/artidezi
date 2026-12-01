@@ -725,3 +725,98 @@ fn forgejo_source_actions_without_checks_contract() {
         MergeRequestState::Merged
     );
 }
+
+/// Observation reads: issue and pull request listings, incremental by update time, comments and
+/// how authors appear. Forgejo marks no bots, so updater accounts must be configured.
+#[test]
+fn forgejo_observation_contract() {
+    let (Some(url), Some(token), Some(user)) = (
+        env("ARTIDEZI_FORGEJO_URL"),
+        env("ARTIDEZI_FORGEJO_TOKEN"),
+        env("ARTIDEZI_FORGEJO_USER"),
+    ) else {
+        eprintln!("skipping: ARTIDEZI_FORGEJO_* not set");
+        return;
+    };
+    let forge = ForgejoForge::new(&url, &token, &user);
+    assert!(forge.observation_support().threads);
+    let name = format!("artidezi-observe-{}", std::process::id());
+    let remote = forge.create_repository(&name, "main").unwrap();
+    let (maintainer, maintainer_token) = other_user("MAINTAINER");
+    let (renovate, renovate_token) = other_user("RENOVATE");
+    forge.add_collaborator(&remote, &maintainer).unwrap();
+    forge.add_collaborator(&remote, &renovate).unwrap();
+    let before = artidezi_contract::time::Timestamp::now()
+        - artidezi_contract::time::SignedDuration::from_secs(5);
+
+    let issue: serde_json::Value = serde_json::from_str(&api_as(
+        &url,
+        &maintainer_token,
+        "POST",
+        &format!("/repos/{remote}/issues"),
+        serde_json::json!({"title": "Crash on start", "body": "Steps…"}),
+    ))
+    .unwrap();
+    let number = issue["number"].as_u64().unwrap();
+    api_as(
+        &url,
+        &renovate_token,
+        "POST",
+        &format!("/repos/{remote}/issues"),
+        serde_json::json!({"title": "Dependency Dashboard", "body": "## Repository Problems\n"}),
+    );
+    api_as(
+        &url,
+        &token,
+        "POST",
+        &format!("/repos/{remote}/issues/{number}/comments"),
+        serde_json::json!({"body": "Thanks, looking."}),
+    );
+
+    let open = forge.list_threads(&remote, None).unwrap();
+    assert_eq!(open.len(), 2, "{open:?}");
+    let crash = open.iter().find(|t| t.number == number).unwrap();
+    assert_eq!(crash.author.login, maintainer);
+    assert!(!crash.pull_request && crash.open && crash.comments == 1);
+    let dashboard = open.iter().find(|t| t.number != number).unwrap();
+    assert_eq!(dashboard.body, "## Repository Problems\n");
+    // An ordinary account acting as an updater is not marked: configure it as automation.
+    assert!(!dashboard.author.bot);
+
+    let comments = forge.list_comments_since(&remote, before).unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(
+        (comments[0].number, comments[0].author.login.as_str()),
+        (number, user.as_str())
+    );
+    assert_eq!(
+        forge.list_thread_comments(&remote, number).unwrap(),
+        comments
+    );
+
+    // Closing moves the update time, so an incremental listing reports it.
+    let since = forge
+        .list_threads(&remote, Some(before))
+        .unwrap()
+        .iter()
+        .map(|t| t.updated_at)
+        .max()
+        .unwrap();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let status = agent
+        .patch(format!("{url}/api/v1/repos/{remote}/issues/{number}"))
+        .header("Authorization", &format!("token {token}"))
+        .send_json(serde_json::json!({"state": "closed"}))
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(status, 201);
+    let changed = forge.list_threads(&remote, Some(since)).unwrap();
+    let closed = changed.iter().find(|t| t.number == number).unwrap();
+    assert!(!closed.open && closed.closed_at.is_some());
+    assert_eq!(forge.list_threads(&remote, None).unwrap().len(), 1);
+}

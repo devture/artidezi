@@ -43,6 +43,9 @@ pub enum ForgeError {
     Git(#[from] artidezi_git::GitError),
     #[error("libgit2 error: {0}")]
     Git2(#[from] git2::Error),
+    /// The adapter or this forge cannot provide what was asked; retrying does not help.
+    #[error("{0}")]
+    Unsupported(String),
     #[error("{0}")]
     Other(String),
 }
@@ -231,6 +234,12 @@ pub struct MergeRequestReview {
     pub author_login: String,
     pub head_commit: CommitSha,
     pub body: String,
+    /// When the review was submitted, where the forge says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_at: Option<Timestamp>,
+    /// The forge itself marks the reviewer as a bot or system account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub author_bot: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -242,6 +251,77 @@ pub enum ReviewState {
     ChangesRequested,
     Dismissed,
     Other,
+}
+
+/// Someone acting on a forge. `bot` is set only from the forge's own mark (GitHub's `Bot` type,
+/// Gitea's `Bot` user type, or a system account such as Forgejo's Actions user); callers add
+/// configured automation accounts on top.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Actor {
+    pub login: String,
+    pub bot: bool,
+}
+
+/// An issue or pull request as a repository listing reports it, for attention observation.
+/// Titles and bodies are untrusted forge text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedThread {
+    pub number: u64,
+    pub pull_request: bool,
+    pub title: String,
+    pub body: String,
+    pub author: Actor,
+    pub open: bool,
+    pub merged: bool,
+    /// Pull requests only: a draft, or on Forgejo and Gitea a work-in-progress title prefix.
+    pub draft: bool,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub closed_at: Option<Timestamp>,
+    /// Conversation comments, not reviews.
+    pub comments: u64,
+}
+
+/// A conversation comment on an issue or pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedComment {
+    pub id: u64,
+    /// The issue or pull request it belongs to.
+    pub number: u64,
+    pub author: Actor,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// What an adapter can observe for attention. Providers differ, so each adapter declares it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObservationSupport {
+    /// Issue and pull request listings, incremental by update time, and conversation comments.
+    pub threads: bool,
+    /// Unchanged listings are answered from a cached copy through conditional requests.
+    pub conditional_requests: bool,
+}
+
+/// Whether a login names a system account rather than a person, by the conventions every
+/// provider shares: GitHub App accounts end in `[bot]`.
+pub fn bot_login_suffix(login: &str) -> bool {
+    login.to_ascii_lowercase().ends_with("[bot]")
+}
+
+/// A time for a `since` query parameter: UTC, whole seconds and a `Z`, so that no `+` needs
+/// escaping. Truncating only moves it earlier, and listings from it include their start.
+pub(crate) fn query_time(at: Timestamp) -> String {
+    at.as_jiff().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// The issue or pull request number at the end of an API or web URL.
+pub(crate) fn number_from_url(url: &str) -> Option<u64> {
+    url.trim_end_matches('/')
+        .rsplit('/')
+        .next()?
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
 }
 
 /// The exact open proposal a caller intends to close.
@@ -495,6 +575,38 @@ pub trait ForgeAdapter: Send + Sync {
         Ok(None)
     }
     fn create_tag(&self, remote: &str, name: &str, commit: &CommitSha) -> Result<()>;
+
+    /// What attention observation can read through this adapter.
+    fn observation_support(&self) -> ObservationSupport {
+        ObservationSupport::default()
+    }
+    /// Issues and pull requests updated at or after `since`, in every state; with no `since`,
+    /// every open one. The listing must be complete, or the call fails.
+    fn list_threads(
+        &self,
+        _remote: &str,
+        _since: Option<Timestamp>,
+    ) -> Result<Vec<ObservedThread>> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not observe issues".into(),
+        ))
+    }
+    /// Conversation comments of the repository updated at or after `since`, complete.
+    fn list_comments_since(
+        &self,
+        _remote: &str,
+        _since: Timestamp,
+    ) -> Result<Vec<ObservedComment>> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not observe comments".into(),
+        ))
+    }
+    /// Every conversation comment of one issue or pull request.
+    fn list_thread_comments(&self, _remote: &str, _number: u64) -> Result<Vec<ObservedComment>> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not observe comments".into(),
+        ))
+    }
 }
 
 #[cfg(test)]

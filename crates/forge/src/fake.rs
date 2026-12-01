@@ -34,6 +34,12 @@ struct State {
     lose_next_create_response: BTreeSet<String>,
     fail_next_branch_head: BTreeSet<String>,
     reviews: BTreeMap<(String, u64), Vec<MergeRequestReview>>,
+    /// Issues and pull requests that attention observation lists, keyed by (remote, number).
+    threads: BTreeMap<(String, u64), ObservedThread>,
+    comments: Vec<(String, ObservedComment)>,
+    /// Observation requests served, for tests that count forge load.
+    observation_requests: u64,
+    fail_next_observation: BTreeSet<String>,
 }
 
 /// Clones share the same in-memory state, so a test can keep a handle after boxing one for the
@@ -128,6 +134,64 @@ impl FakeForge {
             .insert(remote.to_owned());
     }
 
+    /// Puts an issue or pull request where observation lists it, replacing one with its number.
+    pub fn put_thread(&self, remote: &str, thread: ObservedThread) {
+        self.state
+            .lock()
+            .unwrap()
+            .threads
+            .insert((remote.to_owned(), thread.number), thread);
+    }
+
+    /// Adds a conversation comment and moves its thread's update time, as forges do.
+    pub fn add_comment(&self, remote: &str, comment: ObservedComment) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(thread) = state.threads.get_mut(&(remote.to_owned(), comment.number)) {
+            thread.comments += 1;
+            thread.updated_at = thread.updated_at.max(comment.updated_at);
+        }
+        state.comments.push((remote.to_owned(), comment));
+    }
+
+    /// Adds a review of a pull request and moves its update time.
+    pub fn add_review(&self, remote: &str, number: u64, review: MergeRequestReview) {
+        let mut state = self.state.lock().unwrap();
+        if let (Some(thread), Some(at)) = (
+            state.threads.get_mut(&(remote.to_owned(), number)),
+            review.submitted_at,
+        ) {
+            thread.updated_at = thread.updated_at.max(at);
+        }
+        state
+            .reviews
+            .entry((remote.to_owned(), number))
+            .or_default()
+            .push(review);
+    }
+
+    /// Observation listings and reads served so far.
+    pub fn observation_requests(&self) -> u64 {
+        self.state.lock().unwrap().observation_requests
+    }
+
+    /// Fails the next observation request for `remote` with a temporary error.
+    pub fn fail_next_observation(&self, remote: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .fail_next_observation
+            .insert(remote.to_owned());
+    }
+
+    fn observe(&self, remote: &str) -> Result<std::sync::MutexGuard<'_, State>> {
+        let mut state = self.state.lock().unwrap();
+        state.observation_requests += 1;
+        if state.fail_next_observation.remove(remote) {
+            return Err(ForgeError::Temporary("fake observation outage".into()));
+        }
+        Ok(state)
+    }
+
     /// Simulates a human or another bot opening a merge request (for example Renovate).
     pub fn open_merge_request_as(
         &self,
@@ -206,6 +270,45 @@ impl FakeForge {
 }
 
 impl ForgeAdapter for FakeForge {
+    fn observation_support(&self) -> ObservationSupport {
+        ObservationSupport {
+            threads: true,
+            conditional_requests: false,
+        }
+    }
+    fn list_threads(&self, remote: &str, since: Option<Timestamp>) -> Result<Vec<ObservedThread>> {
+        let state = self.observe(remote)?;
+        Ok(state
+            .threads
+            .iter()
+            .filter(|((r, _), thread)| {
+                r == remote
+                    && match since {
+                        Some(since) => thread.updated_at >= since,
+                        None => thread.open,
+                    }
+            })
+            .map(|(_, thread)| thread.clone())
+            .collect())
+    }
+    fn list_comments_since(&self, remote: &str, since: Timestamp) -> Result<Vec<ObservedComment>> {
+        let state = self.observe(remote)?;
+        Ok(state
+            .comments
+            .iter()
+            .filter(|(r, comment)| r == remote && comment.updated_at >= since)
+            .map(|(_, comment)| comment.clone())
+            .collect())
+    }
+    fn list_thread_comments(&self, remote: &str, number: u64) -> Result<Vec<ObservedComment>> {
+        let state = self.observe(remote)?;
+        Ok(state
+            .comments
+            .iter()
+            .filter(|(r, comment)| r == remote && comment.number == number)
+            .map(|(_, comment)| comment.clone())
+            .collect())
+    }
     fn protected_paths(&self) -> &'static [&'static str] {
         &[".github/workflows"]
     }
@@ -255,6 +358,8 @@ impl ForgeAdapter for FakeForge {
             author_login: "artidezi[bot]".into(),
             head_commit: head.clone(),
             body: body.into(),
+            submitted_at: None,
+            author_bot: true,
         };
         reviews.push(review.clone());
         Ok(review)
@@ -341,6 +446,38 @@ impl ForgeAdapter for FakeForge {
     }
 
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
+        // A pull request a test only put where observation lists it targets `main`.
+        {
+            let state = self.state.lock().unwrap();
+            if !state
+                .merge_requests
+                .contains_key(&(remote.to_owned(), number))
+                && let Some(thread) = state
+                    .threads
+                    .get(&(remote.to_owned(), number))
+                    .filter(|thread| thread.pull_request)
+            {
+                return Ok(MergeRequestInfo {
+                    number,
+                    url: format!("http://fake.invalid/{remote}/pulls/{number}"),
+                    title: thread.title.clone(),
+                    body: thread.body.clone(),
+                    author_login: thread.author.login.clone(),
+                    source_branch: format!("observed/{number}"),
+                    target_branch: "main".into(),
+                    head_commit: CommitSha("0".repeat(40)),
+                    merge_commit: None,
+                    state: if thread.open {
+                        MergeRequestState::Open
+                    } else {
+                        MergeRequestState::Closed
+                    },
+                    draft: thread.draft,
+                    checks: ChecksState::Absent,
+                    check_results: Some(Vec::new()),
+                });
+            }
+        }
         let repo = self.open(remote)?;
         let mut state = self.state.lock().unwrap();
         let snapshot_checks = State {
