@@ -304,7 +304,9 @@ A forge may set `web_base_url` when its browser-facing root differs from `api_ba
 PR links use that root; it does not change controller API or Git access. Omit it to use the API root.
 Forge API requests verify HTTPS certificates against the system's trust store, like the worker's
 connection to the orchestrator and `artidezi task`, so a forge behind a private certificate authority
-works once that authority is installed in the store (in a container, the image's).
+works once that authority is installed in the store (in a container, the image's). The published
+image includes the `ca-certificates` package; an image of your own that runs the orchestrator or
+`artidezi task` needs it too, or HTTPS requests to forges fail.
 
 The server reads configuration and credentials at startup; there is no hot reload or configuration
 editor in the UI. Validate a changed file before restarting. Model settings are harness-specific;
