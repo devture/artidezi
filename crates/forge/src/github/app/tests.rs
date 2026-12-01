@@ -1095,3 +1095,28 @@ fn observation_needs_issues_read_and_lists_conditionally() {
         "observation tokens are narrow"
     );
 }
+
+#[test]
+fn observation_reads_a_pull_request_target_without_its_checks() {
+    let fixture = fixture();
+    let forge = fixture.forge();
+    fixture.state.lock().unwrap().issues_permission = true;
+    assert_eq!(forge.pull_request_target("org/app", 33).unwrap(), "main");
+    let state = fixture.state.lock().unwrap();
+    let reads: Vec<&str> = state
+        .requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.starts_with("/repos/"))
+        .map(|r| r.path.as_str())
+        .collect();
+    // The repository identity check every read makes, and the pull request once.
+    assert_eq!(reads, vec!["/repos/org/app", "/repos/org/app/pulls/33"]);
+    assert!(
+        state
+            .requests
+            .iter()
+            .filter(|r| r.method == "POST")
+            .all(|r| r.body["permissions"] == crate::github::fixture::observation_permissions()),
+        "read with the observation token"
+    );
+}

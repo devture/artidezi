@@ -916,6 +916,17 @@ impl ForgeAdapter for ForgejoForge {
             .collect()
     }
 
+    fn pull_request_target(&self, remote: &str, number: u64) -> Result<String> {
+        let (owner, repo) = Self::split(remote)?;
+        let pull: PullResponse = self.get_json(&format!("/repos/{owner}/{repo}/pulls/{number}"))?;
+        if pull.number != number || pull.base.name.is_empty() {
+            return Err(ForgeError::Other(
+                "forge returned another or an incomplete pull request".into(),
+            ));
+        }
+        Ok(pull.base.name)
+    }
+
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
         let (owner, repo) = Self::split(remote)?;
         let pull: PullResponse = self.get_json(&format!("/repos/{owner}/{repo}/pulls/{number}"))?;

@@ -607,6 +607,13 @@ pub trait ForgeAdapter: Send + Sync {
             "this forge adapter does not observe comments".into(),
         ))
     }
+    /// The branch a pull request targets, read with the observation credentials from the pull
+    /// request alone: unlike `get_merge_request`, no checks or other details.
+    fn pull_request_target(&self, _remote: &str, _number: u64) -> Result<String> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not observe pull requests".into(),
+        ))
+    }
 }
 
 #[cfg(test)]

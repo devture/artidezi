@@ -56,6 +56,10 @@ fn api_as(url: &str, token: &str, method: &str, path: &str, body: serde_json::Va
             .put(&uri)
             .header("Authorization", &auth)
             .send_json(body),
+        "PATCH" => agent
+            .patch(&uri)
+            .header("Authorization", &auth)
+            .send_json(body),
         _ => unreachable!(),
     }
     .unwrap();
@@ -819,4 +823,43 @@ fn forgejo_observation_contract() {
     let closed = changed.iter().find(|t| t.number == number).unwrap();
     assert!(!closed.open && closed.closed_at.is_some());
     assert_eq!(forge.list_threads(&remote, None).unwrap().len(), 1);
+
+    // A pull request's target branch, read on its own, follows a retarget.
+    api_as(
+        &url,
+        &token,
+        "POST",
+        &format!("/repos/{remote}/contents/lib.txt"),
+        serde_json::json!({"content": "Mi4wCg==", "message": "Update lib",
+            "branch": "main", "new_branch": "renovate/lib"}),
+    );
+    api_as(
+        &url,
+        &token,
+        "POST",
+        &format!("/repos/{remote}/branches"),
+        serde_json::json!({"new_branch_name": "release-1", "old_branch_name": "main"}),
+    );
+    let pull: serde_json::Value = serde_json::from_str(&api_as(
+        &url,
+        &renovate_token,
+        "POST",
+        &format!("/repos/{remote}/pulls"),
+        serde_json::json!({"title": "Update lib", "head": "renovate/lib", "base": "main"}),
+    ))
+    .unwrap();
+    let pull = pull["number"].as_u64().unwrap();
+    assert_eq!(forge.pull_request_target(&remote, pull).unwrap(), "main");
+    api_as(
+        &url,
+        &renovate_token,
+        "PATCH",
+        &format!("/repos/{remote}/pulls/{pull}"),
+        serde_json::json!({"base": "release-1"}),
+    );
+    assert_eq!(
+        forge.pull_request_target(&remote, pull).unwrap(),
+        "release-1"
+    );
+    assert!(forge.pull_request_target(&remote, number).is_err());
 }

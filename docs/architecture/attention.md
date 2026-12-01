@@ -190,7 +190,8 @@ read at a spread offset, and at most four repositories are read per tick. A pass
 5. **Target branches** of up to five open bot pull requests per pass whose update time changed
    since their target was last read, since an update may have retargeted them. Discovery shares
    its complete open pull request listing, which counts as such a read; while automatic work is
-   paused discovery stops, and observation reads them itself.
+   paused discovery stops, and observation reads them itself: the pull request alone
+   (`pull_request_target`), without the checks and details a full read includes.
 6. **Renovate health**, derived from the stored threads without a request, every six hours by
    default, on complete listings and when a Renovate issue changed.
 
@@ -298,10 +299,11 @@ Forge webhooks could later replace part of the polling.
 ### What the implementation costs
 
 A quiet pass makes two requests per repository, every ten minutes by default: the issue listing and
-the comment listing. Changes add one review listing per changed open pull request and one read per
-changed bot pull request that discovery has not listed since, enrollment adds one comment read per
-older thread with comments, and the daily complete listing reads every open thread in pages. Renovate health needs no request of its own. Each adapter declares its support
-(`ObservationSupport`):
+the comment listing. Changes add one review listing per changed open pull request and one read of
+the pull request alone per changed bot pull request that discovery has not listed since, enrollment
+adds one comment read per older thread with comments, and the daily complete listing reads every
+open thread in pages. Renovate health needs no request of its own. Each adapter declares its
+support (`ObservationSupport`):
 
 | | Forgejo and Gitea | GitHub App |
 | --- | --- | --- |
@@ -311,6 +313,7 @@ older thread with comments, and the daily complete listing reads every open thre
 | Bots | Gitea's `Bot` user type and negative IDs; Forgejo marks none | The `Bot` user type |
 | Drafts | Work-in-progress title prefix | The draft flag |
 | Limit per listing | 2,000 entries | 2,000 entries |
+| Target branch | `/pulls/{number}` | `/pulls/{number}` with the observation token, conditionally |
 
 The [fake adapter](../../crates/forge/src/fake.rs) supports observation for tests; other adapters
 report it unsupported.

@@ -158,8 +158,9 @@ fn observation_enrolls_quietly_then_reports_people_while_paused_and_forgets_unwa
     let enrolled = t0 + SignedDuration::from_secs(120);
     observe(&mut w, enrolled);
     let enrollment_requests = w.forge.observation_requests();
-    // The open listing, the comments since enrollment and one thread's earlier comments.
-    assert_eq!(enrollment_requests, 3);
+    // The open listing, the comments since enrollment, one thread's earlier comments and the
+    // target branches of the three bot pull requests.
+    assert_eq!(enrollment_requests, 6);
     assert_eq!(
         items(&mut w, enrolled),
         vec![
@@ -659,4 +660,37 @@ fn a_thread_that_cannot_be_read_does_not_hold_up_the_others() {
     let errors = w.orchestrator.observe_repositories_at(fourth).unwrap();
     assert_eq!(errors.len(), 4, "{errors:?}");
     assert_eq!(items(&mut w, fourth), vec![people(2, "backlog")]);
+}
+
+#[test]
+fn changed_bot_pull_requests_have_only_their_target_read() {
+    let mut w = World::new();
+    watch(&mut w);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(DAY);
+    for number in 1..=5 {
+        w.forge
+            .put_thread("org/role", pull(number, "renovate[bot]", past));
+    }
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+
+    // All five change, and two of them now target another branch.
+    let changed = enrolled + SignedDuration::from_secs(60);
+    for number in 1..=5 {
+        let branch = if number <= 2 { "release-1" } else { "main" };
+        w.forge.retarget_thread("org/role", number, branch, changed);
+    }
+    let requests = w.forge.observation_requests();
+    let full_reads = w.forge.merge_request_reads();
+    let pass = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, pass);
+    // The issue and comment listings, and one read of each pull request: no checks.
+    assert_eq!(w.forge.observation_requests(), requests + 2 + 5);
+    assert_eq!(w.forge.merge_request_reads(), full_reads);
+    assert_eq!(
+        items(&mut w, pass),
+        vec![people(1, "uncovered_bot"), people(2, "uncovered_bot")]
+    );
 }

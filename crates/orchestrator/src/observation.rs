@@ -1050,10 +1050,10 @@ impl Orchestrator {
             .take(TARGETS_PER_PASS)
             .collect();
         for number in targets {
-            match forge.get_merge_request(&remote, number) {
-                Ok(pull) => {
+            match forge.pull_request_target(&remote, number) {
+                Ok(target) => {
                     let mut thread = pass.threads[&number].clone();
-                    thread.target_branch = Some(pull.target_branch);
+                    thread.target_branch = Some(target);
                     thread.target_read_at = Some(thread.updated_at);
                     thread.read_failures.remove(READ_TARGET);
                     pass.put(thread);

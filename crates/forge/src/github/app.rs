@@ -740,6 +740,23 @@ impl ForgeAdapter for GithubForge {
             super::all_comments(reader, &path, Some(number))
         })
     }
+    fn pull_request_target(&self, remote: &str, number: u64) -> Result<String> {
+        if number == 0 {
+            return Err(invalid("pull request number must be positive"));
+        }
+        #[derive(Deserialize)]
+        struct Target {
+            number: u64,
+            head: PullRef,
+            base: PullRef,
+        }
+        // One read of the pull request with the observation token: its checks do not matter.
+        self.read_as(remote, TokenScope::Observation, |reader| {
+            let pull: Target = reader.get(&format!("/repos/{remote}/pulls/{number}"))?;
+            validate_pull_identity(pull.number, &pull.head, &pull.base, remote, number)?;
+            Ok(pull.base.name)
+        })
+    }
     fn list_open_merge_request_summaries(
         &self,
         remote: &str,

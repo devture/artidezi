@@ -39,6 +39,8 @@ struct State {
     comments: Vec<(String, ObservedComment)>,
     /// Observation requests served, for tests that count forge load.
     observation_requests: u64,
+    /// Full merge request reads, which on real forges also read checks.
+    merge_request_reads: u64,
     fail_next_observation: BTreeSet<String>,
     fail_next_reviews: BTreeSet<String>,
     /// Target branches of pull requests only put where observation lists them; `main` otherwise.
@@ -177,6 +179,11 @@ impl FakeForge {
     /// Observation listings and reads served so far.
     pub fn observation_requests(&self) -> u64 {
         self.state.lock().unwrap().observation_requests
+    }
+
+    /// Full merge request reads served so far.
+    pub fn merge_request_reads(&self) -> u64 {
+        self.state.lock().unwrap().merge_request_reads
     }
 
     /// Fails the next observation request for `remote` with a temporary error.
@@ -493,10 +500,36 @@ impl ForgeAdapter for FakeForge {
         Ok(())
     }
 
+    fn pull_request_target(&self, remote: &str, number: u64) -> Result<String> {
+        let state = self.observe(remote)?;
+        Self::unreadable(&state, remote, number)?;
+        let key = (remote.to_owned(), number);
+        if let Some(stored) = state.merge_requests.get(&key) {
+            return Ok(stored.info.target_branch.clone());
+        }
+        if !state
+            .threads
+            .get(&key)
+            .is_some_and(|thread| thread.pull_request)
+        {
+            return Err(ForgeError::NotFound {
+                entity: "pull request",
+                id: number.to_string(),
+            });
+        }
+        // A pull request a test only put where observation lists it targets `main`.
+        Ok(state
+            .observed_targets
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| "main".into()))
+    }
+
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
         // A pull request a test only put where observation lists it targets `main`.
         {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.merge_request_reads += 1;
             if !state
                 .merge_requests
                 .contains_key(&(remote.to_owned(), number))
@@ -505,7 +538,6 @@ impl ForgeAdapter for FakeForge {
                     .get(&(remote.to_owned(), number))
                     .filter(|thread| thread.pull_request)
             {
-                Self::unreadable(&state, remote, number)?;
                 return Ok(MergeRequestInfo {
                     number,
                     url: format!("http://fake.invalid/{remote}/pulls/{number}"),
