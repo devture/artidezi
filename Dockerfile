@@ -44,7 +44,7 @@ CMD ["serve", "--config", "/etc/artidezi/artidezi.yaml", "--secrets-dir", "/etc/
 # real-model local modes.
 FROM runtime AS development
 USER root
-COPY --from=docker.io/node:26.13.1-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc /usr/local/ /usr/local/
+COPY --from=docker.io/node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 /usr/local/ /usr/local/
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libatomic1 python3 wget \
  && rm -rf /var/lib/apt/lists/* \
