@@ -462,6 +462,17 @@ impl Forge {
         }
     }
 
+    /// The browser page of an issue or pull request of `remote`. GitHub shows pull requests under
+    /// `/pull/`, Forgejo and Gitea under `/pulls/`; issues are under `/issues/` on all of them.
+    pub fn thread_web_url(&self, remote: &str, number: u64, pull_request: bool) -> String {
+        let path = match (pull_request, self.provider) {
+            (false, _) => "issues",
+            (true, ForgeProvider::Github) => "pull",
+            (true, ForgeProvider::Forgejo | ForgeProvider::Fake) => "pulls",
+        };
+        format!("{}/{remote}/{path}/{number}", self.web_root())
+    }
+
     /// Whether `login` is ArtiDezi itself or a configured automation account.
     pub fn automation_login(&self, login: &str) -> bool {
         login.eq_ignore_ascii_case(&self.bot_login)

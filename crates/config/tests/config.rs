@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use artidezi_config::model::DeliveryMode;
+use artidezi_config::model::{DeliveryMode, ForgeProvider};
 use artidezi_config::resolve::{ResolveError, TaskSelection};
 use artidezi_config::{LoadError, parse};
 use artidezi_contract::common::Outcome;
@@ -1337,6 +1337,32 @@ fn forges_know_their_web_root_and_automation_accounts() {
     assert!(!forge.automation_login("ann"));
     forge.web_base_url = Some("https://code.example.org/".into());
     assert_eq!(forge.web_root(), "https://code.example.org");
+}
+
+#[test]
+fn forges_link_issues_and_pull_requests_by_their_own_web_paths() {
+    let mut config = parse(VALID).unwrap();
+    let forge = config.forges.values_mut().next().unwrap();
+    forge.web_base_url = Some("https://code.example.org/".into());
+    forge.provider = ForgeProvider::Forgejo;
+    assert_eq!(
+        forge.thread_web_url("org/app", 7, true),
+        "https://code.example.org/org/app/pulls/7"
+    );
+    assert_eq!(
+        forge.thread_web_url("org/app", 8, false),
+        "https://code.example.org/org/app/issues/8"
+    );
+    forge.provider = ForgeProvider::Github;
+    forge.web_base_url = None;
+    assert_eq!(
+        forge.thread_web_url("org/app", 7, true),
+        "https://github.com/org/app/pull/7"
+    );
+    assert_eq!(
+        forge.thread_web_url("org/app", 8, false),
+        "https://github.com/org/app/issues/8"
+    );
 }
 
 #[test]

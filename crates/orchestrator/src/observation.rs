@@ -981,11 +981,6 @@ impl Orchestrator {
                         let Some(found) = classify_thread(thread, &ctx) else {
                             continue;
                         };
-                        let kind = if thread.pull_request {
-                            "pulls"
-                        } else {
-                            "issues"
-                        };
                         items.push((
                             format!(
                                 "people:{}/{}#{}",
@@ -996,10 +991,13 @@ impl Orchestrator {
                             AttentionDetails {
                                 label: format!("{remote_path} #{}", thread.number),
                                 untrusted_title: thread.title.clone(),
-                                forge_url: Some(format!(
-                                    "{web}/{remote_path}/{kind}/{}",
-                                    thread.number
-                                )),
+                                forge_url: forge.map(|forge| {
+                                    forge.thread_web_url(
+                                        &remote_path,
+                                        thread.number,
+                                        thread.pull_request,
+                                    )
+                                }),
                                 ..AttentionDetails::default()
                             },
                         ));
