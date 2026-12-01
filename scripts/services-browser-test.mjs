@@ -117,13 +117,13 @@ try {
     assert(await evaluate("document.querySelector('.app-nav .nav-link').getAttribute('href') === '/attention'"), 'Attention is the first navigation entry');
     assert(await evaluate("!!document.querySelector('.attention-summary a[href=\"/workers\"]')"), 'The summary links to the Workers page');
     const tabs = await evaluate("[...document.querySelectorAll('.attention-board .filter-tab')].map(tab => new URL(tab.href).search)");
-    assert.deepEqual(tabs, ['?tab=decision', '?tab=stuck', '?tab=system', '?tab=snoozed'], 'Administrators see every tab');
-    for (const tab of ['decision', 'stuck', 'system', 'snoozed']) {
+    assert.deepEqual(tabs, ['?tab=decision', '?tab=people', '?tab=stuck', '?tab=system', '?tab=snoozed'], 'Administrators see every tab');
+    for (const tab of ['decision', 'people', 'stuck', 'system', 'snoozed']) {
       await go(`/attention?tab=${tab}`);
       assert(await evaluate(`document.querySelector('.filter-tab.active').href.endsWith('tab=${tab}') && (!!document.querySelector('.attention-row') || !!document.querySelector('.attention-board .empty-state'))`), `${tab} shows items or an empty state`);
       await screenshot(`attention-${tab}-${size}`);
     }
-    for (const tab of ['decision', 'stuck', 'system']) {
+    for (const tab of ['decision', 'people', 'stuck', 'system']) {
       await go(`/attention?tab=${tab}`);
       if (!await evaluate("!!document.querySelector('.snooze-menu')")) continue;
       assert(await evaluate("document.querySelector('.snooze-main').textContent.trim() === 'Snooze 7 days' && getComputedStyle(document.querySelector('.snooze-main')).backgroundColor === 'rgb(238, 245, 241)'"), 'The main snooze part uses the soft accent');

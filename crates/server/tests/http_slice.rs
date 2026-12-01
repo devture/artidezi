@@ -3532,7 +3532,7 @@ async fn account_notifications_offer_weekly_immediate_digests_and_reminders() {
     assert!(page.contains(r#"<input type="radio" name="cadence" value="weekly">"#));
     assert!(page.contains(r#"<input type="radio" name="cadence" value="immediate">"#));
     assert!(page.contains("As soon as something new appears"));
-    assert!(page.contains("Meant for “Needs a decision” and “System”"));
+    assert!(page.contains("Meant for “Needs a decision”, “From people” and “System”"));
     assert!(page.contains(r#"<option value="1" selected>Mondays</option>"#));
     assert!(page.contains(r#"name="weekly_time" value="09:00""#));
     assert!(page.contains(r#"<option value="off" selected>Off</option>"#));
