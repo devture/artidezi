@@ -178,6 +178,23 @@ impl FakeForge {
             .push(review);
     }
 
+    /// Dismisses a review, as a maintainer can, and moves its pull request's update time to `at`.
+    pub fn dismiss_review(&self, remote: &str, number: u64, id: u64, at: Timestamp) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(thread) = state.threads.get_mut(&(remote.to_owned(), number)) {
+            thread.updated_at = thread.updated_at.max(at);
+        }
+        for review in state
+            .reviews
+            .get_mut(&(remote.to_owned(), number))
+            .into_iter()
+            .flatten()
+            .filter(|review| review.id == id)
+        {
+            review.state = ReviewState::Dismissed;
+        }
+    }
+
     /// Observation listings and reads served so far.
     pub fn observation_requests(&self) -> u64 {
         self.state.lock().unwrap().observation_requests

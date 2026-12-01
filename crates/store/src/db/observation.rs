@@ -184,7 +184,7 @@ mod tests {
             reopened_at: None,
             ready_at: None,
             activity: vec![],
-            folded: None,
+            replies_overflow: false,
             reviews_read_at: None,
             reviews_due: false,
             missing_from_full: 0,
@@ -280,60 +280,50 @@ mod tests {
     }
 
     #[test]
-    fn threads_keep_every_reply_once_until_it_is_known_complete() {
+    fn threads_keep_every_reply_once() {
         let mut thread = thread(1, true, 0);
         // Replies by turns, read newest first in one listing: all kept, in time order.
-        thread.record_all((0..30).map(|n| {
+        thread.record_all((0..300).map(|n| {
             let login = if n % 2 == 0 { "bob" } else { "ann" };
-            reply(n, login, 100 - n as i64)
+            reply(n, login, 1_000 - n as i64)
         }));
-        assert_eq!(thread.activity.len(), 30);
+        assert_eq!(thread.activity.len(), 300);
         assert!(thread.activity.windows(2).all(|w| w[0].at <= w[1].at));
-        // Nothing is folded before every comment up to it is known.
-        thread.compact(None);
-        assert_eq!(thread.activity.len(), 30);
-        thread.history_known = false;
-        thread.compact(Some(at(1_000)));
-        assert_eq!(thread.activity.len(), 30);
-        // Known up to 80: only replies before then are folded, beyond the kept ones.
-        thread.history_known = true;
-        thread.compact(Some(at(80)));
-        assert_eq!(thread.activity.len(), 21);
-        assert_eq!(thread.activity[0].at, at(80));
-        thread.compact(Some(at(1_000)));
-        assert_eq!(thread.activity.len(), StoredThread::ACTIVITY_LIMIT);
-        assert_eq!(thread.folded.as_ref().unwrap().through, at(80));
-        // Folded ones read again change nothing.
+        // Read again, they change nothing.
         let before = thread.clone();
-        thread.record(reply(25, "ann", 75));
+        thread.record_all((0..300).rev().map(|n| {
+            let login = if n % 2 == 0 { "bob" } else { "ann" };
+            reply(n, login, 1_000 - n as i64)
+        }));
         assert_eq!(thread, before);
         let stored: StoredThread =
             serde_json::from_str(&serde_json::to_string(&thread).unwrap()).unwrap();
         assert_eq!(stored, thread);
         // An edited comment replaces its earlier copy; a review with the same ID is another reply.
-        thread.record(reply(0, "bob", 100));
+        thread.record(reply(0, "bob", 1_001));
         thread.record(ThreadActivity {
             review: true,
             changes_requested: true,
-            ..reply(0, "ann", 101)
+            ..reply(0, "ann", 1_002)
         });
         assert_eq!(thread.activity.iter().filter(|a| a.id == 0).count(), 2);
+        assert_eq!(thread.activity.len(), 301);
     }
 
     #[test]
-    fn pull_requests_fold_only_replies_before_their_last_review_read() {
+    fn threads_with_more_replies_than_kept_drop_them() {
         let mut thread = thread(1, true, 0);
         thread.pull_request = true;
-        thread.record_all((0..30).map(|n| reply(n, "ann", 100 + n as i64)));
-        // Comments are complete, reviews were never read: a review may still come before them.
-        thread.compact(Some(at(1_000)));
-        assert_eq!(thread.activity.len(), 30);
-        thread.reviews_read_at = Some(at(105));
-        thread.compact(Some(at(1_000)));
-        assert_eq!(thread.activity[0].at, at(105));
-        // A thread read too often unsuccessfully still keeps a bounded number.
-        thread.record_all((100..400).map(|n| reply(n, "bob", 200 + n as i64)));
-        thread.compact(Some(at(1_000)));
-        assert_eq!(thread.activity.len(), StoredThread::ACTIVITY_HARD_LIMIT);
+        thread.record_all((0..StoredThread::REPLY_LIMIT as u64).map(|n| reply(n, "ann", n as i64)));
+        assert!(!thread.replies_overflow);
+        thread.replace_reviews([ThreadActivity {
+            review: true,
+            ..reply(1, "bob", 5)
+        }]);
+        assert!(thread.replies_overflow);
+        assert!(thread.activity.is_empty());
+        let stored: StoredThread =
+            serde_json::from_str(&serde_json::to_string(&thread).unwrap()).unwrap();
+        assert_eq!(stored, thread);
     }
 }

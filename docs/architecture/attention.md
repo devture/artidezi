@@ -182,12 +182,14 @@ read at a spread offset, and at most four repositories are read per tick. A pass
    that thread's whole conversation is read before it gives an item.
 3. **Backfill**: every comment of up to ten threads per pass that were open at enrollment and had
    comments, including bots' pull requests but not bots' issues, and of threads with unlisted
-   comments, which come first. Until a thread's history (and,
+   comments, which come first. The read replaces the thread's comments, so a deleted one goes. Until a thread's history (and,
    for a pull request open at enrollment, its reviews) is read, it gives no item, and the
    `comments` signal is `catching_up`.
 4. **Reviews** of up to 20 open, non-draft pull requests whose update time changed since their
-   reviews were last read, newest first. A complete listing marks them all for reading again,
-   after the changed ones; what was read before stays evidence until then, so their items stay.
+   reviews were last read, newest first. A review listing reports every review, so it replaces
+   the pull request's reviews: one dismissed or deleted since no longer counts. A complete listing
+   marks them all for reading again, after the changed ones; what was read before stays evidence
+   until then, so their items stay.
    While reads remain, the `reviews` signal is `catching_up`.
 5. **Target branches** of up to five open bot pull requests per pass whose update time changed
    since their target was last read, since an update may have retargeted them. Discovery shares
@@ -204,7 +206,7 @@ watermark then stays, so observing people again reads the comments made meanwhil
 The inventory ([migration](../../crates/store/src/migrations/0021_attention_observation.sql)) keeps
 each repository's schedule, watermarks, enrollment time and Renovate health
 (`observed_repositories`), each thread's state, author, draft flag, target branch, reopen and
-ready-for-review times and its replies from accounts the forge does not mark as bots
+ready-for-review times and every reply from accounts the forge does not mark as bots
 (`observed_threads`, closed ones for 30 days so a reopening is recognized), and the freshness of
 each signal (`observation_signals`: `threads`, `comments`, `reviews` and `renovate`, each with its
 enrollment, last attempt, last success, status and a trusted detail). A failed read keeps the
@@ -217,26 +219,25 @@ signal's detail names it. Rejected credentials, rate limits and backoffs stop th
 until the next pass; so does a forge that cannot be reached, which also counts against the thread
 it was reading. Observation never writes to a forge and never creates, changes or releases work.
 
-Every reply is kept per thread (`activity`), in time order, until it can be folded without
-changing classification. Comments and reviews arrive in separate streams: comments from the
+Every reply is kept per thread (`activity`), in time order, as author, time, ID, and for reviews
+whether it requested changes. Comments and reviews arrive in separate streams, comments from the
 repository's comment listing and the backfill, reviews from per-pull-request review listings that
-may run passes later. A thread's replies are therefore complete only up to the earlier of two
-points: its comment watermark once its history is known, and for a pull request the update time
-at which its reviews were last read (`StoredThread::complete_before`). At the end of each pass,
-while a thread keeps more than 20 replies, the oldest ones before that point are folded, in order,
-into the state classification needs (`folded`): who replied last, the request waiting for someone
-else on a bot's pull request, and on a person's thread the latest answer and the author's first
-reply since.
+may run passes later, and listings repeat replies. Classification computes the reply state from the
+whole list at every projection: who replied last, the request waiting for someone else on a bot's
+pull request, and on a person's thread the latest answer and the author's first reply since.
 
-The invariant: every folded reply came before the point where both streams were complete when it
-was folded. So nothing can arrive between folded replies later, a reply arriving no later than the
-newest folded one is one read again (review listings repeat every review), and the folded state
-continued by the kept replies equals the state of the whole history. A property test delivers the
-two streams separately, out of order and with repeats, and compares classification with the whole
-history. Two exceptions remain: a reopening or readiness recorded at a time before the newest
-folded reply, and a thread with more than 200 kept replies, such as one whose reviews cannot be
-read, whose oldest replies are folded even if earlier ones may still arrive; those are then not
-counted.
+The invariant: `activity` holds exactly the replies recorded, each once, less those a complete
+listing of their stream no longer reports; nothing is summarized. So classification does not
+depend on the order or the passes in which the streams arrived, or on when a reopening or
+readiness became known. A property test delivers the two streams separately, out of order, with
+repeats and dismissals, and learns a reopening at a random point, then compares the stored replies
+and classification with the whole history.
+
+A thread with more than 500 recorded replies (`StoredThread::REPLY_LIMIT`) drops them and is marked
+`replies_overflow`: it gives no item rather than one derived from part of its history, records
+nothing more, and the `comments` signal's detail names it. This lasts until the thread is
+forgotten. Such open conversations are rare, and a mark is easier to
+trust than a summary.
 
 ### People and bots
 

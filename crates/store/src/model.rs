@@ -972,11 +972,11 @@ pub struct RenovateHealth {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadActivity {
     pub id: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review: bool,
     pub at: Timestamp,
     pub login: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changes_requested: bool,
 }
 
@@ -1018,13 +1018,15 @@ pub struct StoredThread {
     pub reopened_at: Option<Timestamp>,
     #[serde(default)]
     pub ready_at: Option<Timestamp>,
-    /// Replies from accounts the forge does not mark as bots, in [`ThreadActivity::order`]: every
-    /// reply not folded into `folded`. See [`StoredThread::compact`].
+    /// Every reply recorded from accounts the forge does not mark as bots, in
+    /// [`ThreadActivity::order`]. Nothing is summarized or dropped: see
+    /// [`StoredThread::record_all`].
     #[serde(default)]
     pub activity: Vec<ThreadActivity>,
-    /// The replies before `activity`, folded in order into what classification needs of them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folded: Option<FoldedReplies>,
+    /// More than [`StoredThread::REPLY_LIMIT`] replies were recorded: `activity` was dropped and
+    /// the thread gives no item while it is kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replies_overflow: bool,
     /// Pull requests: the update time at which their reviews were last read.
     #[serde(default)]
     pub reviews_read_at: Option<Timestamp>,
@@ -1062,14 +1064,12 @@ impl StoredThread {
             .is_none_or(|failure| failure.retry_at <= now)
     }
 
-    /// Replies kept before older ones are folded, once they can be.
-    pub const ACTIVITY_LIMIT: usize = 20;
-    /// Replies kept at most. Beyond this the oldest are folded even if replies before them may
-    /// still arrive; see [`StoredThread::compact`].
-    pub const ACTIVITY_HARD_LIMIT: usize = 200;
+    /// Replies kept per thread at most. A thread with more gives no item; see
+    /// [`StoredThread::record_all`].
+    pub const REPLY_LIMIT: usize = 500;
 
     /// Where the replies that classification considers begin: the latest of opening, reopening
-    /// and leaving draft. Replies before it are over. It only ever moves later.
+    /// and leaving draft. Replies before it are over.
     pub fn boundary(&self) -> Timestamp {
         self.created_at
             .max(self.reopened_at.unwrap_or(self.created_at))
@@ -1081,18 +1081,23 @@ impl StoredThread {
         self.record_all([activity]);
     }
 
-    /// Adds or updates replies read together, in any order, keeping them in time order. A reply
-    /// no newer than the newest folded one was folded already (see [`StoredThread::compact`]):
-    /// listings repeat old replies, review listings all of them. Nothing is folded here.
+    /// Adds or updates replies read together, in any order. Listings repeat replies; a reply
+    /// read again replaces its earlier copy.
+    ///
+    /// Invariant: `activity` holds exactly the replies recorded so far, each once (by ID and
+    /// whether it is a review), less those a complete listing no longer reports (see
+    /// [`StoredThread::replace_reviews`] and [`StoredThread::replace_comments`]). Nothing is
+    /// summarized, so [`StoredThread::replies`] computes from the whole recorded history at every
+    /// call, and its result does not depend on the order or the passes in which replies arrived,
+    /// on when a reopening or readiness became known, or on one stream being read ahead of the
+    /// other. A thread that would keep more than [`Self::REPLY_LIMIT`] replies drops them and is
+    /// marked `replies_overflow` instead: it gives no item rather than one derived from part of
+    /// its history, and records nothing more while it is kept.
     pub fn record_all(&mut self, activities: impl IntoIterator<Item = ThreadActivity>) {
+        if self.replies_overflow {
+            return;
+        }
         for activity in activities {
-            if self
-                .folded
-                .as_ref()
-                .is_some_and(|folded| folded.covers(&activity))
-            {
-                continue;
-            }
             match self
                 .activity
                 .iter_mut()
@@ -1103,65 +1108,32 @@ impl StoredThread {
             }
         }
         self.activity.sort_by_key(ThreadActivity::order);
-    }
-
-    /// The time before which every reply of this thread has been recorded: conversation comments
-    /// before the repository's comment watermark once the thread's history is known, and for pull
-    /// requests also reviews submitted before their last read. `None` while either is unknown.
-    ///
-    /// A comment listing reports every comment updated since its start, so after it every
-    /// comment created before the newest update time it reported is known. A review listing
-    /// reports every review, so after it every review submitted before the pull request's update
-    /// time then (the time `reviews_read_at` keeps) is known.
-    pub fn complete_before(&self, comments_watermark: Option<Timestamp>) -> Option<Timestamp> {
-        let comments = comments_watermark.filter(|_| self.history_known)?;
-        if self.pull_request {
-            return self.reviews_read_at.map(|reviews| reviews.min(comments));
+        if self.activity.len() > Self::REPLY_LIMIT {
+            self.activity = Vec::new();
+            self.replies_overflow = true;
         }
-        Some(comments)
     }
 
-    /// Folds the oldest replies into [`FoldedReplies`] while more than [`Self::ACTIVITY_LIMIT`]
-    /// are kept and the oldest one is before `complete_before` (see
-    /// [`StoredThread::complete_before`]).
-    ///
-    /// Invariant: every folded reply was before the time up to which both of the thread's reply
-    /// streams were complete when it was folded. Every reply up to the newest folded one was
-    /// therefore folded in order, nothing can arrive between them later, and a reply arriving at
-    /// or before the newest folded one is one read again. So the folded state continued by the
-    /// kept replies is the state of the whole history (see [`StoredThread::replies`]); the one
-    /// exception is a reopening or readiness recorded at a time before the newest folded reply.
-    ///
-    /// Only more than [`Self::ACTIVITY_HARD_LIMIT`] kept replies, such as while a read of one
-    /// thread keeps failing, fold replies that are not known to be complete. A reply arriving
-    /// later from before those is then not counted.
-    pub fn compact(&mut self, comments_watermark: Option<Timestamp>) {
-        let complete_before = self.complete_before(comments_watermark);
-        let boundary = self.boundary();
-        let mut fold = 0;
-        while self.activity.len() - fold > Self::ACTIVITY_LIMIT {
-            let oldest = &self.activity[fold];
-            let complete = complete_before.is_some_and(|before| oldest.at < before);
-            if !complete && self.activity.len() - fold <= Self::ACTIVITY_HARD_LIMIT {
-                break;
-            }
-            FoldedReplies::fold(&mut self.folded, oldest, boundary, &self.author);
-            fold += 1;
-        }
-        self.activity.drain(..fold);
+    /// Replaces every review with those of a review listing, which reports every review of the
+    /// pull request: one dismissed or deleted since is no reply any more.
+    pub fn replace_reviews(&mut self, reviews: impl IntoIterator<Item = ThreadActivity>) {
+        self.activity.retain(|activity| !activity.review);
+        self.record_all(reviews);
     }
 
-    /// The state of the replies since [`StoredThread::boundary`]: the folded ones continued by
-    /// the kept ones that `counts`, which tells people from accounts that act automatically.
-    /// Folded replies all count: only people's replies are stored.
+    /// Replaces every conversation comment with those of a read of the thread's whole
+    /// conversation: one deleted since is no reply any more.
+    pub fn replace_comments(&mut self, comments: impl IntoIterator<Item = ThreadActivity>) {
+        self.activity.retain(|activity| activity.review);
+        self.record_all(comments);
+    }
+
+    /// The state of the replies since [`StoredThread::boundary`] that `counts`, which tells
+    /// people from accounts that act automatically, computed from every recorded reply in time
+    /// order.
     pub fn replies(&self, counts: impl Fn(&ThreadActivity) -> bool) -> ReplyState {
         let boundary = self.boundary();
-        let mut state = self
-            .folded
-            .as_ref()
-            .filter(|folded| folded.through >= boundary)
-            .map(|folded| folded.state.clone())
-            .unwrap_or_default();
+        let mut state = ReplyState::default();
         for activity in &self.activity {
             if activity.at >= boundary && counts(activity) {
                 state.step(activity, &self.author);
@@ -1172,7 +1144,7 @@ impl StoredThread {
 }
 
 impl ThreadActivity {
-    /// The order replies are kept and folded in.
+    /// The order replies are kept and read in.
     pub fn order(&self) -> (Timestamp, u64, bool) {
         (self.at, self.id, self.review)
     }
@@ -1187,28 +1159,23 @@ impl ThreadActivity {
 ///
 /// On a thread from a person, the latest reply by someone else answers, and the author's first
 /// reply after it waits for an answer.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplyState {
     /// Who replied last.
-    #[serde(default)]
     pub last_login: Option<String>,
     /// Pull requests from bots: the request waiting for someone else's reply.
-    #[serde(default)]
     pub pending: Option<PendingRequest>,
     /// Threads from people: the latest reply by someone other than the author.
-    #[serde(default)]
     pub answered_at: Option<Timestamp>,
     /// Threads from people: the author's first reply after `answered_at`.
-    #[serde(default)]
     pub author_since: Option<Timestamp>,
 }
 
 /// A request waiting for someone else's reply: since its first reply, and whether any of its
 /// replies requested changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingRequest {
     pub since: Timestamp,
-    #[serde(default)]
     pub changes_requested: bool,
 }
 
@@ -1237,52 +1204,6 @@ impl ReplyState {
                 changes_requested: activity.changes_requested,
             }),
         };
-    }
-}
-
-/// A thread's replies before the kept ones, folded in time order. Replies are stored only from
-/// accounts that counted as people when they were read, so every folded reply counts as a
-/// person's.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoldedReplies {
-    /// The newest reply folded, in [`ThreadActivity::order`]: every kept reply comes after it.
-    pub through: Timestamp,
-    pub through_id: u64,
-    #[serde(default)]
-    pub through_review: bool,
-    /// The state of the folded replies since the thread's boundary when they were folded.
-    #[serde(default)]
-    pub state: ReplyState,
-}
-
-impl FoldedReplies {
-    /// Whether `activity` is no newer than the newest folded reply.
-    pub fn covers(&self, activity: &ThreadActivity) -> bool {
-        activity.order() <= (self.through, self.through_id, self.through_review)
-    }
-
-    fn fold(
-        folded: &mut Option<Self>,
-        activity: &ThreadActivity,
-        boundary: Timestamp,
-        author: &str,
-    ) {
-        let folded = folded.get_or_insert_with(|| Self {
-            through: activity.at,
-            through_id: activity.id,
-            through_review: activity.review,
-            state: ReplyState::default(),
-        });
-        if folded.through < boundary {
-            // Everything folded so far came before the boundary, which moved since: it is over.
-            folded.state = ReplyState::default();
-        }
-        folded.through = activity.at;
-        folded.through_id = activity.id;
-        folded.through_review = activity.review;
-        if activity.at >= boundary {
-            folded.state.step(activity, author);
-        }
     }
 }
 

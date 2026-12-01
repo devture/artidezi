@@ -845,3 +845,33 @@ fn observing_only_renovate_reads_only_the_listings() {
     );
     assert_eq!(signal(&w, "renovate"), SignalStatus::Current);
 }
+
+#[test]
+fn dismissed_change_requests_no_longer_count() {
+    let mut w = World::new();
+    let enrolled = enroll(&mut w);
+    let opened = enrolled + SignedDuration::from_secs(10);
+    w.forge
+        .put_thread("org/role", pull(1, "renovate[bot]", opened));
+    w.forge.add_review(
+        "org/role",
+        1,
+        MergeRequestReview {
+            state: ReviewState::ChangesRequested,
+            id: 11,
+            author_login: "erin".into(),
+            head_commit: artidezi_contract::common::CommitSha("a".repeat(40)),
+            body: "Not this major version.".into(),
+            submitted_at: Some(opened + SignedDuration::from_secs(10)),
+            author_bot: false,
+        },
+    );
+    let pass = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, pass);
+    assert_eq!(items(&mut w, pass), vec![people(1, "changes_requested")]);
+    w.forge
+        .dismiss_review("org/role", 1, 11, pass + SignedDuration::from_secs(10));
+    let next = pass + SignedDuration::from_secs(601);
+    observe(&mut w, next);
+    assert!(items(&mut w, next).is_empty());
+}

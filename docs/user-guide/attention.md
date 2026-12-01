@@ -76,7 +76,8 @@ When ArtiDezi starts observing a repository, it reads only what is open then: wh
 stays silent. Open threads still waiting for an answer become **Open, no reply** items, a person's
 unanswered comment or change request on a bot's open pull request is listed, and so is a bot's open
 pull request without a handler, each from that moment on. Before an older thread's earlier
-comments and reviews are read, ten threads per pass, it gives no item.
+comments and reviews are read, ten threads per pass, it gives no item. Neither does a conversation
+with more than 500 replies from people: ArtiDezi does not keep them, and does not guess.
 
 ### Bots
 

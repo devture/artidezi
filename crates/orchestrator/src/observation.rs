@@ -185,7 +185,7 @@ pub fn ingest_thread(
             reopened_at,
             ready_at: None,
             activity: Vec::new(),
-            folded: None,
+            replies_overflow: false,
             reviews_read_at: None,
             reviews_due: false,
             missing_from_full: 0,
@@ -364,7 +364,8 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
     // answered.
     let reviews_known =
         !thread.baseline || !thread.pull_request || thread.reviews_read_at.is_some();
-    if !(thread.history_known && reviews_known) {
+    // Nor from part of a conversation too long to keep.
+    if !(thread.history_known && reviews_known) || thread.replies_overflow {
         return None;
     }
     // What happened before the latest opening, reopening or leaving draft is over.
@@ -526,6 +527,21 @@ fn comment_reply(comment: &ObservedComment) -> ThreadActivity {
         login: comment.author.login.clone(),
         changes_requested: false,
     }
+}
+
+/// Names open threads among `threads` whose conversation was too long to keep, for a signal's
+/// detail: they give no item.
+fn overflowing<'a>(threads: impl Iterator<Item = &'a StoredThread>) -> Option<String> {
+    let numbers: Vec<u64> = threads
+        .filter(|thread| thread.open && thread.replies_overflow)
+        .map(|thread| thread.number)
+        .collect();
+    let first = numbers.first()?;
+    Some(format!(
+        "{} threads have more than {} replies from people and give no item, such as #{first}",
+        numbers.len(),
+        StoredThread::REPLY_LIMIT
+    ))
 }
 
 fn failure(signal: &'static str, error: &ForgeError) -> SignalUpdate {
@@ -912,7 +928,7 @@ impl Orchestrator {
             match forge.list_thread_comments(remote, number) {
                 Ok(comments) => {
                     let mut thread = pass.threads[&number].clone();
-                    thread.record_all(
+                    thread.replace_comments(
                         comments
                             .iter()
                             .filter(|comment| !is_bot(&comment.author.login, comment.author.bot))
@@ -948,6 +964,15 @@ impl Orchestrator {
                 .values()
                 .filter(|thread| needs_history(thread))
                 .collect();
+            let mut detail = Vec::new();
+            if !behind.is_empty() {
+                detail.push(format!(
+                    "{} threads from before enrollment to read{}",
+                    behind.len(),
+                    failing_reads(&behind, READ_COMMENTS)
+                ));
+            }
+            detail.extend(overflowing(pass.threads.values()));
             pass.signals.push(SignalUpdate::new(
                 SIGNAL_COMMENTS,
                 if behind.is_empty() {
@@ -955,13 +980,7 @@ impl Orchestrator {
                 } else {
                     SignalStatus::CatchingUp
                 },
-                (!behind.is_empty()).then(|| {
-                    format!(
-                        "{} threads from before enrollment to read{}",
-                        behind.len(),
-                        failing_reads(&behind, READ_COMMENTS)
-                    )
-                }),
+                (!detail.is_empty()).then(|| detail.join("; ")),
             ));
         }
 
@@ -995,8 +1014,9 @@ impl Orchestrator {
         for number in stale_reviews {
             match forge.list_reviews(remote, number) {
                 Ok(reviews) => {
+                    // The listing reports every review: dismissed ones no longer count.
                     let mut thread = pass.threads[&number].clone();
-                    thread.record_all(reviews.into_iter().filter_map(|review| {
+                    thread.replace_reviews(reviews.into_iter().filter_map(|review| {
                         if is_bot(&review.author_login, review.author_bot)
                             || review.state == ReviewState::Dismissed
                         {
@@ -1104,16 +1124,10 @@ impl Orchestrator {
     }
 
     fn save_pass(&self, pass: Pass, now: Timestamp) -> Result<()> {
-        // Replies are folded only once every read of the pass is in, up to where both of a
-        // thread's reply streams are complete.
         let changed: Vec<StoredThread> = pass
             .changed
             .iter()
             .filter_map(|number| pass.threads.get(number).cloned())
-            .map(|mut thread| {
-                thread.compact(pass.repository.comments_watermark);
-                thread
-            })
             .collect();
         self.db
             .save_observation(&pass.repository, &changed, &pass.signals, now)?;
@@ -1467,14 +1481,8 @@ mod tests {
         }
     }
 
-    /// Folds what a pass would, with every comment and review up to `known` read.
-    fn settle(thread: &mut StoredThread, known: i64) {
-        thread.reviews_read_at = Some(at(known));
-        thread.compact(Some(at(known)));
-    }
-
     #[test]
-    fn people_answering_each_other_on_a_bot_pull_request_beyond_the_kept_replies() {
+    fn people_answering_each_other_on_a_bot_pull_request() {
         // Ann and Bob answer each other 20 times; Ann's 21st comment waits for an answer.
         let mut bot = stored(15, "renovate", 100);
         bot.pull_request = true;
@@ -1482,39 +1490,95 @@ mod tests {
             let login = if n % 2 == 0 { "ann" } else { "bob" };
             bot.record(reply(n + 1, login, 200 + n as i64));
         }
-        settle(&mut bot, 1_000);
-        assert_eq!(bot.activity.len(), StoredThread::ACTIVITY_LIMIT);
         assert_eq!(classify_at(&bot, true, 400), Some(("bot_comment", at(220))));
         bot.record(reply(30, "bob", 300));
-        settle(&mut bot, 1_000);
         assert_eq!(classify_at(&bot, true, 400), None);
     }
 
     #[test]
     fn reviews_read_after_many_comments_count_where_they_were_submitted() {
-        // Carl reviews a covered bot pull request, then Ann and Bob answer each other 22 times.
-        // A pass reads the comments, but the review listing has not run yet.
+        // Carl reviews a covered bot pull request, then Ann and Bob answer each other 201 times.
+        // Passes read the comments, but the review listing has not run yet.
         let mut bot = stored(15, "renovate", 100);
         bot.pull_request = true;
-        for n in 0..22 {
+        for n in 0..201 {
             let login = if n % 2 == 0 { "ann" } else { "bob" };
             bot.record(reply(n + 10, login, 200 + n as i64));
         }
-        bot.compact(Some(at(1_000)));
+        assert_eq!(bot.activity.len(), 201, "every reply is kept");
         assert_eq!(
-            bot.activity.len(),
-            22,
-            "nothing folded before reviews are read"
+            classify_at(&bot, true, 1_000),
+            Some(("bot_comment", at(400)))
         );
-        assert_eq!(classify_at(&bot, true, 400), None);
-        // Carl asked first, so Bob's latest comment asks again.
+        // Carl asked first, so Ann's latest comment answers Bob instead of asking.
         bot.record(ThreadActivity {
             review: true,
             ..reply(1, "carl", 150)
         });
-        settle(&mut bot, 1_000);
-        assert!(bot.folded.is_some());
-        assert_eq!(classify_at(&bot, true, 400), Some(("bot_comment", at(221))));
+        assert_eq!(classify_at(&bot, true, 1_000), None);
+    }
+
+    #[test]
+    fn a_reopening_learned_after_many_replies_ends_every_earlier_wait() {
+        // Bob answered, then Ann followed up 205 times; the issue was closed and reopened in
+        // between, which a listing reports only afterwards.
+        let mut issue = stored(18, "ann", 100);
+        issue.record(reply(1, "bob", 150));
+        for n in 0..205 {
+            issue.record(reply(10 + n, "ann", 200 + n as i64));
+        }
+        assert_eq!(
+            classify_at(&issue, true, 200 + 3 * DAY),
+            Some(("unanswered", at(200)))
+        );
+        issue.reopened_at = Some(at(300));
+        // The wait starts at the reopening: the follow-ups before it are over.
+        assert_eq!(
+            classify_at(&issue, true, 200 + 3 * DAY),
+            Some(("reopened", at(300)))
+        );
+    }
+
+    #[test]
+    fn conversations_too_long_to_keep_give_no_item() {
+        let mut issue = stored(19, "ann", 100);
+        for n in 0..StoredThread::REPLY_LIMIT as u64 {
+            issue.record(reply(n, "ann", 200 + n as i64));
+        }
+        assert!(!issue.replies_overflow);
+        assert!(classify_at(&issue, true, 200 + 3 * DAY).is_some());
+        issue.record(reply(10_000, "ann", 10_000));
+        assert!(issue.replies_overflow && issue.activity.is_empty());
+        assert_eq!(classify_at(&issue, true, 200 + 3 * DAY), None);
+        // Nothing more is recorded: an answer would not be complete evidence either.
+        issue.record(reply(10_001, "bob", 10_001));
+        assert!(issue.activity.is_empty());
+        assert_eq!(classify_at(&issue, true, 20_000), None);
+    }
+
+    #[test]
+    fn dismissed_or_deleted_reviews_no_longer_count() {
+        let mut bot = stored(20, "renovate", 100);
+        bot.pull_request = true;
+        let changes = ThreadActivity {
+            review: true,
+            changes_requested: true,
+            ..reply(1, "ann", 150)
+        };
+        bot.replace_reviews([changes.clone()]);
+        bot.record(reply(1, "ann", 160));
+        assert_eq!(
+            classify_at(&bot, true, 400),
+            Some(("changes_requested", at(150)))
+        );
+        // The next listing no longer reports the review: only the comment asks.
+        bot.replace_reviews([]);
+        assert_eq!(classify_at(&bot, true, 400), Some(("bot_comment", at(160))));
+        assert_eq!(bot.activity, vec![reply(1, "ann", 160)]);
+        // A whole read of the conversation drops a deleted comment, and keeps reviews.
+        bot.replace_reviews([changes.clone()]);
+        bot.replace_comments([]);
+        assert_eq!(bot.activity, vec![changes]);
     }
 
     #[test]
@@ -1535,21 +1599,19 @@ mod tests {
             classify_at(&bot, true, 400),
             Some(("changes_requested", at(170)))
         );
-        // Bob's follow-ups keep it, also once folded.
-        for n in 0..25 {
-            bot.record(reply(10 + n, "bob", 180 + n as i64));
+        // Bob's follow-ups keep it, however many.
+        for n in 0..250 {
+            bot.record(reply(10 + n, "bob", 180 + n as i64 / 10));
         }
-        settle(&mut bot, 1_000);
-        assert!(bot.folded.is_some());
         assert_eq!(
             classify_at(&bot, true, 400),
             Some(("changes_requested", at(170)))
         );
         // Someone else answering resolves it; their own change request asks again.
-        bot.record(reply(40, "ann", 300));
+        bot.record(reply(400, "ann", 300));
         assert_eq!(classify_at(&bot, true, 400), None);
-        bot.record(reply(41, "carl", 310));
-        bot.record(changes(42, "ann", 320));
+        bot.record(reply(401, "carl", 310));
+        bot.record(changes(402, "ann", 320));
         assert_eq!(
             classify_at(&bot, true, 400),
             Some(("changes_requested", at(320)))
@@ -1580,11 +1642,11 @@ mod tests {
     }
 
     #[test]
-    fn folded_replies_classify_like_the_whole_history() {
+    fn replies_read_in_any_order_classify_like_the_whole_history() {
         let logins = ["ann", "bob", "Bob", "carl"];
         let mut rng = Lcg(7);
-        let mut folded = 0;
-        for case in 0..3_000 {
+        let mut long = 0;
+        for case in 0..1_200 {
             let bot = case % 2 == 1;
             let pull = bot || rng.below(2) == 0;
             let mut replies: Vec<ThreadActivity> = Vec::new();
@@ -1593,7 +1655,13 @@ mod tests {
             let review_share = 1 + rng.below(3);
             // A change request asks whatever came before, so some have none, to depend on all.
             let changes_one_in = [0, 3, 12][rng.below(3) as usize];
-            for id in 1..=rng.below(80) {
+            // Most are short; some are longer than any earlier bound on kept replies.
+            let count = if rng.below(4) == 0 {
+                rng.below(260)
+            } else {
+                rng.below(40)
+            };
+            for id in 1..=count {
                 seconds += 1 + rng.below(3) as i64;
                 // Runs of one account are common: half the time the same one replies again.
                 let login = match replies.last() {
@@ -1611,18 +1679,30 @@ mod tests {
                         && rng.below(changes_one_in) == 0,
                 });
             }
+            long += usize::from(replies.len() > 200);
             let author = if bot { "renovate" } else { "ann" };
             let mut base = stored(1, author, 100);
             base.pull_request = pull;
+            // Some reviews are dismissed before the last review listing, which then leaves them
+            // out; earlier listings reported them.
+            let dismissed: BTreeSet<u64> = replies
+                .iter()
+                .filter(|reply| reply.review && rng.below(8) == 0)
+                .map(|reply| reply.id)
+                .collect();
             // Sometimes reopened at some point of the conversation: what came before is over.
-            if rng.below(3) == 0 {
-                base.reopened_at = Some(at(100 + rng.below((seconds - 99) as u64) as i64));
-            }
+            // A listing reports it at some pass, before or after the replies around it.
+            let reopened =
+                (rng.below(3) == 0).then(|| at(100 + rng.below((seconds - 99) as u64) as i64));
             let mut whole = base.clone();
-            whole.activity = replies.clone();
+            whole.reopened_at = reopened;
+            whole.activity = replies
+                .iter()
+                .filter(|reply| !(reply.review && dismissed.contains(&reply.id)))
+                .cloned()
+                .collect();
             // The comment and the review streams are each read up to a point at a time, in any
             // order relative to each other, newest first, and with earlier ones read again.
-            // Every pass then folds what it can.
             let mut kept = base.clone();
             let (comments, reviews): (Vec<_>, Vec<_>) =
                 replies.iter().cloned().partition(|reply| !reply.review);
@@ -1630,6 +1710,7 @@ mod tests {
             let mut reviews_to = if pull { 100 } else { seconds };
             // One stream may run far ahead of the other, or even be read completely first.
             let comments_ahead = rng.below(4);
+            let reopen_learned = 100 + rng.below((seconds - 99) as u64) as i64;
             while comments_to < seconds || reviews_to < seconds {
                 let to = |from: i64, rng: &mut Lcg| (from + 1 + rng.below(30) as i64).min(seconds);
                 if reviews_to == seconds || (comments_to < seconds && rng.below(4) < comments_ahead)
@@ -1652,15 +1733,23 @@ mod tests {
                     kept.record_all(batch);
                     comments_to = next;
                 } else {
-                    // A review listing reports every review.
+                    // A review listing reports every review not dismissed by then.
                     reviews_to = to(reviews_to, &mut rng);
-                    kept.record_all(reviews.iter().filter(|r| r.at <= at(reviews_to)).cloned());
-                    kept.reviews_read_at = Some(at(reviews_to));
+                    let last = reviews_to == seconds;
+                    kept.replace_reviews(
+                        reviews
+                            .iter()
+                            .filter(|r| r.at <= at(reviews_to))
+                            .filter(|r| !(last && dismissed.contains(&r.id)))
+                            .cloned(),
+                    );
                 }
-                kept.compact(Some(at(comments_to)));
+                if comments_to.max(reviews_to) >= reopen_learned {
+                    kept.reopened_at = reopened;
+                }
             }
-            assert!(kept.activity.len() <= StoredThread::ACTIVITY_LIMIT);
-            folded += usize::from(kept.folded.is_some());
+            kept.reopened_at = reopened;
+            assert_eq!(kept.activity, whole.activity, "case {case}");
             for now in [seconds + 10, seconds + 4 * DAY] {
                 for covered in [true, false] {
                     assert_eq!(
@@ -1671,7 +1760,7 @@ mod tests {
                 }
             }
         }
-        assert!(folded > 1_000, "only {folded} cases folded replies");
+        assert!(long > 50, "only {long} cases had more than 200 replies");
     }
 
     #[test]
@@ -1679,11 +1768,9 @@ mod tests {
         // Someone answered, then the author followed up more often than replies are kept.
         let mut issue = stored(13, "ann", 100);
         issue.record(reply(1, "bob", 200));
-        for n in 0..21 {
+        for n in 0..210 {
             issue.record(reply(10 + n, "ann", 300 + n as i64));
         }
-        settle(&mut issue, 1_000);
-        assert!(issue.folded.is_some());
         assert_eq!(classify_at(&issue, true, 400), None);
         assert_eq!(
             classify_at(&issue, true, 300 + 3 * DAY),
@@ -1699,11 +1786,9 @@ mod tests {
             changes_requested: true,
             ..reply(1, "ann", 150)
         });
-        for n in 0..25 {
+        for n in 0..250 {
             bot.record(reply(10 + n, "ann", 200 + n as i64));
         }
-        settle(&mut bot, 1_000);
-        assert!(bot.folded.is_some());
         assert_eq!(
             classify_at(&bot, true, 400),
             Some(("changes_requested", at(150)))
