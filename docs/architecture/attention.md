@@ -197,6 +197,10 @@ read at a spread offset, and at most four repositories are read per tick. A pass
 6. **Renovate health**, derived from the stored threads without a request, every six hours by
    default, on complete listings and when a Renovate issue changed.
 
+Steps 2 to 5 serve only classification of people's activity: when no project watching the
+repository keeps `people` on, they are skipped and their signals are not updated. The comment
+watermark then stays, so observing people again reads the comments made meanwhile.
+
 The inventory ([migration](../../crates/store/src/migrations/0021_attention_observation.sql)) keeps
 each repository's schedule, watermarks, enrollment time and Renovate health
 (`observed_repositories`), each thread's state, author, draft flag, target branch, reopen and
@@ -317,8 +321,9 @@ A quiet pass makes two requests per repository, every ten minutes by default: th
 the comment listing. Changes add one review listing per changed open pull request and one read of
 the pull request alone per changed bot pull request that discovery has not listed since, enrollment
 adds one comment read per older thread with comments, and the daily complete listing reads every
-open thread in pages. Renovate health needs no request of its own. Each adapter declares its
-support (`ObservationSupport`):
+open thread in pages. Renovate health needs no request of its own, so a repository observed only
+for Renovate costs the issue listing alone. Each adapter declares its support
+(`ObservationSupport`):
 
 | | Forgejo and Gitea | GitHub App |
 | --- | --- | --- |

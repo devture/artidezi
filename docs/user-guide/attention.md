@@ -143,8 +143,9 @@ projects:
         people_seconds: 7200
 ```
 
-Intervals are at least 60 seconds and at most 90 days; day counts are 1 to 365. A repository that no
-project observes any more is forgotten; observing it again starts afresh. On GitHub, the App
+Intervals are at least 60 seconds and at most 90 days; day counts are 1 to 365. When no project
+that watches a repository observes people, only its issues and pull requests are listed: no
+comments, reviews or target branches. A repository that no project observes any more is forgotten; observing it again starts afresh. On GitHub, the App
 installation needs **Issues: Read** (see [GitHub enrollment](github-enrollment.md#prepare-an-app));
 without it, nothing is observed there.
 

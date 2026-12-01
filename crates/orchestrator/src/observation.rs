@@ -764,8 +764,10 @@ impl Orchestrator {
                 }
             }
         }
-        // 2–5. People's activity.
-        self.read_people(&mut pass, forge, watch, &is_bot, now, errors);
+        // 2–5. People's activity: only what some watching project shows.
+        if watch.watchers.iter().any(|watcher| watcher.people) {
+            self.read_people(&mut pass, forge, watch, &is_bot, now, errors);
+        }
 
         // 6. Renovate health, from the inventory, at its slow cadence or when its issues changed.
         let renovate_due = renovate_changed
@@ -807,7 +809,9 @@ impl Orchestrator {
     }
 
     /// Reads what classifying people's activity needs: comments, the history of threads from
-    /// before enrollment, reviews and the target branches of bots' pull requests.
+    /// before enrollment, reviews and the target branches of bots' pull requests. Without a
+    /// project that observes people none of it is read, and the comment watermark stays, so
+    /// observing people again later reads the comments made meanwhile.
     fn read_people(
         &self,
         pass: &mut Pass,

@@ -774,3 +774,74 @@ fn threads_closed_before_a_complete_listing_are_still_seen_closed() {
     observe(&mut w, next);
     assert_eq!(items(&mut w, next), vec![people(8, "new_issue")]);
 }
+
+#[test]
+fn observing_only_renovate_reads_only_the_listings() {
+    let mut w = World::new();
+    watch(&mut w);
+    let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
+    project.attention = Some(artidezi_config::model::ProjectAttention {
+        observe: artidezi_config::model::ProjectObservation {
+            people: false,
+            renovate: true,
+        },
+        ..Default::default()
+    });
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(40 * DAY);
+    let later = past + SignedDuration::from_secs(60);
+    // A quiet dashboard, an issue from a person with a comment, and bot pull requests with a
+    // person's review and comment, from before enrollment and after.
+    w.forge.put_thread(
+        "org/role",
+        thread(1, "renovate[bot]", "Dependency Dashboard", past),
+    );
+    w.forge.put_thread(
+        "org/role",
+        ObservedThread {
+            comments: 1,
+            ..thread(2, "bob", "Question", past)
+        },
+    );
+    w.forge
+        .add_comment("org/role", comment(10, 2, "carol", later));
+    w.forge
+        .put_thread("org/role", pull(3, "renovate[bot]", past));
+    w.forge.add_review(
+        "org/role",
+        3,
+        MergeRequestReview {
+            state: ReviewState::ChangesRequested,
+            id: 11,
+            author_login: "erin".into(),
+            head_commit: artidezi_contract::common::CommitSha("a".repeat(40)),
+            body: "Not this major version.".into(),
+            submitted_at: Some(later),
+            author_bot: false,
+        },
+    );
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+    let opened = enrolled + SignedDuration::from_secs(10);
+    w.forge
+        .put_thread("org/role", pull(4, "renovate[bot]", opened));
+    w.forge.add_comment(
+        "org/role",
+        comment(12, 4, "ann", opened + SignedDuration::from_secs(10)),
+    );
+    let next = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, next);
+    // One listing per pass: no comments, histories, reviews or target branches.
+    assert_eq!(w.forge.observation_requests(), 2);
+    assert_eq!(w.forge.review_reads(), 0);
+    assert_eq!(
+        items(&mut w, next),
+        vec![(
+            "renovate:roles/role:run".into(),
+            AttentionKind::Stuck,
+            "renovate_stale".into()
+        )]
+    );
+    assert_eq!(signal(&w, "renovate"), SignalStatus::Current);
+}

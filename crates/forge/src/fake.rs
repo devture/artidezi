@@ -41,6 +41,8 @@ struct State {
     observation_requests: u64,
     /// Full merge request reads, which on real forges also read checks.
     merge_request_reads: u64,
+    /// Review listings served, by observation or discovery.
+    review_reads: u64,
     fail_next_observation: BTreeSet<String>,
     fail_next_reviews: BTreeSet<String>,
     /// Target branches of pull requests only put where observation lists them; `main` otherwise.
@@ -179,6 +181,11 @@ impl FakeForge {
     /// Observation listings and reads served so far.
     pub fn observation_requests(&self) -> u64 {
         self.state.lock().unwrap().observation_requests
+    }
+
+    /// Review listings served so far.
+    pub fn review_reads(&self) -> u64 {
+        self.state.lock().unwrap().review_reads
     }
 
     /// Full merge request reads served so far.
@@ -385,6 +392,7 @@ impl ForgeAdapter for FakeForge {
     }
     fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<MergeRequestReview>> {
         let mut state = self.state.lock().unwrap();
+        state.review_reads += 1;
         if state.fail_next_reviews.remove(remote) {
             return Err(ForgeError::Temporary("fake review outage".into()));
         }
