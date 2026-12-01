@@ -5,8 +5,8 @@
 //! The factual digest message: plain-text and HTML parts built by the controller.
 //!
 //! Every link and label is built from trusted identifiers. Untrusted text (forge titles, the first
-//! line of a task) is quoted, stripped of control and formatting characters, defanged so mail
-//! clients do not turn it into links, capped and, in the HTML part, escaped. Headers are never
+//! line of a task) is quoted, stripped of control and formatting characters, defanged (schemes
+//! and host names broken up) so mail clients do not turn it into links, capped and, in the HTML part, escaped. Headers are never
 //! built from untrusted text.
 
 use std::collections::BTreeMap;
@@ -82,12 +82,49 @@ pub fn plain(text: &str) -> String {
         .join(" ")
 }
 
+/// Whether a run of letters, digits, dots and hyphens looks like a host name that apps turn into
+/// a link: at least two labels and an alphabetic last label, such as `evil.example`. File names
+/// such as `README.md` match too; breaking them up costs little.
+fn host_like(run: &str) -> bool {
+    let labels: Vec<&str> = run.split('.').collect();
+    let last = labels.last().copied().unwrap_or("");
+    labels.len() >= 2
+        && labels.iter().all(|label| !label.is_empty())
+        && (2..=63).contains(&last.len())
+        && last.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Breaks up host names so that apps do not turn them into links: `evil.example` becomes
+/// `evil[.]example`, with or without a scheme in front.
+fn defang_hosts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        // A sentence's full stop is not part of the name.
+        let name = run.trim_end_matches('.');
+        if host_like(name) {
+            out.push_str(&name.replace('.', "[.]"));
+            out.push_str(&run[name.len()..]);
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
 /// Untrusted text for one line: [`plain`], defanged and capped.
 pub fn untrusted(text: &str, limit: usize) -> String {
-    let text = plain(text)
-        .replace("://", "[:]//")
-        .replace("www.", "www[.]")
-        .replace("WWW.", "WWW[.]");
+    let text = defang_hosts(&plain(text)).replace("://", "[:]//");
     if text.chars().count() > limit {
         let mut short: String = text.chars().take(limit).collect();
         short.push('…');
@@ -298,5 +335,29 @@ pub fn render(
         text,
         html,
         list_id,
+    }
+}
+
+#[cfg(test)]
+mod defang_tests {
+    use super::untrusted;
+
+    #[test]
+    fn host_names_are_broken_up() {
+        for (input, expected) in [
+            ("Log in at evil.example now", "Log in at evil[.]example now"),
+            ("See https://evil.example/x.", "See https[:]//evil[.]example/x."),
+            ("Visit www.evil.example.", "Visit www[.]evil[.]example."),
+            ("mail me@sub.evil.example", "mail me@sub[.]evil[.]example"),
+            ("Fix typo in README.md", "Fix typo in README[.]md"),
+            ("EVIL.EXAMPLE", "EVIL[.]EXAMPLE"),
+            // Not host names: versions, abbreviations, numbers and single letters.
+            ("Update serde to v1.0.219", "Update serde to v1.0.219"),
+            ("Bump 2.3.4 to 2.4.0, e.g. now", "Bump 2.3.4 to 2.4.0, e.g. now"),
+            ("Ends with a dot.", "Ends with a dot."),
+            ("a.b", "a.b"),
+        ] {
+            assert_eq!(untrusted(input, 200), expected, "{input}");
+        }
     }
 }

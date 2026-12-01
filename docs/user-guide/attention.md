@@ -240,7 +240,8 @@ The subject counts what is open, for example "2 decisions needed, 3 from people,
 production".
 Each line says what is needed, links to the item, quotes its title and gives its age. Titles come
 from the forge or a task and are untrusted: they are shortened and shown as plain text, and web
-addresses in them are broken up (`https[:]//…`) so that mail clients do not turn them into links.
+addresses and host names in them are broken up (`https[:]//…`, `example[.]com`) so that mail clients
+do not turn them into links. File names such as `README[.]md` are broken up the same way.
 
 Daily and weekly runs follow your time zone through daylight-saving changes: a time that does not
 exist that day (02:30 when clocks jump from 02:00 to 03:00) runs an hour later, and a time that
@@ -266,7 +267,7 @@ message is a short push for your phone or desktop, suited to an immediate subscr
 - Its body names the kinds and the subscription, then lists the top items grouped by project, one
   line each with **[New]** markers, what is needed, the item, its quoted title and its age. Titles
   are shortened more than in email, shown as plain text (Markdown is off) and their web addresses
-  are broken up.
+  and host names are broken up, as in email.
 - It lists at most a configured number of items (10 by default) and stays under ntfy's message
   size limit; the rest are summarized as "…and N more on the Attention page" and count as new next
   time, like items beyond an email's limit.

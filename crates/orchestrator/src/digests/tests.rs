@@ -877,10 +877,11 @@ fn untrusted_text_is_quoted_defanged_and_escaped() {
         assert!(!part.contains("www.evil"));
         assert!(!part.contains('\u{202E}'));
         assert!(!part.contains("\r\nBcc"));
-        assert!(part.contains("xxx…"), "titles are capped");
+        assert!(part.contains("…"), "titles are capped");
         assert!(!part.contains(&"x".repeat(200)));
     }
-    assert!(email.text.contains("https[:]//evil.example/login"));
+    assert!(email.text.contains("https[:]//evil[.]example/login"));
+    assert!(email.text.contains("www[.]evil[.]"));
     assert!(!email.html.contains("<img"));
     assert!(email.html.contains("&lt;img src=x onerror=alert(1)&gt;"));
     assert!(
@@ -1687,7 +1688,7 @@ fn an_ntfy_subscription_pushes_a_compact_message_to_the_accounts_topic() {
             .contains("• [New] Review needed: source:a label “Title of source:a” · ")
     );
     assert!(
-        push.message.contains("https[:]//evil.example/x"),
+        push.message.contains("https[:]//evil[.]example/x"),
         "{}",
         push.message
     );

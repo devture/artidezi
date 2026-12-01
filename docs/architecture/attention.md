@@ -601,7 +601,8 @@ person, which only the server can enforce.
 
 Every `action` item in a message is rendered by the controller, grouped by project, one line each:
 project, kind, age and link. Untrusted text is quoted, length-capped and escaped: control characters,
-HTML, embedded links and images, and anything that could inject mail headers.
+HTML, embedded links and images, and anything that could inject mail headers. Schemes and host
+names are broken up (`https[:]//`, `example[.]com`) so that clients do not turn them into links.
 
 The ntfy message ([`digests::push`](../../crates/orchestrator/src/digests/push.rs)) is shorter. The
 title is built from trusted text only: "ArtiDezi `<instance>`: N need attention (M new)", or
