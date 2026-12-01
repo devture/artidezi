@@ -104,13 +104,17 @@ supplies the controller's private-key file. Registration alone does not activate
 | Actions | Recommended read | Recommended read | Ignoring manually started or scheduled runs on a source head; selected failed-job log excerpts when enabled |
 | Checks | Read | Read | GitHub Actions and other check runs |
 | Commit statuses | Read | Read | Traditional CI status contexts |
+| Issues | Recommended read | Recommended read | [Attention observation](attention.md#from-people) of issues, comments and the Renovate dashboard |
 
 Prefer **Only select repositories** when installing. **All repositories** is also supported: ArtiDezi
 still issues tokens for one explicitly configured repository at a time and verifies their returned
 scope. Installation access does not automatically enroll repositories or schedule work. The App key
 itself has authority across the wider installation, including future repositories when All repositories
 is selected. Add context repositories explicitly if the worker needs their snapshots.
-Organization/account permissions, Administration and Issues are not needed. Actions read lets the
+Organization/account permissions and Administration are not needed. Issues read is needed only for
+Attention's observation of issues, pull requests and comments, which uses its own one-repository
+token with Metadata, Issues and Pull requests read; without it, observation reports the repository
+as unsupported and everything else works. Actions read lets the
 check gate identify workflow runs that did not come from the pull request (see
 [Operational limits](#operational-limits)), and is needed when a project and handler explicitly
 enable selected CI job logs. It uses its own single-repository token, separate from Workflows write

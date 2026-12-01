@@ -187,12 +187,12 @@ anything: monitor it externally.
 
 | Section | Purpose |
 | --- | --- |
-| `instance` | Name, bot commit identity, local data directory, admin-token reference, limits and [Attention grace periods](attention.md#grace-periods) |
-| `forges` | API root, optional browser root, bot login and controller-side credential reference |
+| `instance` | Name, bot commit identity, local data directory, admin-token reference, limits, [Attention grace periods](attention.md#grace-periods) and [observation settings](attention.md#settings) |
+| `forges` | API root, optional browser root, bot login, [automation logins](attention.md#bots) and controller-side credential reference |
 | `model_endpoints` | Provider/auth mode and worker-side credential reference |
 | `worker_pools` | The workers allowed to serve each pool, their tokens, and intended execution capabilities |
 | `agent_profiles` | Harness/version constraint, model/settings, endpoint and pool |
-| `projects` | Description, shared agent instructions, repository scope, profiles, delivery/effects, network policy, limits, optional discovery and Attention grace overrides |
+| `projects` | Description, shared agent instructions, repository scope, profiles, delivery/effects, network policy, limits, optional discovery and Attention overrides (grace periods, observed signals, wait for a reply) |
 
 `artidezi schema config` exports the current schema. Configuration parsing rejects unknown fields
 and validation checks cross-references and permission bounds. Validation alone does not prove the

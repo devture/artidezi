@@ -46,7 +46,9 @@ one project. A previously open tracked source missing from the listing is fetche
 absence is not proof of closure. Confirmed closed sources with unfinished linked tasks are still
 checked until those tasks settle. Closed sources with no active task need no individual fetch:
 reopening makes them appear in the open listing. List truncation is an error rather than a silently
-complete scan.
+complete scan. Each complete listing is also shared with
+[attention observation](attention.md#observation), which records the target branches it reports
+instead of reading them again.
 
 Tracking lives in [the source and schedule tables](../../crates/store/src/migrations/0002_pr_discovery.sql),
 separate from tasks. It retains project/repository/forge identity, PR number/URL, handler, observed head,

@@ -26,11 +26,13 @@ Items are grouped by project, oldest first, under these tabs:
 | Tab | What it lists |
 | --- | --- |
 | **Needs a decision** | Something only a person can move on: an agent's question, a used-up run budget, a delivery that stopped, a hold ArtiDezi cannot classify, an adaptation PR waiting for review, including one ArtiDezi was to merge but no longer can (its merge was switched off, needed your authorization or was refused), or a finished assessment whose source PR still waits for someone to merge it |
-| **Stuck** | Automatic waits and retries that have not recovered within their grace period: delivery retries, failed runs and temporary blockers being tried again, failed checks being rechecked, CI waits, changes waiting for a rebase, and adaptations waiting to merge automatically |
+| **From people** | What people did in the repositories your projects discover pull requests in, and nobody answered yet: a new, reopened or ready-for-review issue or pull request, a comment or change request on a bot's pull request, a bot's pull request that no handler assesses, and a thread whose author has waited for a reply (see [From people](#from-people)) |
+| **Stuck** | Automatic waits and retries that have not recovered within their grace period: delivery retries, failed runs and temporary blockers being tried again, failed checks being rechecked, CI waits, changes waiting for a rebase, and adaptations waiting to merge automatically. Also [Renovate problems](#renovate-health): **Renovate config error** and **Renovate not running** |
 | **System** | Instance problems, for administrators only: a worker pool with waiting work that no worker can take, because its workers are offline, quarantined, cooling down or never connected, or the online ones lack the harness, version or tags the work requires |
 | **Snoozed** | Items you snoozed, with when each snooze ends |
 
-Each row links to the task, or to the incoming change when no task exists yet. A pill says what is
+Each row links to the task, or to the incoming change when no task exists yet. Rows from
+observation link to the issue or pull request on the forge, marked with ↗. A pill says what is
 needed, for example **Review needed**, **Merge needed** or **Resume or close**. The quoted text in
 italics is the PR title from the forge, or the first line of a manual task; it is untrusted and shown
 only as a reminder. The age counts from when the problem began, not from when it became visible.
@@ -43,6 +45,103 @@ on **Incoming changes** is deliberate and produces no item. A change assessed in
 usual. A dry run that needs you for another reason, such as a question or a failed run, still
 appears. Pausing automatic scheduling on **Workers** does not hide items: the page keeps updating
 from ArtiDezi's own records, without forge requests.
+
+## From people
+
+ArtiDezi reads the issues, pull requests, comments and reviews of every repository listed under a
+project's `pull_requests.repositories`, so that you can stop watching repositories where bots open
+most pull requests and still learn what people did there. It only reads: nothing it sees starts an
+assessment, and it never comments, labels or mentions anyone on the forge. Reading continues while
+automatic work is paused.
+
+| Pill | When |
+| --- | --- |
+| **New issue**, **New pull request** | A person opened it, and nobody else has answered |
+| **Reopened** | A closed issue or pull request was opened again, and nobody has answered since |
+| **Ready for review** | A person's draft pull request left draft (on Forgejo and Gitea: lost its `WIP:` prefix) |
+| **Comment on bot PR**, **Changes requested** | A person commented on or reviewed a bot's pull request; it stays until someone else answers or the pull request closes |
+| **Bot PR, no handler** | A bot opened a pull request that no `assess` handler of the project takes, for example a bot no handler names or another target branch |
+| **Waiting for a reply** | The author has waited three days for anyone but themselves and bots, for example after replying to a maintainer's question |
+| **Open, no reply** | Backlog: it was already waiting when ArtiDezi started observing the repository |
+
+An item ends when someone other than the author answers with a comment or a review, or when the
+issue or pull request is closed. A new issue that nobody answers turns into **Waiting for a reply**
+after three days, which ends any snooze of it. Drafts give no item until they are ready.
+The age counts from when the wait began.
+
+When ArtiDezi starts observing a repository, it reads only what is open then: what happened earlier
+stays silent. Open threads still waiting for an answer become **Open, no reply** items, and a bot's
+open pull request without a handler is listed too, each from that moment on. Before an older
+thread's earlier comments are read, ten threads per pass, it gives no item.
+
+### Bots
+
+Pull requests and replies from bots do not count as people's activity. GitHub marks GitHub App
+accounts such as `renovate[bot]`, Gitea marks bot users, and the system accounts of Forgejo and
+Gitea, such as the Actions user, count too. Forgejo marks nothing else, so name the accounts your
+updaters use on each forge:
+
+```yaml
+forges:
+  forgejo:
+    provider: forgejo
+    bot_login: artidezi
+    automation_logins: [renovate, dependency-bot]
+```
+
+Logins are compared ignoring case. ArtiDezi's own `bot_login` always counts as a bot, and its own
+proposals have their own items.
+
+### Renovate health
+
+From each repository's Renovate Dependency Dashboard and Renovate's own issues and pull requests,
+ArtiDezi lists under **Stuck**:
+
+- **Renovate config error**: Renovate opened an "Action Required: Fix Renovate Configuration" or
+  "Action Required: Add missing credentials" issue, or its dashboard lists an ERROR about
+  configuration under "Repository Problems". The first such line is quoted.
+- **Renovate not running**: for 30 days neither the dashboard nor any pull request of its author
+  changed. Renovate writes nothing when a run finds nothing to do, so this can also mean that a
+  repository's dependencies did not change for that long.
+
+Only a dashboard opened by a bot counts, with its default title `Dependency Dashboard`. Without one,
+ArtiDezi does not know whether Renovate works there, and lists nothing.
+
+### Settings
+
+The defaults:
+
+```yaml
+instance:
+  attention:
+    grace:
+      people_seconds: 3600          # an answer within an hour keeps an item off the page
+    observation:
+      interval_seconds: 600         # how often each repository is read
+      full_reconciliation_seconds: 86400
+      unanswered_days: 3
+      renovate_interval_seconds: 21600
+      renovate_stale_days: 30
+```
+
+A project can turn either part off, use its own wait for a reply and its own grace period:
+
+```yaml
+projects:
+  application:
+    attention:
+      observe:
+        people: true
+        renovate: false
+      unanswered_days: 7
+      grace:
+        people_seconds: 7200
+```
+
+Intervals are at least 60 seconds and at most 90 days; day counts are 1 to 365. A repository that no
+project observes any more is forgotten; observing it again starts afresh. On GitHub, the App
+installation needs **Issues: Read** (see [GitHub enrollment](github-enrollment.md#prepare-an-app));
+without it, nothing is observed there.
 
 ## Snoozing
 
@@ -64,9 +163,10 @@ instance:
       decision_seconds: 900      # 15 minutes
       stuck_seconds: 86400       # a day; automatic waits often recover by themselves
       system_seconds: 1800       # 30 minutes
+      people_seconds: 3600       # an hour; see From people
 ```
 
-A project can override the decision and stuck periods, for example for a repository whose CI takes
+A project can override the decision, stuck and people periods, for example for a repository whose CI takes
 hours:
 
 ```yaml
@@ -93,12 +193,14 @@ Each **subscription** has:
   **Account › Time zone**), or **As soon as something new appears**;
 - **Projects**: all projects you can read, now and later, only the ticked ones, or all except the
   ticked ones;
-- **Include**: **Needs a decision**, **Stuck** and, for administrators, **System**;
+- **Include**: **Needs a decision**, **From people**, **Stuck** and, for administrators,
+  **System**;
 - **Reminders**: off, or every 1 to 30 days (see [Reminders](#reminders)).
 
 You can have several, for example decisions from every project as soon as they appear, stuck items
 of one project after work and everything else weekly. New accounts start with none; **Add a daily
-digest** suggests one. **Pause** stops a subscription without losing it; **Resume** schedules its
+digest** suggests one with **Needs a decision**, **From people** and **Stuck**. Subscriptions created
+before **From people** existed keep the kinds they had: tick **From people** to add it. **Pause** stops a subscription without losing it; **Resume** schedules its
 next run from then on.
 
 ### When a digest is sent
@@ -116,7 +218,8 @@ lists at most a configured number of items (50 by default) and ends with "N more
 page"; items left out count as new next time and come first, items never sent before ahead of
 items that changed since.
 
-The subject counts what is open, for example "2 decisions needed, 1 stuck · ArtiDezi production".
+The subject counts what is open, for example "2 decisions needed, 3 from people, 1 stuck · ArtiDezi
+production".
 Each line says what is needed, links to the item, quotes its title and gives its age. Titles come
 from the forge or a task and are untrusted: they are shortened and shown as plain text, and web
 addresses in them are broken up (`https[:]//…`) so that mail clients do not turn them into links.
@@ -127,8 +230,8 @@ occurs twice runs once, at its first occurrence. If ArtiDezi was down at the sch
 late digest is sent when it starts again, not one per missed day or week. Pausing automatic work on
 **Workers** does not pause digests.
 
-**As soon as something new appears** is meant for **Needs a decision** and **System**: stuck items
-usually recover by themselves. When a new item enters the subscription's scope, ArtiDezi waits five
+**As soon as something new appears** is meant for **Needs a decision**, **From people** and
+**System**: stuck items usually recover by themselves. When a new item enters the subscription's scope, ArtiDezi waits five
 minutes so that items arriving together share one message, then sends the digest. It sends at most
 one message per subscription every 30 minutes; items arriving in the meantime wait for the next
 allowed message and arrive together. A failed delivery counts toward that limit, so a broken mail

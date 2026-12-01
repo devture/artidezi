@@ -10,8 +10,10 @@ Status: phase 1 is implemented: attention items of the first kinds, per-user sno
 Attention page ([user guide](../user-guide/attention.md)). Email digests from phase 2 are
 implemented too: self-service subscriptions with daily, weekly and immediate schedules and optional
 reminders ([user guide](../user-guide/attention.md#email-digests),
-[operator setup](../user-guide/operations.md#email-digests)). Everything else on this page remains a
-proposal: ntfy, a minimum item age, model commentary, coverage and observing issues.
+[operator setup](../user-guide/operations.md#email-digests)). From phase 3,
+[observation](#observation) of people's activity and Renovate health is implemented. Everything
+else on this page remains a proposal: the coverage preview, ntfy, a minimum item age and model
+commentary.
 
 ## Goal
 
@@ -79,8 +81,9 @@ maintenance does not silence attention.
 before [`tick_at`](../../crates/orchestrator/src/maintenance.rs) returns early for a paused instance.
 It reads only SQLite and the configuration: tracked sources with their holds and reevaluations,
 tasks, task holds, merge-request states, merge events of done source tasks, queued attempts and
-workers. It makes no forge request. Subjects are `source:<tracking id>` for an incoming change,
-`task:<id>` for a manual task and `pool:<name>` for a worker pool; a superseded source task is not a
+workers, and the [observation](#observation) inventory. It makes no forge request. Subjects are
+`source:<tracking id>` for an incoming change, `task:<id>` for a manual task, `pool:<name>` for a
+worker pool, and `people:…` and `renovate:…` for observed subjects; a superseded source task is not a
 subject of its own, so its source's item continues.
 
 [`apply_attention`](../../crates/store/src/db/attention.rs) replaces the open items in one
@@ -131,24 +134,118 @@ First, from existing state:
   hold, an adaptation waiting for human review, or a finished assessment whose source PR waits for a
   human merge.
 - **Stuck**: automatic retries, waits or target conflicts that have not recovered within their grace
-  period.
+  period, and Renovate problems from [observation](#renovate-health). The page's "oldest automatic
+  wait" leaves Renovate out.
 - **System**, offered only to instance administrators: workers lost while work waits (allowing for
   drain and redundancy), and forge or discovery failures that persist. Such failures are mostly
   logged today, so this needs durable observation outcomes and last-success times.
 
-Later, from new observation-only forge reads that do not depend on assessment handlers:
+From observation-only forge reads that do not depend on assessment handlers
+([implemented](#observation)):
 
-- **Human activity** in watched repositories: new, reopened or ready-for-review PRs and issues, human
+- **From people** in watched repositories: new, reopened or ready-for-review PRs and issues, human
   comments or change requests on bot PRs, PRs from bots that no handler covers, and threads with no
   reply from anyone other than the author and bots for a configured time.
-  [Discovery](../../crates/orchestrator/src/discovery.rs) today skips untracked PRs without an
-  assessment handler, ignored PRs and other target branches.
-- **Updater health**: failing updater runs, an expected run that is overdue, configuration problems
-  reported by the updater, and failing default-branch checks.
+  [Discovery](../../crates/orchestrator/src/discovery.rs) skips untracked PRs without an
+  assessment handler, ignored PRs and other target branches; observation does not.
+- **Updater health**, listed as Stuck: Renovate reports a configuration error, or Renovate shows no
+  activity for a configured time. Failing updater runs and failing default-branch checks remain
+  proposals.
 
 When a repository is enrolled, past activity is baselined so nothing floods in. Anything unresolved
 at that moment becomes an item whose grace period starts at enrollment, and is shown as backlog
 before coverage counts as complete.
+
+## Observation
+
+[`observation.rs`](../../crates/orchestrator/src/observation.rs) reads the repositories listed in
+the `pull_requests.repositories` of every project whose `attention.observe` keeps `people` or
+`renovate` on (both are by default). A repository is keyed by forge and lowercased remote and read
+once however many projects watch it; each watching project gets its own items. A repository no
+project watches any more is forgotten with its inventory, so watching it again enrolls it afresh.
+
+Maintenance calls it on every tick before the pause check, like the projection: pausing automatic
+work does not stop observation. Each repository has its own persisted `next_at`; a new one is first
+read at a spread offset, and at most four repositories are read per tick. A pass reads, in order:
+
+1. **Issues and pull requests**: every open one on enrollment and on each complete listing (daily
+   by default), otherwise everything updated since the watermark, in every state. The watermark is
+   the newest update time the forge reported, so clocks need not agree. Closing and reopening move
+   the update time, so incremental listings see them. An open thread missing from two complete
+   listings in a row counts as closed.
+2. **Conversation comments** of the repository since their own watermark. On enrollment it starts
+   ten minutes before enrollment; earlier replies come from the backfill.
+3. **Backfill**: every comment of up to ten threads per pass that were open at enrollment, had
+   comments and are not from a bot. Until a thread's history is read, it gives no item, and the
+   `comments` signal is `catching_up`.
+4. **Reviews** of up to 20 open, non-draft pull requests whose update time changed since their
+   reviews were last read. A complete listing marks them all for reading again.
+5. **Target branches** of up to five open bot pull requests that discovery has not reported.
+   Discovery shares its complete open pull request listing, so this read is rare.
+6. **Renovate health**, derived from the stored threads without a request, every six hours by
+   default, on complete listings and when a Renovate issue changed.
+
+The inventory ([migration](../../crates/store/src/migrations/0021_attention_observation.sql)) keeps
+each repository's schedule, watermarks, enrollment time and Renovate health
+(`observed_repositories`), each thread's state, author, draft flag, target branch, reopen and
+ready-for-review times and its latest 20 replies from accounts the forge does not mark as bots
+(`observed_threads`, closed ones for 30 days so a reopening is recognized), and the freshness of
+each signal (`observation_signals`: `threads`, `comments`, `reviews` and `renovate`, each with its
+enrollment, last attempt, last success, status and a trusted detail). A failed read keeps the
+evidence and marks its signal `failing`; credentials that cannot observe mark it `unsupported` and
+retry daily. Observation never writes to a forge and never creates, changes or releases work.
+
+### People and bots
+
+An account counts as a bot when the forge marks it (GitHub's `Bot` type, Gitea's `Bot` user type,
+the system accounts with negative IDs on Forgejo and Gitea, such as the Actions user, or a `[bot]`
+suffix), when it is ArtiDezi's `bot_login`, or when the forge's `automation_logins` lists it.
+Forgejo has no bot mark at all, so updater accounts there must be listed. Bots' comments and reviews
+are not stored as replies.
+
+### Classification
+
+Every open thread of a watched repository is classified for each project that watches it with
+`people` on; the subject is `people:<project>/<repository id>#<number>`. ArtiDezi's own proposals
+have items of their own and are skipped.
+
+- A pull request from a bot gives `changes_requested` or `bot_comment` from the first reply by a
+  person after it opened (after enrollment for one open then) until a different person replies,
+  and otherwise `uncovered_bot` when no `assess` handler of the project matches its author and
+  title, or it targets another branch than the configured one. A bot's issue, such as a dashboard,
+  gives nothing.
+- A thread from a person waits from the earliest of its opening, reopening, leaving draft and its
+  author's comments that no other person has answered since. Activity before a reopening or before
+  a draft became ready is ignored. Drafts give nothing. A wait that began before enrollment is
+  `backlog` from enrollment; a wait of at least `unanswered_days` (three by default) is
+  `unanswered`; otherwise a wait that began by opening, reopening or leaving draft is
+  `new_issue`, `new_pull_request`, `reopened` or `ready_for_review`, and one that began with the
+  author's own comment gives nothing yet.
+
+These items have the `people` kind and the `people_seconds` grace (an hour by default), so a quick
+answer keeps them off the page. Reopening, leaving draft and turning into a draft are recognized from
+consecutive listings: a thread opened and made ready between two passes is simply new, and a close
+and reopen between two passes is missed. Forgejo and Gitea report a work-in-progress title prefix
+as a draft.
+
+### Renovate health
+
+Renovate rewrites its Dependency Dashboard only when its content changes and writes nothing to the
+forge on a run that changes nothing, so no listing can tell that it ran. Health is therefore derived
+from what Renovate itself leaves, from threads whose author is a bot:
+
+- the open issue titled `Dependency Dashboard`, the newest if several;
+- an open `Action Required: Fix Renovate Configuration` or `Action Required: Add missing
+  credentials` issue;
+- ERROR lines mentioning configuration under the dashboard's `## Repository Problems`, at most five,
+  kept as untrusted text;
+- the latest update to the dashboard or to a pull request by the dashboard's author.
+
+A configuration issue or problem gives `renovate:<project>/<repository id>:config`
+(`renovate_config_error`) from when it was first seen; no activity for `renovate_stale_days` (30 by
+default) gives `…:run` (`renovate_stale`). Both are Stuck items with the Stuck grace and never start
+before enrollment. Without a dashboard or configuration issue, the `renovate` signal is `unknown`:
+not healthy, and no item. A repository whose dependencies rarely change can look stale.
 
 ## Forge load
 
@@ -168,6 +265,26 @@ Attention must not multiply forge requests.
 - Updater health is checked at a slow cadence.
 
 Forge webhooks could later replace part of the polling.
+
+### What the implementation costs
+
+A quiet pass makes two requests per repository, every ten minutes by default: the issue listing and
+the comment listing. Changes add one review listing per changed open pull request, enrollment adds
+one comment read per older thread with comments, and the daily complete listing reads every open
+thread in pages. Renovate health needs no request of its own. Each adapter declares its support
+(`ObservationSupport`):
+
+| | Forgejo and Gitea | GitHub App |
+| --- | --- | --- |
+| Listings | `/issues?since=` (update time, every state) and `/issues/comments?since=`, 50 per page, complete only while `X-Total-Count` stays the same | `/issues?since=` and `/issues/comments?since=`, 100 per page, newest first by creation so updates cannot skip a page |
+| Conditional requests | None: the API sends no validators | `If-None-Match`; an unchanged listing keeps its URL, because the watermark only moves with news, and a 304 does not count against the rate limit |
+| Credentials | The forge token | A separate one-repository token with Metadata, Issues and Pull requests read; without Issues: Read on the installation every signal is `unsupported` |
+| Bots | Gitea's `Bot` user type and negative IDs; Forgejo marks none | The `Bot` user type |
+| Drafts | Work-in-progress title prefix | The draft flag |
+| Limit per listing | 2,000 entries | 2,000 entries |
+
+The [fake adapter](../../crates/forge/src/fake.rs) supports observation for tests; other adapters
+report it unsupported.
 
 ## Subscriptions
 
@@ -318,7 +435,7 @@ factual list is sent alone. It may skip a message only when the message has no `
 Implemented: `/` redirects to **Attention**, the first navigation entry. Its badge counts eligible,
 unsnoozed items the user can see. The page shows a summary strip (tasks working, waiting for CI and
 waiting to retry, the oldest automatic wait, and workers online linking to the Workers page), tabs for
-Needs a decision, Stuck, System (administrators only) and Snoozed, and items grouped by project with a
+Needs a decision, From people, Stuck, System (administrators only) and Snoozed, and items grouped by project with a
 controller-built link, a status pill, the escaped untrusted title, the age and a snooze control. The
 snooze control works without JavaScript. Grants are applied when the page and badge are built and
 again when a snooze is posted; posting requires the session's CSRF token and read access. A short
@@ -330,7 +447,7 @@ note shows when the user's digests were last sent and run next, or that the last
    **Implemented**, except durable forge and discovery failure outcomes for System items.
 2. Subscriptions: email digests with the factual renderer and per-item snoozes, on daily, weekly or
    immediate schedules with optional reminders (**implemented**). Then ntfy (proposed).
-3. Observation-only human activity and updater health, with the coverage preview. After that, users
-   can stop watching repositories one at a time.
+3. Observation-only human activity and updater health (**implemented**), then the coverage
+   preview. After that, users can stop watching repositories one at a time.
 4. Optional model commentary; later, read-only query tools scoped to the user's grants and a
    two-way chat integration.
