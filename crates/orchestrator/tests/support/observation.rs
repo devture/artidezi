@@ -451,3 +451,53 @@ fn reconciliation_keeps_items_while_reviews_are_read_again() {
     items(&mut w, caught_up);
     assert_eq!(w.orchestrator.db.list_attention_items().unwrap(), before);
 }
+
+#[test]
+fn requests_on_bot_pull_requests_from_before_enrollment_are_not_hidden() {
+    let mut w = World::new();
+    watch(&mut w);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(10 * DAY);
+    let later = past + SignedDuration::from_secs(60);
+    // Covered Renovate pull requests: one with a person's unanswered question, one with a
+    // change request, one whose question was answered before enrollment.
+    for number in 1..=3 {
+        w.forge
+            .put_thread("org/role", pull(number, "renovate[bot]", past));
+    }
+    w.forge
+        .add_comment("org/role", comment(10, 1, "ann", later));
+    w.forge.add_review(
+        "org/role",
+        2,
+        MergeRequestReview {
+            state: ReviewState::ChangesRequested,
+            id: 11,
+            author_login: "erin".into(),
+            head_commit: artidezi_contract::common::CommitSha("a".repeat(40)),
+            body: "Not this major version.".into(),
+            submitted_at: Some(later),
+            author_bot: false,
+        },
+    );
+    w.forge
+        .add_comment("org/role", comment(12, 3, "ann", later));
+    w.forge.add_comment(
+        "org/role",
+        comment(13, 3, "bob", later + SignedDuration::from_secs(60)),
+    );
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+    assert_eq!(
+        items(&mut w, enrolled),
+        vec![people(1, "bot_comment"), people(2, "changes_requested")]
+    );
+    // They wait their grace period from enrollment, not from when they were asked.
+    let asked = item(&w, "people:roles/role#1");
+    assert_eq!(asked.opened_at, enrolled);
+    assert_eq!(
+        asked.details.forge_url.as_deref(),
+        Some("http://fake.invalid/org/role/pulls/1")
+    );
+}

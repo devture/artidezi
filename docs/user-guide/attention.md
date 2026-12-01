@@ -71,9 +71,10 @@ new again. Drafts give no item until they are ready.
 The age counts from when the wait began.
 
 When ArtiDezi starts observing a repository, it reads only what is open then: what happened earlier
-stays silent. Open threads still waiting for an answer become **Open, no reply** items, and a bot's
-open pull request without a handler is listed too, each from that moment on. Before an older
-thread's earlier comments are read, ten threads per pass, it gives no item.
+stays silent. Open threads still waiting for an answer become **Open, no reply** items, a person's
+unanswered comment or change request on a bot's open pull request is listed, and so is a bot's open
+pull request without a handler, each from that moment on. Before an older thread's earlier
+comments and reviews are read, ten threads per pass, it gives no item.
 
 ### Bots
 

@@ -175,8 +175,9 @@ read at a spread offset, and at most four repositories are read per tick. A pass
    listings in a row counts as closed.
 2. **Conversation comments** of the repository since their own watermark. On enrollment it starts
    ten minutes before enrollment; earlier replies come from the backfill.
-3. **Backfill**: every comment of up to ten threads per pass that were open at enrollment, had
-   comments and are not from a bot. Until a thread's history is read, it gives no item, and the
+3. **Backfill**: every comment of up to ten threads per pass that were open at enrollment and had
+   comments, including bots' pull requests but not bots' issues. Until a thread's history (and,
+   for a pull request open at enrollment, its reviews) is read, it gives no item, and the
    `comments` signal is `catching_up`.
 4. **Reviews** of up to 20 open, non-draft pull requests whose update time changed since their
    reviews were last read, newest first. A complete listing marks them all for reading again,
@@ -218,10 +219,10 @@ Every open thread of a watched repository is classified for each project that wa
 have items of their own and are skipped.
 
 - A pull request from a bot gives `changes_requested` or `bot_comment` from the first reply by a
-  person after it opened (after enrollment for one open then) until a different person replies,
-  and otherwise `uncovered_bot` when no `assess` handler of the project matches its author and
-  title, or it targets another branch than the configured one. A bot's issue, such as a dashboard,
-  gives nothing.
+  person after it opened or was reopened until a different person replies, and otherwise
+  `uncovered_bot` when no `assess` handler of the project matches its author and title, or it
+  targets another branch than the configured one. A request still unanswered at enrollment counts
+  too, waiting from enrollment. A bot's issue, such as a dashboard, gives nothing.
 - A thread from a person waits from the earliest of its opening, reopening, leaving draft and its
   author's comments that no other person has answered since. Activity before a reopening or before
   a draft became ready is ignored. Drafts give nothing. A wait that began before enrollment is

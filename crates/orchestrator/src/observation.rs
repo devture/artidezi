@@ -173,7 +173,11 @@ pub fn ingest_thread(
             closed_at: listed.closed_at,
             comments: listed.comments,
             baseline,
-            history_known: new || listed.author.bot || listed.comments == 0,
+            // A bot's issue, such as a dashboard, gives no item; a bot's pull request may carry a
+            // person's request from before enrollment.
+            history_known: new
+                || listed.comments == 0
+                || (listed.author.bot && !listed.pull_request),
             reopened_at,
             ready_at: None,
             activity: Vec::new(),
@@ -345,16 +349,27 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
         return None;
     }
     let human = |activity: &&ThreadActivity| !(ctx.is_bot)(&activity.login, false);
-    if (ctx.is_bot)(&thread.author, thread.author_bot) {
-        if !thread.pull_request {
-            return None;
-        }
-        // A person spoke on a bot's pull request; it stays until someone else answers.
-        let start = if thread.baseline {
-            ctx.enrolled_at
-                .max(thread.reopened_at.unwrap_or(ctx.enrolled_at))
+    let bot = (ctx.is_bot)(&thread.author, thread.author_bot);
+    if bot && !thread.pull_request {
+        return None;
+    }
+    // Until the replies and reviews before enrollment are known, waiting cannot be told from
+    // answered.
+    let reviews_known = !thread.baseline
+        || !thread.pull_request
+        || thread.draft
+        || thread.reviews_read_at.is_some();
+    if !(thread.history_known && reviews_known) {
+        return None;
+    }
+    if bot {
+        // A person spoke on a bot's pull request; it stays until someone else answers. What came
+        // before a reopening is over; a request still unanswered at enrollment waits from then.
+        let start = thread.reopened_at.unwrap_or(thread.created_at);
+        let floor = if thread.baseline {
+            ctx.enrolled_at.max(start)
         } else {
-            thread.created_at
+            start
         };
         let mut pending: Option<(Timestamp, &str, bool)> = None;
         for activity in thread
@@ -372,19 +387,13 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
             };
         }
         return match pending {
-            Some((since, _, true)) => people("changes_requested", since),
-            Some((since, _, false)) => people("bot_comment", since),
-            None if !ctx.covered => people("uncovered_bot", start.max(thread.created_at)),
+            Some((since, _, true)) => people("changes_requested", since.max(floor)),
+            Some((since, _, false)) => people("bot_comment", since.max(floor)),
+            None if !ctx.covered => people("uncovered_bot", floor),
             None => None,
         };
     }
     if thread.pull_request && thread.draft {
-        return None;
-    }
-    // Until the replies before enrollment are known, waiting cannot be told from answered.
-    if thread.baseline
-        && !(thread.history_known && (!thread.pull_request || thread.reviews_read_at.is_some()))
-    {
         return None;
     }
     let author = thread.author.as_str();
@@ -732,11 +741,17 @@ impl Orchestrator {
             }
         }
 
-        // 3. History of threads open at enrollment, a few per pass.
+        // 3. History of threads open at enrollment, a few per pass. A bot's issue, such as a
+        // dashboard, needs none.
+        let needs_history = |thread: &StoredThread| {
+            thread.open
+                && !thread.history_known
+                && (thread.pull_request || !is_bot(&thread.author, thread.author_bot))
+        };
         let backfill: Vec<u64> = pass
             .threads
             .values()
-            .filter(|thread| thread.open && !thread.history_known)
+            .filter(|thread| needs_history(thread))
             .map(|thread| thread.number)
             .take(BACKFILL_PER_PASS)
             .collect();
@@ -776,7 +791,7 @@ impl Orchestrator {
             let behind = pass
                 .threads
                 .values()
-                .filter(|thread| thread.open && !thread.history_known)
+                .filter(|thread| needs_history(thread))
                 .count();
             pass.signals.push(SignalUpdate::new(
                 SIGNAL_COMMENTS,
@@ -1352,20 +1367,40 @@ mod tests {
         thread.record(reply(2, "bob", -28 * DAY));
         assert_eq!(classify_at(&thread, true, 100), None);
 
-        // A bot's pull request open at enrollment: earlier comments stay silent, later ones count.
+        // A bot's pull request open at enrollment: a person's request still unanswered then
+        // waits from enrollment, once its comments and reviews are read.
         let mut bot = listed(5, "renovate", -DAY);
         bot.pull_request = true;
+        bot.comments = 1;
         let mut pull = ingest_thread(None, &bot, &repo, true).unwrap();
-        assert!(pull.history_known, "a bot's past needs no reading");
+        assert!(!pull.history_known, "a person may have asked something");
         pull.record(reply(3, "ann", -10));
         assert_eq!(classify_at(&pull, true, 100), None);
-        pull.record(reply(4, "ann", 50));
+        pull.history_known = true;
+        assert_eq!(classify_at(&pull, true, 100), None, "reviews unknown");
+        pull.reviews_read_at = Some(pull.updated_at);
+        assert_eq!(classify_at(&pull, true, 100), Some(("bot_comment", at(0))));
+        // Answered before enrollment: silent; asked again later: from then.
+        pull.record(reply(4, "bob", -5));
+        assert_eq!(classify_at(&pull, true, 100), None);
+        pull.record(reply(5, "ann", 50));
         assert_eq!(classify_at(&pull, true, 100), Some(("bot_comment", at(50))));
         // Uncovered at enrollment: listed from enrollment, not from its creation.
-        let quiet = ingest_thread(None, &bot, &repo, true).unwrap();
+        bot.comments = 0;
+        let mut quiet = ingest_thread(None, &bot, &repo, true).unwrap();
+        assert!(quiet.history_known);
+        quiet.reviews_read_at = Some(quiet.updated_at);
         assert_eq!(
             classify_at(&quiet, false, 100),
             Some(("uncovered_bot", at(0)))
+        );
+        // A bot's issue needs no history read.
+        let mut dashboard = listed(6, "renovate[bot]", -DAY);
+        dashboard.comments = 3;
+        assert!(
+            ingest_thread(None, &dashboard, &repo, true)
+                .unwrap()
+                .history_known
         );
     }
 
