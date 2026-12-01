@@ -34,6 +34,9 @@ pub(super) fn view(
         ntfy_server: notifications
             .and_then(|n| n.ntfy.as_ref())
             .map(|ntfy| ntfy_server_name(&ntfy.base_url)),
+        ntfy_max_items: notifications
+            .and_then(|n| n.ntfy.as_ref())
+            .map_or(0, |ntfy| ntfy.max_items_per_message),
         address: digests::email_address(&o.config, &access.id).map(str::to_owned),
         topic: digests::ntfy_topic(&o.config, &access.id).map(str::to_owned),
         destinations: digests::DestinationStatus::of(&o.config, &access.id),

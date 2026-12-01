@@ -401,7 +401,7 @@ impl Unavailable {
             Self::NoAddress => "your account has no email address",
             Self::NtfyOff => "ntfy is not set up on this instance",
             Self::NoTopic => "your account has no ntfy topic",
-            Self::UnknownDestination => "its destination is unknown to this version of ArtiDezi",
+            Self::UnknownDestination => "the destination was saved by a newer version of ArtiDezi",
         }
     }
 

@@ -530,7 +530,8 @@ subscription has a `destination`, `email` or `ntfy`
 subscriptions are `email`). The address or topic is the account's `email` or `ntfy_topic` in
 `ui_access`, read from configuration at each attempt. The form offers only the destinations that
 are configured and that the account has; a subscription whose destination went away is kept, shown
-as not sent, and never switched to the other one.
+as not sent, and never switched to the other one: its edit form names the missing destination and
+preselects nothing, so saving needs an explicit choice.
 
 [`digests::schedule`](../../crates/orchestrator/src/digests.rs) stores each daily or weekly
 subscription's next run with the time zone it was computed in; weekly ones also store an ISO

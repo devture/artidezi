@@ -286,7 +286,7 @@ do not share its name.
 Schedules, the 30-minute limit, reminders and retries work the same for both. If the operator
 removes your topic or address, or ntfy or email from the instance, the subscription is kept but
 not sent, and says why; it is never switched to the other destination by itself. Edit it to choose
-one that is set up.
+one that is set up: the form names the destination that went away and leaves the choice to you.
 
 ### Reminders
 
@@ -312,7 +312,8 @@ delivery error. An immediate subscription shows its next run only while a messag
 and "Sends when something new appears" otherwise. Paused subscriptions are marked
 **Paused**. Each card names its destination, **Email** or **ntfy**. When a subscription cannot be
 sent, because its destination is not configured or your account has no address or topic for it,
-its card and the **Attention** page say "Digests are not sent" and why, instead of a next run. The
+its card is marked **Not sent** and says why ("Not sent: your account has no ntfy topic") instead
+of a next run, and the **Attention** page says "Digests are not sent" and why. The
 **Attention** page also notes when your last digest could not be sent. ArtiDezi retries a failed delivery a few times over about an hour and
 a half, then gives up until the next run; an immediate subscription's retries also keep to its
 30-minute limit. A refusal, such as an unknown recipient or an ntfy server that rejects ArtiDezi's

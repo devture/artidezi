@@ -3551,7 +3551,7 @@ async fn subscriptions_choose_email_or_ntfy_among_the_accounts_destinations() {
     let reader = login_named_browser(base, "reader", UI_PASSWORD);
     let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
     assert!(page.contains(
-        "sent by email to <strong>reader@example.com</strong> or by ntfy to your topic <strong>artidezi-reader</strong> on ntfy.example.com (set by the operator)"
+        "sent by email to <strong>reader@example.com</strong> or by ntfy to your topic <code class=\"topic\">artidezi-reader</code> on <strong>ntfy.example.com</strong> (set by the operator)"
     ), "{page}");
     let csrf = page_csrf(&page);
     // Both destinations are offered, email first; nothing lets the user type one.
@@ -3564,7 +3564,7 @@ async fn subscriptions_choose_email_or_ntfy_among_the_accounts_destinations() {
     );
     assert!(page.contains(r#"<input type="radio" name="destination" value="ntfy" required>"#));
     assert!(
-        page.contains("Short push to your topic <code>artidezi-reader</code> on ntfy.example.com")
+        page.contains("Short push message to your topic <code class=\"topic\">artidezi-reader</code> on ntfy.example.com, listing up to 10 items")
     );
     assert!(!page.contains(r#"name="topic""#) && !page.contains(r#"type="url""#));
 
@@ -3609,16 +3609,25 @@ async fn subscriptions_choose_email_or_ntfy_among_the_accounts_destinations() {
     let off = reopen_with_ui(&w, notifications_config(true), UiConfig::new(false)).await;
     let reader = login_named_browser(&off, "reader", UI_PASSWORD);
     let (_, _, page) = browser_request(&off, "/account", Some(&reader), None, None);
-    assert!(page.contains("Digests are not sent: ntfy is not set up on this instance"));
+    assert!(page.contains(r#"<span class="badge failing">Not sent</span>"#));
+    assert!(page.contains(r#"<p class="subscription-error" role="status"><svg"#));
+    assert!(page.contains(
+        "Not sent: ntfy is not set up on this instance. Edit it to choose another destination.</p>"
+    ));
     assert!(
         page.contains("sent by email to <strong>reader@example.com</strong> (set by the operator)")
     );
+    // Editing it names the destination that went away and chooses nothing in its place.
     let (_, _, page) = browser_request(&off, &edit, Some(&reader), None, None);
-    assert!(page.contains("This subscription sent to ntfy, which is not available now: ntfy is not set up on this instance."));
+    assert!(page.contains(r#"<p class="field-help destination-gone" id="destination-gone">"#));
+    assert!(page.contains("This subscription sends to ntfy, which is not available now: ntfy is not set up on this instance. Choose where to send it.</p>"));
     assert!(
-        page.contains(r#"value="email" checked>"#),
-        "the only destination left"
+        page.contains(
+            r#"<input type="radio" name="destination" value="email" required aria-describedby="destination-gone">"#
+        ),
+        "the only destination left is not chosen by itself: {page}"
     );
+    assert!(!page.contains(r#"value="email" checked"#));
     let (_, _, page) = browser_request(&off, "/attention", Some(&reader), None, None);
     assert!(page.contains("Digests are not sent: ntfy is not set up on this instance."));
     let (_, _, page) = browser_request(&off, "/account/coverage", Some(&reader), None, None);
@@ -3693,6 +3702,13 @@ async fn subscriptions_choose_email_or_ntfy_among_the_accounts_destinations() {
         page.contains("sent by email or ntfy, but your account has no email address or ntfy topic")
     );
     assert!(!page.contains("Add subscription"));
+    assert!(page.contains("Not sent: your account has no ntfy topic.</p>"));
+    // Its edit form explains once and offers nothing to save.
+    let (_, _, page) = browser_request(&neither, &edit, Some(&reader), None, None);
+    assert_eq!(page.matches("destination-gone").count(), 1, "{page}");
+    assert!(page.contains("This subscription sends to ntfy, which is not available now: your account has no ntfy topic. No other destination is set up for your account, so it cannot be sent."));
+    assert!(!page.contains("No destination is set up for your account."));
+    assert!(!page.contains("Save subscription"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4183,7 +4199,7 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
         .unwrap();
     }
     let (_, _, page) = browser_request(base, "/account", Some(&owner), None, None);
-    assert!(page.contains("Digests are not sent: your account has no email address"));
+    assert!(page.contains("Not sent: your account has no email address.</p>"));
     assert!(!page.contains("Next <time"));
     let (_, _, page) = browser_request(base, "/attention", Some(&owner), None, None);
     assert!(page.contains("Digests are not sent: your account has no email address."));
@@ -4194,7 +4210,7 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
     let (_, _, page) = browser_request(&off, "/account", Some(&reader), None, None);
     assert!(page.contains("Digests are not set up on this instance"));
     assert!(!page.contains("Add a daily digest"));
-    assert!(page.contains("Digests are not sent: email is not set up on this instance"));
+    assert!(page.contains("Not sent: email is not set up on this instance.</p>"));
     assert!(!page.contains("Next <time"));
     let (_, _, page) = browser_request(&off, "/attention", Some(&reader), None, None);
     assert!(page.contains("Digests are not sent: email is not set up on this instance."));

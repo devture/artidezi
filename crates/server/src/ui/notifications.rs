@@ -12,6 +12,8 @@ pub(in super::super) struct NotificationsView {
     pub email_enabled: bool,
     /// The operator configured ntfy digests: the server's host, shown with the topic.
     pub ntfy_server: Option<String>,
+    /// How many items one push message lists at most.
+    pub ntfy_max_items: u32,
     /// The user's address, set by the operator.
     pub address: Option<String>,
     /// The user's ntfy topic, set by the operator.
@@ -49,9 +51,15 @@ pub(in super::super) fn destination_label(destination: DigestDestination) -> &'s
 
 fn destination_icon(destination: DigestDestination) -> &'static str {
     match destination {
+        DigestDestination::Email => "mail",
         DigestDestination::Ntfy => "phone",
-        _ => "mail",
+        DigestDestination::Unknown => "alert",
     }
+}
+
+/// A topic name, kept on one line unless it is wider than the line.
+fn topic_code(topic: &str) -> String {
+    format!(r#"<code class="topic">{}</code>"#, e(topic))
 }
 
 /// The add/edit form's values, as submitted or loaded.
@@ -262,8 +270,8 @@ fn status_line(
     }
     if !subscription.enabled {
         parts.push("Paused".into());
-    } else if let Some(reason) = unavailable {
-        parts.push(format!("Digests are not sent: {reason}"));
+    } else if unavailable.is_some() {
+        // The card says why on a line of its own.
     } else if let Some(next) = subscription.next_run_at {
         parts.push(format!(
             r#"Next <time datetime="{}">{}</time>"#,
@@ -281,6 +289,20 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
         .digests
         .iter()
         .find(|batch| batch.subscription_id == subscription.id);
+    let unavailable = view.unavailable(subscription.destination);
+    let not_sent = unavailable
+        .map(|reason| {
+            let hint = if view.destinations.available().is_empty() {
+                ""
+            } else {
+                " Edit it to choose another destination."
+            };
+            format!(
+                r#"<p class="subscription-error" role="status">{}Not sent: {reason}.{hint}</p>"#,
+                icon("alert"),
+            )
+        })
+        .unwrap_or_default();
     let error = subscription
         .last_error
         .as_deref()
@@ -315,14 +337,16 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
         ("resume", "Resume", "play")
     };
     format!(
-        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span><span class="chip">{}{}</span>{reminder}<span class="chip">{}</span><span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
+        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span><span class="chip">{}{}</span>{reminder}<span class="chip">{}</span><span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{not_sent}{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
         if subscription.enabled { "" } else { " paused" },
         e(&subscription.id),
         e(&subscription.name),
-        if subscription.enabled {
-            String::new()
+        if !subscription.enabled {
+            r#" <span class="badge paused">Paused</span>"#
+        } else if unavailable.is_some() {
+            r#" <span class="badge failing">Not sent</span>"#
         } else {
-            r#" <span class="badge paused">Paused</span>"#.to_owned()
+            ""
         },
         icon(destination_icon(subscription.destination)),
         destination_label(subscription.destination),
@@ -331,12 +355,7 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
         kinds_chip(&subscription.kinds),
         icon("project"),
         scope_chip(subscription),
-        status_line(
-            subscription,
-            latest,
-            view.unavailable(subscription.destination),
-            &token.access.timezone
-        ),
+        status_line(subscription, latest, unavailable, &token.access.timezone),
         url(&subscription.id),
         icon("edit"),
         icon(toggle_icon),
@@ -462,8 +481,17 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
         .unwrap();
     }
     let destinations = destination_choices(view, form);
+    // Without a destination, saving cannot succeed: the form only explains.
+    let save = if view.destinations.available().is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<button class="button primary" type="submit">{}Save subscription</button>"#,
+            icon("check")
+        )
+    };
     format!(
-        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required>{destinations}<fieldset><legend>When</legend>{when}<p class="field-help">Times are in your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><fieldset><legend>Reminders</legend><div class="when-row"><select id="subscription-reminder" name="reminder" aria-label="Reminders">{reminders}</select></div><p class="field-help reminder-help-neutral">Open items are sent again once this long has passed without a digest; daily and weekly digests send them with their next run.</p><p class="field-help reminder-help-scheduled">Open items are sent again with the next scheduled digest once this long has passed without one.</p><p class="field-help reminder-help-immediate">Open items are sent again once this long has passed without a digest.</p><p class="field-help">Snoozed items are left out, and nothing is sent when nothing is open.</p></fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a><button class="button primary" type="submit">{}Save subscription</button></div></form>"##,
+        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required>{destinations}<fieldset><legend>When</legend>{when}<p class="field-help">Times are in your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><fieldset><legend>Reminders</legend><div class="when-row"><select id="subscription-reminder" name="reminder" aria-label="Reminders">{reminders}</select></div><p class="field-help reminder-help-neutral">Open items are sent again once this long has passed without a digest; daily and weekly digests send them with their next run.</p><p class="field-help reminder-help-scheduled">Open items are sent again with the next scheduled digest once this long has passed without one.</p><p class="field-help reminder-help-immediate">Open items are sent again once this long has passed without a digest.</p><p class="field-help">Snoozed items are left out, and nothing is sent when nothing is open.</p></fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a>{save}</div></form>"##,
         csrf(token),
         e(form.id.as_deref().unwrap_or("")),
         form.version,
@@ -477,14 +505,48 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
         scope(SubscriptionScope::All, "All my projects"),
         scope(SubscriptionScope::Only, "Only…"),
         scope(SubscriptionScope::Except, "All except…"),
-        icon("check"),
     )
 }
 
 /// The "Send to" choice: the destinations set up for the account. A destination the subscription
-/// used that went away is named but cannot be chosen again.
+/// used that went away is named but cannot be chosen again, and nothing is chosen for the user: a
+/// subscription is never switched to another destination by itself.
 fn destination_choices(view: &NotificationsView, form: &SubscriptionForm) -> String {
     let available = view.destinations.available();
+    let gone = view
+        .unavailable(form.destination)
+        .filter(|_| form.id.is_some())
+        .map(|reason| match form.destination {
+            DigestDestination::Unknown => {
+                "This subscription’s destination was saved by a newer version of ArtiDezi."
+                    .to_owned()
+            }
+            destination => format!(
+                "This subscription sends to {}, which is not available now: {reason}.",
+                destination_label(destination)
+            ),
+        });
+    if available.is_empty() {
+        let text = match &gone {
+            Some(was) => format!(
+                "{was} No other destination is set up for your account, so it cannot be sent. The operator sets your email address or ntfy topic in the ArtiDezi configuration."
+            ),
+            None => "No destination is set up for your account. The operator sets your email address or ntfy topic in the ArtiDezi configuration.".into(),
+        };
+        return format!(
+            r#"<fieldset><legend>Send to</legend><p class="field-help destination-gone" role="status">{}{text}</p></fieldset>"#,
+            icon("alert")
+        );
+    }
+    let note = gone
+        .as_ref()
+        .map(|was| {
+            format!(
+                r#"<p class="field-help destination-gone" id="destination-gone">{}{was} Choose where to send it.</p>"#,
+                icon("alert")
+            )
+        })
+        .unwrap_or_default();
     let mut choices = String::new();
     for destination in &available {
         let help = match destination {
@@ -493,44 +555,38 @@ fn destination_choices(view: &NotificationsView, form: &SubscriptionForm) -> Str
                 e(view.address.as_deref().unwrap_or(""))
             ),
             _ => format!(
-                "Short push to your topic <code>{}</code> on {}, with the top items",
-                e(view.topic.as_deref().unwrap_or("")),
-                e(view.ntfy_server.as_deref().unwrap_or("the ntfy server"))
+                "Short push message to your topic {} on {}, listing up to {} items",
+                topic_code(view.topic.as_deref().unwrap_or("")),
+                e(view.ntfy_server.as_deref().unwrap_or("the ntfy server")),
+                view.ntfy_max_items
             ),
         };
+        let checked = gone.is_none() && (form.destination == *destination || available.len() == 1);
         write!(
             choices,
-            r#"<label class="choice"><input type="radio" name="destination" value="{}"{}{}> <span class="destination-name">{}{}</span> <span class="choice-help">{help}</span></label>"#,
+            r#"<label class="choice"><input type="radio" name="destination" value="{}"{}{}{}> <span class="destination-name">{}{}</span> <span class="choice-help">{help}</span></label>"#,
             match destination {
                 DigestDestination::Ntfy => "ntfy",
                 _ => "email",
             },
-            if form.destination == *destination || available.len() == 1 {
-                " checked"
+            if checked { " checked" } else { "" },
+            if available.len() > 1 || gone.is_some() {
+                " required"
             } else {
                 ""
             },
-            if available.len() > 1 { " required" } else { "" },
+            if gone.is_some() {
+                r#" aria-describedby="destination-gone""#
+            } else {
+                ""
+            },
             icon(destination_icon(*destination)),
             destination_label(*destination),
         )
         .unwrap();
     }
-    let gone = view
-        .unavailable(form.destination)
-        .filter(|_| form.id.is_some())
-        .map(|reason| {
-            format!(
-                r#"<p class="field-help">This subscription sent to {}, which is not available now: {reason}.</p>"#,
-                destination_label(form.destination)
-            )
-        })
-        .unwrap_or_default();
-    if available.is_empty() {
-        choices = r#"<p class="field-help">No destination is set up for your account. The operator sets your email address or ntfy topic in the ArtiDezi configuration.</p>"#.into();
-    }
     format!(
-        r#"<fieldset><legend>Send to</legend><div class="destination-choices">{choices}</div>{gone}</fieldset>"#
+        r#"<fieldset><legend>Send to</legend>{note}<div class="destination-choices">{choices}</div></fieldset>"#
     )
 }
 
@@ -618,8 +674,8 @@ fn intro(view: &NotificationsView) -> String {
     }
     if view.destinations.ntfy.is_none() {
         to.push(format!(
-            "by ntfy to your topic <strong>{}</strong> on {}",
-            e(view.topic.as_deref().unwrap_or("")),
+            "by ntfy to your topic {} on <strong>{}</strong>",
+            topic_code(view.topic.as_deref().unwrap_or("")),
             e(view.ntfy_server.as_deref().unwrap_or(""))
         ));
     }
