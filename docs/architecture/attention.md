@@ -7,14 +7,15 @@ SPDX-License-Identifier: Apache-2.0
 # Attention and notifications
 
 Status: phase 1 is implemented: attention items of the first kinds, per-user snoozes and the
-Attention page ([user guide](../user-guide/attention.md)). Email digests from phase 2 are
+Attention page ([user guide](../user-guide/attention.md)). Digests from phase 2 are
 implemented too: self-service subscriptions with daily, weekly and immediate schedules and optional
-reminders ([user guide](../user-guide/attention.md#email-digests),
-[operator setup](../user-guide/operations.md#email-digests)). From phase 3,
+reminders, sent by email or [ntfy](#ntfy) ([user guide](../user-guide/attention.md#digests),
+operator setup for [email](../user-guide/operations.md#email-digests) and
+[ntfy](../user-guide/operations.md#ntfy-digests)). From phase 3,
 [observation](#observation) of people's activity and Renovate health is implemented, and so is the
 per-user [coverage preview](#coverage) ([user guide](../user-guide/attention.md#what-can-i-stop-watching)).
-Everything else on this page remains a proposal: coverage gaps for administrators, ntfy, a minimum
-item age and model commentary.
+Everything else on this page remains a proposal: coverage gaps for administrators, a minimum item
+age and model commentary.
 
 ## Goal
 
@@ -376,9 +377,9 @@ report it unsupported.
 
 ## Subscriptions
 
-Implemented so far: digests by email, with a name, a daily, weekly or immediate schedule, a scope,
-kinds and an optional reminder interval; see [Digest implementation](#digest-implementation). The
-rest of this section is the full proposal.
+Implemented so far: digests by email or ntfy, with a name, a destination, a daily, weekly or
+immediate schedule, a scope, kinds and an optional reminder interval; see
+[Digest implementation](#digest-implementation). The rest of this section is the full proposal.
 
 A user can have several subscriptions. Each has:
 
@@ -467,8 +468,9 @@ instance-wide, offered to administrators only, and never decide a row. Columns a
   observation off chose so, for example where Renovate does not run: the column is neutral and
   decides nothing.
 - **Your digests**: the subscriptions whose scope includes the project, with the needed kinds they
-  include and whether they deliver. A subscription delivers when it is enabled, its schedule and
-  scope are known, email is configured and the account has an address, no delivery failure is
+  include and whether they deliver. A subscription delivers when it is enabled, its schedule,
+  scope and destination are known, its own destination (email or ntfy) is configured and the
+  account has its address or topic, no delivery failure is
   recorded on it (`last_error`, cleared by the next accepted message, so it outlives a forgotten
   batch), and its latest digest neither failed nor waits for a retry.
 
@@ -513,7 +515,7 @@ outside the serialized controller operation and continues while automatic work i
 - An item counts as delivered only after the channel accepts the batch. A message has a cap; items
   beyond it ("N more") are not marked delivered, and the next run shows never-shown items first.
 - An immediate subscription's rate limit covers every attempt: its retries wait at least as long.
-- A crash after the mail server accepts a message can cause a duplicate.
+- A crash after the mail or ntfy server accepts a message can cause a duplicate.
 - Delivery failures show on the Account and Attention pages, not through the failing channel.
 
 A controller that is down cannot report itself. Monitor it externally.
@@ -522,8 +524,13 @@ A controller that is down cannot report itself. Monitor it externally.
 
 Subscriptions ([`attention_subscriptions`](../../crates/store/src/migrations/0019_attention_digests.sql))
 belong to an account ID and survive account reconciliation; every change increments their
-`version`, and forms carry it, so a stale form or a change from another window is refused. The
-address is the account's `email` in `ui_access`, read from configuration at each attempt.
+`version`, and forms carry it, so a stale form or a change from another window is refused. Each
+subscription has a `destination`, `email` or `ntfy`
+([migration](../../crates/store/src/migrations/0023_subscription_destinations.sql); earlier
+subscriptions are `email`). The address or topic is the account's `email` or `ntfy_topic` in
+`ui_access`, read from configuration at each attempt. The form offers only the destinations that
+are configured and that the account has; a subscription whose destination went away is kept, shown
+as not sent, and never switched to the other one.
 
 [`digests::schedule`](../../crates/orchestrator/src/digests.rs) stores each daily or weekly
 subscription's next run with the time zone it was computed in; weekly ones also store an ISO
@@ -553,18 +560,19 @@ count.
 
 [`digests::deliver`](../../crates/orchestrator/src/digests.rs) attempts due batches. Each attempt
 rebuilds the message from one read transaction: it cancels the batch if the subscription was
-deleted or paused, the account disabled, email unconfigured or the address removed. Before the
+deleted or paused, the account disabled, or its destination unconfigured or without the account's
+address or topic. Before the
 message goes to the mail server, a conditional update releases the batch only if it is still
 pending, its subscription still exists, is enabled and has the version the message was built from,
-and the account is still enabled at the same revision; it records that version and the address on
-the batch. If anything changed in the meantime, the attempt is built again, so a deletion, pause or
+and the account is still enabled at the same revision; it records that version and the address
+(or `ntfy:<topic>`) on the batch. If anything changed in the meantime, the attempt is built again, so a deletion, pause or
 edit during preparation is never missed. The items are those eligible and unresolved, visible to the account's current
 grants (System and instance items for administrators only), in the subscription's kinds and scope,
 and not snoozed by the user. An item is new when `attention_deliveries` has no row for its subject
 and episode in this subscription, or one with an older revision. No new item cancels the batch as
 "Nothing new." Episodes never delivered sort first, then revised items, then unchanged ones, each by
 age, so a daily revised item cannot crowd out a never-delivered one; the per-message cap cuts the
-rest, which are not recorded as delivered. Only after the SMTP server accepts the message does one transaction mark the
+rest, which are not recorded as delivered. Only after the SMTP or ntfy server accepts the message does one transaction mark the
 batch sent and record the listed items' revisions. Delivery rows of items forgotten after 30 days
 are removed.
 
@@ -574,12 +582,40 @@ operation, and each database call holds the connection lock only for its own que
 exchange holds no lock. It does not consult the automatic-work pause and makes no forge request.
 SMTP uses lettre with rustls and the platform verifier; messages carry `Auto-Submitted:
 auto-generated` and a per-instance `List-Id`, and headers are built only from trusted text.
+Both transports sit behind one `Transport` interface, which routes each rendered message to the
+transport of its destination.
+
+### ntfy
+
+[`digests::ntfy`](../../crates/orchestrator/src/digests/ntfy.rs) publishes with ureq (rustls, the
+platform verifier) to the configured server's root URL, using ntfy's JSON API, so titles and bodies
+need no header encoding. It authenticates with a bearer token or basic credentials from the secrets
+directory, sends them only to that server (redirects are not followed) and keeps them out of debug
+output. 2xx is acceptance. 408, 429, 5xx and transport failures are temporary and retried like SMTP
+4xx; every other status is permanent, with ntfy's own `error` text, plain and capped, in the
+failure. Configuration requires credentials, HTTPS except on a loopback address, valid topic names
+and a topic per account: topic names are disclosure, so topics must be readable only by their
+person, which only the server can enforce.
 
 ## Message content
 
 Every `action` item in a message is rendered by the controller, grouped by project, one line each:
 project, kind, age and link. Untrusted text is quoted, length-capped and escaped: control characters,
 HTML, embedded links and images, and anything that could inject mail headers.
+
+The ntfy message ([`digests::push`](../../crates/orchestrator/src/digests/push.rs)) is shorter. The
+title is built from trusted text only: "ArtiDezi `<instance>`: N need attention (M new)", or
+"Reminder: ArtiDezi `<instance>`: N still need attention". The plain-text body (`markdown: false`)
+starts with the kinds' summary and the subscription's name, then lists items by project with
+`[New]` markers, what is needed, the label, the untrusted title (defanged and capped at 80
+characters) and the age. At most `max_items_per_message` items (10 by default) are listed, and the
+body stays under 3,800 bytes, below ntfy's default 4,096-byte message limit, past which ntfy turns
+a message into an attachment or refuses it. Items are cut in selection order, so never-delivered
+ones are the last to go; what is cut is summarized as "…and N more on the Attention page" and not
+recorded as delivered. The click URL and a view button open the Attention page, a second button the
+notification settings. Priority is kept simple: 4 (high) when a listed new item needs a decision
+or is a system problem, 2 (low) for a reminder, 3 (default) otherwise. The tag is `bell`, or
+`repeat` for a reminder.
 
 Optional model commentary per subscription comes last. The current worker harnesses run with tools
 and credentials, so it needs a separate generation path with tools disabled by construction and
@@ -605,7 +641,7 @@ note shows when the user's digests were last sent and run next, or that the last
 1. Items of the first kinds and the Attention page. Everyone can see what would be sent.
    **Implemented**, except durable forge and discovery failure outcomes for System items.
 2. Subscriptions: email digests with the factual renderer and per-item snoozes, on daily, weekly or
-   immediate schedules with optional reminders (**implemented**). Then ntfy (proposed).
+   immediate schedules with optional reminders, then ntfy as a second destination (**implemented**).
 3. Observation-only human activity and updater health, then the per-user coverage preview
    (**implemented**). Users can now stop watching repositories one at a time. Coverage gaps for
    administrators remain proposed.

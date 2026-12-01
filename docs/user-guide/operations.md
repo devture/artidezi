@@ -132,7 +132,7 @@ use the secure default behind HTTPS.
 ### Email digests
 
 Users can subscribe to daily, weekly or immediate email digests of their
-[attention items](attention.md#email-digests). The feature is off until the instance has an SMTP
+[attention items](attention.md#digests). The feature is off until the instance has an SMTP
 server, a browser-facing base URL for links and an address for each account that should receive
 digests:
 
@@ -182,6 +182,61 @@ attempt sends the digest again. Temporary failures are retried after 1, 5, 30 an
 permanent refusals (5xx replies) are not. Failures appear on the user's **Account** and
 **Attention** pages and in the log, never by email. A controller that is down cannot report
 anything: monitor it externally.
+
+### ntfy digests
+
+Users can also choose push messages through an [ntfy](https://ntfy.sh/) server, per subscription
+([what they look like](attention.md#email-or-ntfy)). Like email, it needs `web_base_url`,
+`--ui-enabled` and a destination per account: the operator configures one server with
+ArtiDezi's credentials, and gives each account a topic on it. Users cannot enter a server, topic or
+URL:
+
+```yaml
+instance:
+  web_base_url: https://artidezi.example.com
+  notifications:
+    ntfy:
+      base_url: https://ntfy.example.com
+      token_ref: ntfy-token                    # an access token, in --secrets-dir
+      # or basic authentication instead:
+      # username: artidezi
+      # password_ref: ntfy-password
+      max_items_per_message: 10                # optional; 1 to 50
+      timeout_seconds: 30                      # optional
+ui_access:
+  schema_version: 1
+  accounts:
+    alice:
+      display_name: Alice
+      initial_password_hash: "..."
+      email: alice@example.com                 # optional: email and ntfy are independent
+      ntfy_topic: artidezi-alice
+```
+
+Anyone who can read a topic reads its messages, which name projects, repositories and forge titles,
+and on a server that lets anyone read, the topic name is all it takes. So topics must be
+access-controlled with ntfy's [access control](https://docs.ntfy.sh/config/#access-control):
+
+- deny anonymous access (`auth-default-access: deny-all`);
+- give ArtiDezi's ntfy account write-only access to the topics it publishes to, for example
+  `ntfy access artidezi 'artidezi-*' write-only`, and create its token with `ntfy token add artidezi`;
+- give each person read-only access to their own topic only, for example
+  `ntfy access alice artidezi-alice read-only`, and tell them to subscribe to it in the ntfy app
+  while signed in.
+
+Configuration enforces what it can: credentials are required (`token_ref`, or `username` with
+`password_ref`), `base_url` must use HTTPS unless the server is on a loopback address, topics are
+1 to 64 letters, digits, `-` and `_`, and no two accounts may share a topic. Whether the server
+restricts reading is up to the server.
+
+ArtiDezi publishes each message to the server's root URL with ntfy's JSON API: title, plain-text
+body (Markdown off), priority, a tag, the Attention page as its click URL and two view buttons.
+Credentials go to the configured server only: redirects are not followed. Delivery is the same as
+for email, with the same batches, checks before every attempt, rate limits and retries: rate
+limits (429), timeouts and server errors are retried, other refusals such as rejected credentials
+or a forbidden topic are not. Each subscription keeps its destination; one whose destination is no
+longer configured is not sent and says so on the user's **Account** and **Attention** pages, like
+one without an address.
 
 ## Configuration layers and current support
 

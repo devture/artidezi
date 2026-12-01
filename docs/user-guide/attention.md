@@ -159,7 +159,7 @@ without it, nothing is observed there.
 
 ## Snoozing
 
-**Snooze 7 days** hides an item from your page, your badge and your [email digests](#email-digests). The ▾ next to it offers **1 day**,
+**Snooze 7 days** hides an item from your page, your badge and your [digests](#digests). The ▾ next to it offers **1 day**,
 **7 days**, **30 days** and **Until it changes**. Snoozes are personal: other people still see the
 item. Any snooze ends early when the item changes, for example when a retried run fails for good and
 the item moves from **Stuck** to **Needs a decision**, or when the problem ends and later returns.
@@ -193,16 +193,20 @@ projects:
 
 Each period can be at most 90 days. Changes apply on the next maintenance pass after a restart.
 
-## Email digests
+## Digests
 
-ArtiDezi can email you a digest of what needs you, so you do not have to keep the page open. Set it
-up under **Account › Notifications**. Digests go to the address the operator set for your account;
-you cannot change it yourself. Without an address, or when the operator has not configured email
-(see [Email digests](operations.md#email-digests)), the section says so.
+ArtiDezi can send you a digest of what needs you, by email or as an [ntfy](https://ntfy.sh/) push
+message, so you do not have to keep the page open. Set it up under **Account › Notifications**.
+Digests go to the email address or ntfy topic the operator set for your account; you cannot change
+them yourself. The section names them, and says so when your account has neither or the operator
+has not configured email or ntfy (see [Email digests](operations.md#email-digests) and
+[ntfy digests](operations.md#ntfy-digests)).
 
 Each **subscription** has:
 
 - a **name**, shown in the digest;
+- **Send to**: **Email** or **ntfy**, whichever is set up for your account (see
+  [Email or ntfy](#email-or-ntfy));
 - **When**: daily at a time of day, weekly on a day at a time (both in your time zone, from
   **Account › Time zone**), or **As soon as something new appears**;
 - **Projects**: all projects you can read, now and later, only the ticked ones, or all except the
@@ -252,6 +256,34 @@ allowed message and arrive together. A failed delivery counts toward that limit,
 server is not tried more often. The same rule applies as for scheduled digests: a message is sent
 only when something is new, and lists everything open. A pending wait survives a restart.
 
+### Email or ntfy
+
+An email digest lists every item (up to the configured limit), with a link to each. An ntfy
+message is a short push for your phone or desktop, suited to an immediate subscription:
+
+- Its title counts what is open, for example "ArtiDezi production: 3 need attention (1 new)", or
+  "Reminder: ArtiDezi production: 3 still need attention".
+- Its body names the kinds and the subscription, then lists the top items grouped by project, one
+  line each with **[New]** markers, what is needed, the item, its quoted title and its age. Titles
+  are shortened more than in email, shown as plain text (Markdown is off) and their web addresses
+  are broken up.
+- It lists at most a configured number of items (10 by default) and stays under ntfy's message
+  size limit; the rest are summarized as "…and N more on the Attention page" and count as new next
+  time, like items beyond an email's limit.
+- Tapping it opens the **Attention** page; its buttons open the **Attention** page and your
+  notification settings.
+- Its priority is high when it lists something new that needs a decision (or, for administrators,
+  a new system problem), low for a reminder, and the default otherwise.
+
+To receive the messages, subscribe to your topic in the ntfy app or web app on the server the
+section names, signed in with the ntfy account the operator gave you. Your topic is private to you:
+do not share its name.
+
+Schedules, the 30-minute limit, reminders and retries work the same for both. If the operator
+removes your topic or address, or ntfy or email from the instance, the subscription is kept but
+not sent, and says why; it is never switched to the other destination by itself. Edit it to choose
+one that is set up.
+
 ### Reminders
 
 Without reminders, an item that stays open is mentioned again only alongside something new. With
@@ -274,12 +306,13 @@ Each subscription's card shows its schedule and reminder interval, its last run 
 how many items were new, that it was a reminder, or that nothing was new), its next run and the last
 delivery error. An immediate subscription shows its next run only while a message waits to be sent,
 and "Sends when something new appears" otherwise. Paused subscriptions are marked
-**Paused**. When digests cannot be sent at all, because email is not configured or your account has
-no address, cards and the **Attention** page say "Digests are not sent" instead of a next run. The
+**Paused**. Each card names its destination, **Email** or **ntfy**. When a subscription cannot be
+sent, because its destination is not configured or your account has no address or topic for it,
+its card and the **Attention** page say "Digests are not sent" and why, instead of a next run. The
 **Attention** page also notes when your last digest could not be sent. ArtiDezi retries a failed delivery a few times over about an hour and
 a half, then gives up until the next run; an immediate subscription's retries also keep to its
-30-minute limit. A refusal by the mail server, such as an unknown
-recipient, is not retried. Failures are never reported by email.
+30-minute limit. A refusal, such as an unknown recipient or an ntfy server that rejects ArtiDezi's
+credentials or does not let it write to your topic, is not retried. Failures are never reported by email.
 
 ## What can I stop watching?
 
@@ -298,7 +331,7 @@ and has these columns:
 | **Decisions & stuck** | **Assessed** when the project discovers pull requests here and its handlers publish. **Dry run** is not covered: a dry run raises no review or merge item. That includes open pull requests assessed in a dry run before the handler was switched to publish, until you evaluate them again on **Incoming changes**. **Paused** while automatic work is paused on **Workers**. **Not assessed** when no handler assesses pull requests here; bots' pull requests then arrive as **From people** items |
 | **From people** | **Observed** when issues, pull requests, comments, reviews and the target branches of bots' pull requests were read recently. Otherwise why not: **Catching up** while history from before observation began is read, **Stale**, **Failing**, **Unsupported** (for example a GitHub App without **Issues: Read**), **Not read yet**, **Long threads** (threads with more than 500 replies, which give no item), or **Off** when the project does not observe people |
 | **Renovate** | **Observed** with the Dependency Dashboard found; **No dashboard**, or why it is behind, as above. **Not observed by choice** when the project turns Renovate observation off, for example where Renovate does not run; that alone keeps nothing from **Safe to unwatch** |
-| **Your digests** | Your subscriptions that include the project, the kinds the row needs that each includes, whether one is paused or not delivered, and what is missing |
+| **Your digests** | Your subscriptions that include the project, with their destination (Email or ntfy) and the kinds the row needs that each includes, whether one is paused, not sent (its destination is not set up) or not delivered, and what is missing |
 | **Verdict** | See below, with every reason and a link to fix it |
 
 The verdict:
