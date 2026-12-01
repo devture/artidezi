@@ -1017,6 +1017,10 @@ pub struct StoredThread {
     /// Pull requests: the update time at which their reviews were last read.
     #[serde(default)]
     pub reviews_read_at: Option<Timestamp>,
+    /// Pull requests: a complete listing asked for their reviews to be read again. What was read
+    /// before stays evidence until then.
+    #[serde(default)]
+    pub reviews_due: bool,
     /// Complete open listings in a row that did not include this open thread.
     #[serde(default)]
     pub missing_from_full: u8,

@@ -179,7 +179,9 @@ read at a spread offset, and at most four repositories are read per tick. A pass
    comments and are not from a bot. Until a thread's history is read, it gives no item, and the
    `comments` signal is `catching_up`.
 4. **Reviews** of up to 20 open, non-draft pull requests whose update time changed since their
-   reviews were last read. A complete listing marks them all for reading again.
+   reviews were last read, newest first. A complete listing marks them all for reading again,
+   after the changed ones; what was read before stays evidence until then, so their items stay.
+   While reads remain, the `reviews` signal is `catching_up`.
 5. **Target branches** of up to five open bot pull requests that discovery has not reported.
    Discovery shares its complete open pull request listing, so this read is rare.
 6. **Renovate health**, derived from the stored threads without a request, every six hours by

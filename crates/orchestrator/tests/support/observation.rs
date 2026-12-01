@@ -376,3 +376,78 @@ fn waiting_long_for_a_reply_keeps_the_item_and_its_snooze() {
     assert_eq!(snoozes.len(), 1);
     assert_eq!(snoozes[0].until, Some(snooze_until));
 }
+
+fn signal(w: &World, name: &str) -> SignalStatus {
+    w.orchestrator
+        .db
+        .list_observation_signals()
+        .unwrap()
+        .into_iter()
+        .find(|signal| signal.signal == name)
+        .unwrap()
+        .status
+}
+
+#[test]
+fn reconciliation_keeps_items_while_reviews_are_read_again() {
+    let mut w = World::new();
+    watch(&mut w);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(40 * DAY);
+    // More open pull requests than one pass reads reviews of.
+    for number in 1..=21 {
+        w.forge.put_thread("org/role", pull(number, "ann", past));
+    }
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+    assert_eq!(signal(&w, "reviews"), SignalStatus::CatchingUp);
+    let second = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, second);
+    assert_eq!(signal(&w, "reviews"), SignalStatus::Current);
+    let mut backlog: Vec<_> = (1..=21).map(|n| people(n, "backlog")).collect();
+    backlog.sort();
+    assert_eq!(items(&mut w, second), backlog);
+    let before = w.orchestrator.db.list_attention_items().unwrap();
+    let snoozed = item(&w, "people:roles/role#21");
+    w.orchestrator
+        .db
+        .snooze_attention(
+            "reader",
+            &snoozed.subject,
+            snoozed.episode,
+            snoozed.revision,
+            Some(second + SignedDuration::from_secs(30 * DAY)),
+            second,
+        )
+        .unwrap();
+
+    // The daily complete listing marks every review for reading again, a pass reads 20, and
+    // what was read before still counts for the rest: nothing resolves, nothing reopens.
+    let full = enrolled + SignedDuration::from_secs(DAY + 1);
+    observe(&mut w, full);
+    assert_eq!(signal(&w, "reviews"), SignalStatus::CatchingUp);
+    assert_eq!(items(&mut w, full), backlog);
+    assert_eq!(w.orchestrator.db.list_attention_items().unwrap(), before);
+    assert_eq!(
+        w.orchestrator
+            .db
+            .list_attention_snoozes("reader")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A failed review read keeps the evidence too.
+    w.forge.fail_next_reviews("org/role");
+    let failed = full + SignedDuration::from_secs(601);
+    let errors = w.orchestrator.observe_repositories_at(failed).unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(signal(&w, "reviews"), SignalStatus::Failing);
+    assert_eq!(w.orchestrator.db.list_attention_items().unwrap(), before);
+    let caught_up = failed + SignedDuration::from_secs(601);
+    observe(&mut w, caught_up);
+    assert_eq!(signal(&w, "reviews"), SignalStatus::Current);
+    items(&mut w, caught_up);
+    assert_eq!(w.orchestrator.db.list_attention_items().unwrap(), before);
+}

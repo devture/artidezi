@@ -184,6 +184,7 @@ mod tests {
             ready_at: None,
             activity: vec![],
             reviews_read_at: None,
+            reviews_due: false,
             missing_from_full: 0,
             body: None,
         }

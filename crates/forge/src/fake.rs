@@ -40,6 +40,7 @@ struct State {
     /// Observation requests served, for tests that count forge load.
     observation_requests: u64,
     fail_next_observation: BTreeSet<String>,
+    fail_next_reviews: BTreeSet<String>,
 }
 
 /// Clones share the same in-memory state, so a test can keep a handle after boxing one for the
@@ -180,6 +181,15 @@ impl FakeForge {
             .lock()
             .unwrap()
             .fail_next_observation
+            .insert(remote.to_owned());
+    }
+
+    /// Fails the next review listing for `remote` with a temporary error.
+    pub fn fail_next_reviews(&self, remote: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .fail_next_reviews
             .insert(remote.to_owned());
     }
 
@@ -331,10 +341,11 @@ impl ForgeAdapter for FakeForge {
             .collect()
     }
     fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<MergeRequestReview>> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
+        let mut state = self.state.lock().unwrap();
+        if state.fail_next_reviews.remove(remote) {
+            return Err(ForgeError::Temporary("fake review outage".into()));
+        }
+        Ok(state
             .reviews
             .get(&(remote.into(), number))
             .cloned()

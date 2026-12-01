@@ -178,6 +178,7 @@ pub fn ingest_thread(
             ready_at: None,
             activity: Vec::new(),
             reviews_read_at: None,
+            reviews_due: false,
             missing_from_full: 0,
             body,
         });
@@ -671,18 +672,22 @@ impl Orchestrator {
                     }
                     pass.put(thread);
                 }
-                // Reviews of open pull requests are read again in the coming passes.
+                // Reviews of open pull requests are read again in the coming passes. What was read
+                // before stays evidence until then, so their items stay as they are.
                 let open_pulls: Vec<u64> = pass
                     .threads
                     .values()
                     .filter(|thread| {
-                        thread.open && thread.pull_request && thread.reviews_read_at.is_some()
+                        thread.open
+                            && thread.pull_request
+                            && thread.reviews_read_at.is_some()
+                            && !thread.reviews_due
                     })
                     .map(|thread| thread.number)
                     .collect();
                 for number in open_pulls {
                     let mut thread = pass.threads[&number].clone();
-                    thread.reviews_read_at = None;
+                    thread.reviews_due = true;
                     pass.put(thread);
                 }
             }
@@ -784,24 +789,28 @@ impl Orchestrator {
             ));
         }
 
-        // 4. Reviews of open pull requests that changed since their reviews were last read.
-        let mut stale_reviews: Vec<&StoredThread> = pass
-            .threads
-            .values()
-            .filter(|thread| {
-                thread.open
-                    && thread.pull_request
-                    && !thread.draft
-                    && thread.reviews_read_at != Some(thread.updated_at)
-            })
-            .collect();
-        stale_reviews.sort_by_key(|thread| std::cmp::Reverse(thread.updated_at));
+        // 4. Reviews of open pull requests that changed since their reviews were last read, or that
+        // a complete listing marked: changed ones first, newest first.
+        let reviews_stale = |thread: &StoredThread| {
+            thread.open
+                && thread.pull_request
+                && !thread.draft
+                && (thread.reviews_read_at != Some(thread.updated_at) || thread.reviews_due)
+        };
+        let mut stale_reviews: Vec<&StoredThread> =
+            pass.threads.values().filter(|t| reviews_stale(t)).collect();
+        stale_reviews.sort_by_key(|thread| {
+            (
+                thread.reviews_read_at == Some(thread.updated_at),
+                std::cmp::Reverse(thread.updated_at),
+            )
+        });
         let stale_reviews: Vec<u64> = stale_reviews
             .into_iter()
             .take(REVIEWS_PER_PASS)
             .map(|thread| thread.number)
             .collect();
-        let mut reviews_status = SignalUpdate::new(SIGNAL_REVIEWS, SignalStatus::Current, None);
+        let mut reviews_status = None;
         for number in stale_reviews {
             match forge.list_reviews(&remote, number) {
                 Ok(reviews) => {
@@ -824,6 +833,7 @@ impl Orchestrator {
                         });
                     }
                     thread.reviews_read_at = Some(thread.updated_at);
+                    thread.reviews_due = false;
                     pass.put(thread);
                 }
                 Err(error) => {
@@ -831,12 +841,23 @@ impl Orchestrator {
                         "observation {} #{number} reviews: {error}",
                         watch.key
                     ));
-                    reviews_status = failure(SIGNAL_REVIEWS, &error);
+                    reviews_status = Some(failure(SIGNAL_REVIEWS, &error));
                     break;
                 }
             }
         }
-        pass.signals.push(reviews_status);
+        pass.signals.push(reviews_status.unwrap_or_else(|| {
+            let behind = pass.threads.values().filter(|t| reviews_stale(t)).count();
+            if behind > 0 {
+                SignalUpdate::new(
+                    SIGNAL_REVIEWS,
+                    SignalStatus::CatchingUp,
+                    Some(format!("{behind} pull requests' reviews to read")),
+                )
+            } else {
+                SignalUpdate::new(SIGNAL_REVIEWS, SignalStatus::Current, None)
+            }
+        }));
 
         // 5. Target branches of open bot pull requests that discovery has not reported.
         let targets: Vec<u64> = pass
