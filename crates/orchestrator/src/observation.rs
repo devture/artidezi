@@ -309,17 +309,37 @@ pub struct ThreadContext<'a> {
     pub now: Timestamp,
 }
 
-fn people(reason: &'static str, since: Timestamp) -> Option<Classification> {
-    Some(Classification {
-        kind: AttentionKind::People,
+/// A thread's item: what it is about, from when, and whether its author has waited long enough to
+/// show it as waiting for a reply. Waiting longer changes only how it is shown, not what it is
+/// about, so it does not revise the item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadItem {
+    pub reason: &'static str,
+    pub since: Timestamp,
+    pub waiting_for_reply: bool,
+}
+
+impl ThreadItem {
+    pub fn classification(&self) -> Classification {
+        Classification {
+            kind: AttentionKind::People,
+            reason: self.reason,
+            since: self.since,
+        }
+    }
+}
+
+fn people(reason: &'static str, since: Timestamp) -> Option<ThreadItem> {
+    Some(ThreadItem {
         reason,
         since,
+        waiting_for_reply: false,
     })
 }
 
 /// Classifies an observed issue or pull request. Activity before enrollment stays silent; what is
 /// still unresolved at enrollment shows as backlog from then on.
-pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option<Classification> {
+pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option<ThreadItem> {
     if !thread.open || thread.author.eq_ignore_ascii_case(ctx.artidezi) {
         return None;
     }
@@ -408,13 +428,18 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
         return people("backlog", ctx.enrolled_at);
     }
     let unanswered = SignedDuration::from_secs(i64::from(ctx.unanswered_days) * 86_400);
-    if ctx.now - since >= unanswered {
-        return people("unanswered", since);
-    }
-    match trigger {
-        "comment" => None,
-        reason => people(reason, since),
-    }
+    let waiting_for_reply = ctx.now - since >= unanswered;
+    let reason = match trigger {
+        // The author's own comment needs nobody until it has waited.
+        "comment" if !waiting_for_reply => return None,
+        "comment" => "unanswered",
+        reason => reason,
+    };
+    Some(ThreadItem {
+        reason,
+        since,
+        waiting_for_reply,
+    })
 }
 
 /// Whether a pull request from a bot is assessed by one of the project's handlers. A target
@@ -987,9 +1012,10 @@ impl Orchestrator {
                                 watcher.project, watcher.repository_id, thread.number
                             ),
                             watcher.project.clone(),
-                            found,
+                            found.classification(),
                             AttentionDetails {
                                 label: format!("{remote_path} #{}", thread.number),
+                                waiting_for_reply: found.waiting_for_reply,
                                 untrusted_title: thread.title.clone(),
                                 forge_url: forge.map(|forge| {
                                     forge.thread_web_url(
@@ -1142,10 +1168,7 @@ mod tests {
             unanswered_days: 3,
             now: at(now),
         };
-        classify_thread(thread, &ctx).map(|found| {
-            assert_eq!(found.kind, AttentionKind::People);
-            (found.reason, found.since)
-        })
+        classify_thread(thread, &ctx).map(|found| (found.reason, found.since))
     }
 
     #[test]
@@ -1157,10 +1180,28 @@ mod tests {
         issue.record(reply(1, "ann", 150));
         issue.record(reply(2, "renovate", 160));
         assert_eq!(classify_at(&issue, true, 200), Some(("new_issue", at(100))));
-        // After three days without an answer, the same episode says so.
+        // After three days without an answer, the same item, about the same, says so.
         assert_eq!(
             classify_at(&issue, true, 100 + 3 * DAY),
-            Some(("unanswered", at(100)))
+            Some(("new_issue", at(100)))
+        );
+        let ctx = |now| ThreadContext {
+            enrolled_at: at(0),
+            is_bot: &bots,
+            artidezi: "artidezi",
+            covered: true,
+            unanswered_days: 3,
+            now: at(now),
+        };
+        assert!(
+            !classify_thread(&issue, &ctx(100 + 3 * DAY - 1))
+                .unwrap()
+                .waiting_for_reply
+        );
+        assert!(
+            classify_thread(&issue, &ctx(100 + 3 * DAY))
+                .unwrap()
+                .waiting_for_reply
         );
         // Anyone else answering resolves it.
         issue.record(reply(3, "bob", 300));

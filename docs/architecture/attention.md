@@ -217,10 +217,12 @@ have items of their own and are skipped.
 - A thread from a person waits from the earliest of its opening, reopening, leaving draft and its
   author's comments that no other person has answered since. Activity before a reopening or before
   a draft became ready is ignored. Drafts give nothing. A wait that began before enrollment is
-  `backlog` from enrollment; a wait of at least `unanswered_days` (three by default) is
-  `unanswered`; otherwise a wait that began by opening, reopening or leaving draft is
-  `new_issue`, `new_pull_request`, `reopened` or `ready_for_review`, and one that began with the
-  author's own comment gives nothing yet.
+  `backlog` from enrollment. A wait that began by opening, reopening or leaving draft is
+  `new_issue`, `new_pull_request`, `reopened` or `ready_for_review`; one that began with the
+  author's own comment gives nothing until it has lasted `unanswered_days` (three by default), then
+  `unanswered`. Once a wait has lasted that long, the item's details mark it `waiting_for_reply`
+  and it shows as "Waiting for a reply". That is a display field: the reason stays, so the
+  revision, snoozes and digests' New markers are unaffected by age alone.
 
 These items have the `people` kind and the `people_seconds` grace (an hour by default), so a quick
 answer keeps them off the page. Reopening, leaving draft and turning into a draft are recognized from

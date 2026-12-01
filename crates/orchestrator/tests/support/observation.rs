@@ -308,3 +308,71 @@ fn projects_can_turn_observation_signals_off() {
             .is_empty()
     );
 }
+
+/// Enrolls the watched repository with nothing open and returns the enrollment time.
+fn enroll(w: &mut World) -> Timestamp {
+    watch(w);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    observe(w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(w, enrolled);
+    assert!(
+        w.orchestrator
+            .db
+            .list_observed_repositories()
+            .unwrap()
+            .iter()
+            .all(|repository| repository.enrolled_at.is_some())
+    );
+    enrolled
+}
+
+fn item(w: &World, subject: &str) -> artidezi_store::model::AttentionItem {
+    w.orchestrator
+        .db
+        .list_attention_items()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.subject == subject)
+        .unwrap_or_else(|| panic!("no item {subject}"))
+}
+
+#[test]
+fn waiting_long_for_a_reply_keeps_the_item_and_its_snooze() {
+    let mut w = World::new();
+    let enrolled = enroll(&mut w);
+    let opened = enrolled + SignedDuration::from_secs(10);
+    w.forge
+        .put_thread("org/role", thread(7, "dave", "Feature idea", opened));
+    let pass = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, pass);
+    assert_eq!(items(&mut w, pass), vec![people(7, "new_issue")]);
+    let before = item(&w, "people:roles/role#7");
+    assert_eq!(before.needed(), "New issue");
+    let snooze_until = pass + SignedDuration::from_secs(30 * DAY);
+    w.orchestrator
+        .db
+        .snooze_attention(
+            "reader",
+            &before.subject,
+            before.episode,
+            before.revision,
+            Some(snooze_until),
+            pass,
+        )
+        .unwrap();
+
+    // Three days later, the author still waits: shown as waiting for a reply, but the item is
+    // about the same, so its snooze holds and digests do not see it as new.
+    let later = opened + SignedDuration::from_secs(3 * DAY);
+    items(&mut w, later);
+    let after = item(&w, "people:roles/role#7");
+    assert_eq!(after.needed(), "Waiting for a reply");
+    assert_eq!(
+        (after.episode, after.revision, after.reason.as_str()),
+        (before.episode, before.revision, "new_issue")
+    );
+    let snoozes = w.orchestrator.db.list_attention_snoozes("reader").unwrap();
+    assert_eq!(snoozes.len(), 1);
+    assert_eq!(snoozes[0].until, Some(snooze_until));
+}

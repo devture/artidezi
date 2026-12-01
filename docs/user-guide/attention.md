@@ -61,12 +61,13 @@ automatic work is paused.
 | **Ready for review** | A person's draft pull request left draft (on Forgejo and Gitea: lost its `WIP:` prefix) |
 | **Comment on bot PR**, **Changes requested** | A person commented on or reviewed a bot's pull request; it stays until someone else answers or the pull request closes |
 | **Bot PR, no handler** | A bot opened a pull request that no `assess` handler of the project takes, for example a bot no handler names or another target branch |
-| **Waiting for a reply** | The author has waited three days for anyone but themselves and bots, for example after replying to a maintainer's question |
+| **Waiting for a reply** | The author has waited three days for anyone but themselves and bots, for example after replying to a maintainer's question, or since opening it |
 | **Open, no reply** | Backlog: it was already waiting when ArtiDezi started observing the repository |
 
 An item ends when someone other than the author answers with a comment or a review, or when the
-issue or pull request is closed. A new issue that nobody answers turns into **Waiting for a reply**
-after three days, which ends any snooze of it. Drafts give no item until they are ready.
+issue or pull request is closed. A new issue that nobody answers shows **Waiting for a reply**
+after three days. It is still the same item: a snooze of it holds, and digests do not list it as
+new again. Drafts give no item until they are ready.
 The age counts from when the wait began.
 
 When ArtiDezi starts observing a repository, it reads only what is open then: what happened earlier

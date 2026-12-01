@@ -616,6 +616,11 @@ pub struct AttentionDetails {
     /// subjects ArtiDezi has no page of its own for, such as an observed issue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forge_url: Option<String>,
+    /// Activity from people: the author has waited long enough to show it as waiting for a
+    /// reply. A display field, so it changes no revision: becoming overdue neither ends a snooze
+    /// nor makes the item new again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting_for_reply: bool,
 }
 
 /// One classification of a subject by the attention projection.
@@ -659,6 +664,9 @@ impl AttentionItem {
 
     /// What is needed, in a few words, such as `Review needed`.
     pub fn needed(&self) -> &'static str {
+        if self.kind == AttentionKind::People && self.details.waiting_for_reply {
+            return "Waiting for a reply";
+        }
         match (self.kind, self.reason.as_str()) {
             (AttentionKind::Decision, "question") => "Answer needed",
             (AttentionKind::Decision, "review_needed") => "Review needed",
