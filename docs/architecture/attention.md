@@ -228,7 +228,7 @@ new enrollment, and people's items wait for it like on a new repository. The `co
 `reviews` signals' enrollment restarts then too.
 
 The inventory ([migration](../../crates/store/src/migrations/0021_attention_observation.sql)) keeps
-each repository's schedule, watermarks, enrollment time and Renovate health
+each repository's schedule, watermarks, last listing time, enrollment time and Renovate health
 (`observed_repositories`), each thread's state, author, draft flag, target branch, reopen and
 ready-for-review times and every reply from accounts the forge does not mark as bots
 (`observed_threads`, closed ones for 30 days so a reopening is recognized), and the freshness of
@@ -301,8 +301,11 @@ have items of their own and are skipped.
 These items have the `people` kind and the `people_seconds` grace (an hour by default), so a quick
 answer keeps them off the page. Reopening, leaving draft and turning into a draft are recognized from
 consecutive listings: a thread opened and made ready between two passes is simply new, and a close
-and reopen between two passes is missed. Forgejo and Gitea report a work-in-progress title prefix
-as a draft.
+and reopen between two passes is missed. Listings report only a thread's latest update, not when it
+was reopened or left draft, so such a change counts from the earliest it can have happened: the
+previous listing, allowing for clock differences, or the latest update listed before. A later edit,
+such as a new title, thus hides no reply made in between; a wait may start up to one interval early.
+Forgejo and Gitea report a work-in-progress title prefix as a draft.
 
 ### Renovate health
 

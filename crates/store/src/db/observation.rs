@@ -207,6 +207,7 @@ mod tests {
             enrolled_at: Some(at(0)),
             next_at: at(600),
             threads_watermark: Some(at(5)),
+            threads_listed_at: None,
             comments_watermark: None,
             last_full_at: Some(at(0)),
             renovate_checked_at: None,

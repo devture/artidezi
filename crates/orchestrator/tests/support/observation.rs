@@ -1323,3 +1323,44 @@ fn an_open_listing_too_large_for_one_read_is_not_asked_for_every_pass() {
     observe_reporting(&mut w, first + SignedDuration::from_secs(DAY));
     assert_eq!(w.forge.observation_requests(), 2);
 }
+
+#[test]
+fn edits_after_leaving_draft_do_not_hide_the_replies_before_them() {
+    let mut w = World::new();
+    let enrolled = enroll(&mut w);
+    // A person's draft and a covered Renovate draft, both listed as drafts.
+    let opened = enrolled + SignedDuration::from_secs(10);
+    let draft = |number, author| ObservedThread {
+        draft: true,
+        ..pull(number, author, opened)
+    };
+    w.forge.put_thread("org/role", draft(30, "dave"));
+    w.forge.put_thread("org/role", draft(31, "renovate[bot]"));
+    let pass = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, pass);
+    assert_eq!(items(&mut w, pass), vec![]);
+    // Before the next pass both leave draft; Bob answers Dave, Ann asks Renovate's pull request
+    // something, and then both titles change.
+    let ready = pass + SignedDuration::from_secs(100);
+    let replied = ready + SignedDuration::from_secs(100);
+    let renamed = replied + SignedDuration::from_secs(100);
+    w.forge
+        .add_comment("org/role", comment(40, 30, "bob", replied));
+    w.forge
+        .add_comment("org/role", comment(41, 31, "ann", replied));
+    for (number, author) in [(30, "dave"), (31, "renovate[bot]")] {
+        w.forge.put_thread(
+            "org/role",
+            ObservedThread {
+                title: "Update dependency to a new major version".into(),
+                updated_at: renamed,
+                comments: 1,
+                ..pull(number, author, opened)
+            },
+        );
+    }
+    let next = pass + SignedDuration::from_secs(601);
+    observe(&mut w, next);
+    // Dave was answered; Ann's request waits.
+    assert_eq!(items(&mut w, next), vec![people(31, "bot_comment")]);
+}

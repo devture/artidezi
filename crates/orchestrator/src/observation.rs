@@ -140,6 +140,32 @@ fn renovate_title(title: &str) -> bool {
     title == DASHBOARD_TITLE || RENOVATE_ACTION_TITLES.contains(&title)
 }
 
+/// The earliest a change of state first seen in this listing, such as a reopening or leaving
+/// draft, can have happened: after the previous listing, which still showed the old state, and
+/// after every update listed before. Listings report a thread's latest update, not when its state
+/// changed: an edit after the change, such as a new title, would otherwise move the change past
+/// the replies made in between and hide them.
+fn transition_at(
+    stored: Option<&StoredThread>,
+    listed: &ObservedThread,
+    repository: &ObservedRepository,
+) -> Timestamp {
+    let previous_listing = repository
+        .threads_listed_at
+        .map(|at| at - SignedDuration::from_secs(CLOCK_SKEW_SECONDS));
+    [
+        stored.map(|thread| thread.updated_at),
+        repository.threads_watermark,
+        previous_listing,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .map_or(listed.updated_at, |earliest| {
+        earliest.min(listed.updated_at)
+    })
+}
+
 /// Merges a listed thread into the inventory. `enrolling` marks the first listing, whose open
 /// threads are baseline: their past stays silent. So are threads created before people's
 /// activity began to be observed. Returns whether anything stored changed.
@@ -160,7 +186,8 @@ pub fn ingest_thread(
             });
         let baseline = !new;
         // An older thread first seen open after enrollment was closed then: it was reopened.
-        let reopened_at = (!enrolling && baseline && listed.open).then_some(listed.updated_at);
+        let reopened_at = (!enrolling && baseline && listed.open)
+            .then(|| transition_at(None, listed, repository));
         // Commented on before this listing reported it: those comments were not kept.
         let unlisted = repository.unlisted_comments.contains_key(&listed.number);
         return Some(StoredThread {
@@ -197,11 +224,12 @@ pub fn ingest_thread(
         });
     };
     let before = stored.clone();
+    let changed_at = transition_at(Some(stored), listed, repository);
     if listed.open && !stored.open {
-        stored.reopened_at = Some(listed.updated_at);
+        stored.reopened_at = Some(changed_at);
     }
     if stored.pull_request && stored.draft && !listed.draft && listed.open {
-        stored.ready_at = Some(listed.updated_at);
+        stored.ready_at = Some(changed_at);
     }
     stored.title = listed.title.clone();
     stored.author = listed.author.login.clone();
@@ -659,6 +687,7 @@ impl Orchestrator {
                         enrolled_at: None,
                         next_at: now + stagger(key, interval.min(120)),
                         threads_watermark: None,
+                        threads_listed_at: None,
                         comments_watermark: None,
                         last_full_at: None,
                         renovate_checked_at: None,
@@ -813,6 +842,8 @@ impl Orchestrator {
                 pass.put(changed);
             }
         }
+        // Changes this listing did not show happen after it.
+        pass.repository.threads_listed_at = Some(now);
         // A complete listing reports only open threads: had it moved the watermark, a thread
         // closed before the newest update it reported would never be listed closed. Only
         // enrollment and incremental listings move it.
@@ -1491,6 +1522,7 @@ mod tests {
             enrolled_at: enrolled.map(at),
             next_at: at(0),
             threads_watermark: None,
+            threads_listed_at: None,
             comments_watermark: None,
             last_full_at: None,
             renovate_checked_at: None,
@@ -1627,17 +1659,47 @@ mod tests {
         let mut pull = listed(3, "ann", 100);
         pull.pull_request = true;
         pull.draft = true;
-        let repo = repository(Some(0));
+        let mut repo = repository(Some(0));
         let mut thread = ingest_thread(None, &pull, &repo, false).unwrap();
         assert_eq!(classify_at(&thread, true, 200), None);
+        // Listed as a draft until a listing that, allowing for clock differences, showed the
+        // forge's state at 900; then left draft, and the latest update came at 1,000.
+        repo.threads_listed_at = Some(at(900 + CLOCK_SKEW_SECONDS));
         pull.draft = false;
         pull.updated_at = at(1_000);
         let thread = { ingest_thread(Some(&mut thread), &pull, &repo, false).unwrap() };
-        assert_eq!(thread.ready_at, Some(at(1_000)));
+        assert_eq!(thread.ready_at, Some(at(900)));
         assert_eq!(
             classify_at(&thread, true, 1_100),
-            Some(("ready_for_review", at(1_000)))
+            Some(("ready_for_review", at(900)))
         );
+    }
+
+    #[test]
+    fn edits_after_leaving_draft_or_reopening_do_not_hide_replies_in_between() {
+        let mut repo = repository(Some(0));
+        // A draft pull request and a closed issue, both last listed at 200.
+        let mut pull = listed(4, "ann", 100);
+        pull.pull_request = true;
+        pull.draft = true;
+        let mut ready = ingest_thread(None, &pull, &repo, false).unwrap();
+        let mut issue = listed(5, "ann", 100);
+        issue.open = false;
+        let mut reopened = ingest_thread(None, &issue, &repo, false).unwrap();
+        repo.threads_listed_at = Some(at(200 + CLOCK_SKEW_SECONDS));
+        // Before the next listing, each changes state at 300, Bob answers at 400, and a new
+        // title at 500 is the latest update listed.
+        for (stored, listed) in [(&mut ready, &mut pull), (&mut reopened, &mut issue)] {
+            listed.draft = false;
+            listed.open = true;
+            listed.title = "Crash on start with an empty configuration".into();
+            listed.updated_at = at(500);
+            ingest_thread(Some(&mut *stored), listed, &repo, false).unwrap();
+            stored.record(reply(stored.number * 10, "bob", 400));
+            // The change counts from the previous listing: Bob's answer is not before it.
+            assert_eq!(stored.boundary(), at(200));
+            assert_eq!(classify_at(stored, true, 600), None);
+        }
     }
 
     /// A small deterministic generator, so the property test needs no extra dependency.
@@ -2091,7 +2153,8 @@ mod tests {
         closed.open = true;
         closed.updated_at = at(10 * DAY + 90);
         let again = ingest_thread(Some(&mut known), &closed, &repo, false).unwrap();
-        assert_eq!(again.reopened_at, Some(at(10 * DAY + 90)));
+        // No earlier than the update that the listing showing it closed reported.
+        assert_eq!(again.reopened_at, Some(at(10 * DAY + 50)));
         // Listing it again unchanged changes nothing.
         assert!(ingest_thread(Some(&mut known), &closed, &repo, false).is_none());
     }

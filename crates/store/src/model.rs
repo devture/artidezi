@@ -934,6 +934,10 @@ pub struct ObservedRepository {
     /// Forge time of the newest thread update seen; the next listing starts there.
     #[serde(default)]
     pub threads_watermark: Option<Timestamp>,
+    /// When issues and pull requests were last listed, by ArtiDezi's clock. A change of state
+    /// that listing did not show happened after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads_listed_at: Option<Timestamp>,
     #[serde(default)]
     pub comments_watermark: Option<Timestamp>,
     #[serde(default)]
