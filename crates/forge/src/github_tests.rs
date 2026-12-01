@@ -261,3 +261,27 @@ fn refuses_redirects_and_redacts_error_bodies() {
         assert_eq!(mock.requests.lock().unwrap().len(), 1);
     }
 }
+
+#[test]
+fn comment_listings_larger_than_one_read_are_refused_as_too_large() {
+    let server = mock_server(|path, _| {
+        assert!(
+            path.starts_with("/repos/o/r/issues/comments?since="),
+            "{path}"
+        );
+        let page: u64 = path.rsplit("page=").next().unwrap().parse().unwrap();
+        let page: Vec<Value> = (1..=100)
+            .map(|n| {
+                json!({"id": n + 100 * page, "user": {"login": "ann", "type": "User"},
+                    "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                    "issue_url": "https://api.github.com/repos/o/r/issues/1"})
+            })
+            .collect();
+        (200, Value::Array(page), String::new())
+    });
+    let error =
+        all_comments(&server.reader, "/repos/o/r/issues/comments?since=x", None).unwrap_err();
+    assert!(matches!(error, ForgeError::TooLarge(_)), "{error}");
+    assert!(!error.is_temporary());
+    assert_eq!(server.requests.lock().unwrap().len(), MAX_OBSERVATION_PAGES);
+}

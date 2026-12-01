@@ -190,6 +190,7 @@ pub fn ingest_thread(
             replies_overflow: false,
             reviews_read_at: None,
             reviews_due: false,
+            history_due: false,
             missing_from_full: 0,
             read_failures: Default::default(),
             body,
@@ -567,6 +568,7 @@ fn enroll_people(
     now: Timestamp,
 ) {
     pass.repository.people_enrolled_at = Some(now);
+    pass.people_enrolled = true;
     if enrolling {
         return;
     }
@@ -578,6 +580,7 @@ fn enroll_people(
         let bot_issue = !thread.pull_request && is_bot(&thread.author, thread.author_bot);
         thread.baseline = true;
         thread.history_known = bot_issue || thread.comments == 0;
+        thread.history_due = false;
         thread.activity = Vec::new();
         thread.replies_overflow = false;
         thread.reviews_read_at = None;
@@ -605,6 +608,9 @@ struct Pass {
     threads: BTreeMap<u64, StoredThread>,
     changed: BTreeSet<u64>,
     signals: Vec<SignalUpdate>,
+    /// People's activity was enrolled in this pass: the `comments` and `reviews` signals restart
+    /// their enrollment.
+    people_enrolled: bool,
 }
 
 impl Pass {
@@ -689,6 +695,7 @@ impl Orchestrator {
             threads,
             changed: BTreeSet::new(),
             signals: Vec::new(),
+            people_enrolled: false,
         };
         pass.repository.next_at =
             now + SignedDuration::from_secs(i64::from(settings.interval_seconds));
@@ -728,7 +735,7 @@ impl Orchestrator {
         }
         let remote = watch.remote.clone();
         let enrolling = pass.repository.enrolled_at.is_none();
-        let full = enrolling
+        let mut full = enrolling
             || pass.repository.last_full_at.is_none_or(|last| {
                 (now - last).as_secs() >= i64::from(settings.full_reconciliation_seconds)
             });
@@ -739,7 +746,22 @@ impl Orchestrator {
         } else {
             pass.repository.threads_watermark
         };
-        let listed = match forge.list_threads(&remote, since) {
+        // An incremental listing too large for one read, such as after a long outage, would be
+        // refused again on every pass: the complete open listing replaces it once.
+        let mut caught_up = None;
+        let listing = match forge.list_threads(&remote, since) {
+            Err(ForgeError::TooLarge(detail)) if since.is_some() => {
+                errors.push(format!(
+                    "observation {}: {detail}; listing every open issue and pull request instead",
+                    watch.key
+                ));
+                caught_up = since;
+                full = true;
+                forge.list_threads(&remote, None)
+            }
+            listing => listing,
+        };
+        let listed = match listing {
             Ok(listed) => listed,
             Err(error) => {
                 pass.signals.push(failure(SIGNAL_THREADS, &error));
@@ -747,7 +769,10 @@ impl Orchestrator {
                     for signal in [SIGNAL_COMMENTS, SIGNAL_REVIEWS, SIGNAL_RENOVATE] {
                         pass.signals.push(failure(signal, &error));
                     }
-                    // Missing credentials or permissions do not come back by asking often.
+                }
+                // Missing credentials or permissions do not come back by asking often, nor does a
+                // complete listing shrink soon.
+                if matches!(error, ForgeError::Unsupported(_) | ForgeError::TooLarge(_)) {
                     pass.repository.next_at = now
                         + SignedDuration::from_secs(i64::from(
                             settings.full_reconciliation_seconds,
@@ -782,15 +807,19 @@ impl Orchestrator {
         // closed before the newest update it reported would never be listed closed. Only
         // enrollment and incremental listings move it.
         let newest = listed.iter().map(|thread| thread.updated_at).max();
+        let skewed_now = now - SignedDuration::from_secs(CLOCK_SKEW_SECONDS);
         pass.repository.threads_watermark = match (pass.repository.threads_watermark, newest) {
+            // Replacing an incremental listing too large to read, the complete listing moves the
+            // watermark past the changes it stood for. Threads closed meanwhile are not listed
+            // again: missing from this and the next complete listing, which is due next pass,
+            // they count as closed.
+            _ if caught_up.is_some() => newest.max(Some(skewed_now)),
             (Some(old), _) if full && !enrolling => Some(old),
             (Some(old), Some(new)) => Some(old.max(new)),
-            (old, new) => new
-                .or(old)
-                .or(Some(now - SignedDuration::from_secs(CLOCK_SKEW_SECONDS))),
+            (old, new) => new.or(old).or(Some(skewed_now)),
         };
         if full {
-            pass.repository.last_full_at = Some(now);
+            pass.repository.last_full_at = caught_up.is_none().then_some(now);
             if !enrolling {
                 let missing: Vec<u64> = pass
                     .threads
@@ -836,6 +865,13 @@ impl Orchestrator {
         } else {
             // Nothing is kept current meanwhile: observing people again enrolls them afresh.
             pass.repository.people_enrolled_at = None;
+            for signal in [SIGNAL_COMMENTS, SIGNAL_REVIEWS] {
+                pass.signals.push(SignalUpdate::new(
+                    signal,
+                    SignalStatus::NotObserved,
+                    Some("no project watching this repository observes people".to_owned()),
+                ));
+            }
         }
 
         // 6. Renovate health, from the inventory, at its slow cadence or when its issues changed.
@@ -878,7 +914,12 @@ impl Orchestrator {
         pass.signals.push(SignalUpdate::new(
             SIGNAL_THREADS,
             SignalStatus::Current,
-            None,
+            caught_up.map(|since| {
+                format!(
+                    "the issues and pull requests updated since {since} were more than one \
+                     listing reports; every open one was listed instead"
+                )
+            }),
         ));
         self.save_pass(pass, now)
     }
@@ -905,6 +946,7 @@ impl Orchestrator {
             .repository
             .comments_watermark
             .unwrap_or(enrolled_at - SignedDuration::from_secs(CLOCK_SKEW_SECONDS));
+        let mut comments_note = None;
         match forge.list_comments_since(remote, comments_since) {
             Ok(comments) => {
                 // Each thread's replies are recorded together, whatever order the forge lists.
@@ -951,21 +993,59 @@ impl Orchestrator {
                     pass.repository.comments_watermark = Some(comments_since);
                 }
             }
+            Err(ForgeError::TooLarge(detail)) => {
+                // Asking again would be refused on every pass. A comment moves its thread's update
+                // time, so the threads updated since the watermark have each conversation read
+                // again, a few per pass, and the listing continues from now. Meanwhile what was
+                // read stays evidence, so their items stay.
+                let threshold = comments_since - SignedDuration::from_secs(CLOCK_SKEW_SECONDS);
+                let reread: Vec<u64> = pass
+                    .threads
+                    .values()
+                    .filter(|thread| {
+                        thread.open
+                            && thread.history_known
+                            && !thread.history_due
+                            && !thread.replies_overflow
+                            && thread.updated_at >= threshold
+                            && (thread.pull_request || !is_bot(&thread.author, thread.author_bot))
+                    })
+                    .map(|thread| thread.number)
+                    .collect();
+                for &number in &reread {
+                    let mut thread = pass.threads[&number].clone();
+                    thread.history_due = true;
+                    pass.put(thread);
+                }
+                pass.repository.comments_watermark =
+                    Some(now - SignedDuration::from_secs(CLOCK_SKEW_SECONDS));
+                let note = format!(
+                    "the comments since {comments_since} were more than one listing reports; \
+                     {} open threads updated since are read again",
+                    reread.len()
+                );
+                errors.push(format!(
+                    "observation {} comments: {detail}; {note}",
+                    watch.key
+                ));
+                comments_note = Some(note);
+            }
             Err(error) => {
                 errors.push(format!("observation {} comments: {error}", watch.key));
                 pass.signals.push(failure(SIGNAL_COMMENTS, &error));
             }
         }
 
-        // 3. History of threads open at enrollment, a few per pass. A bot's issue, such as a
-        // dashboard, needs none.
+        // 3. History of threads open at enrollment, a few per pass, and conversations read again.
+        // A bot's issue, such as a dashboard, needs none.
         let needs_history = |thread: &StoredThread| {
             thread.open
-                && !thread.history_known
+                && (!thread.history_known || thread.history_due)
                 && (thread.pull_request || !is_bot(&thread.author, thread.author_bot))
         };
         // Threads opened since enrollment first: they are new, and only missed a comment. Threads
-        // whose reads failed wait for their retry, then come last.
+        // read again come after every thread whose history is unknown, since they still have
+        // their items. Threads whose reads failed wait for their retry, then come last.
         let mut backfill: Vec<&StoredThread> = pass
             .threads
             .values()
@@ -974,6 +1054,7 @@ impl Orchestrator {
         backfill.sort_by_key(|thread| {
             (
                 thread.read_failures.contains_key(READ_COMMENTS),
+                thread.history_known,
                 thread.baseline,
                 thread.number,
             )
@@ -994,6 +1075,7 @@ impl Orchestrator {
                             .map(comment_reply),
                     );
                     thread.history_known = true;
+                    thread.history_due = false;
                     thread.read_failures.remove(READ_COMMENTS);
                     pass.put(thread);
                 }
@@ -1023,11 +1105,22 @@ impl Orchestrator {
                 .values()
                 .filter(|thread| needs_history(thread))
                 .collect();
-            let mut detail = Vec::new();
+            let mut detail: Vec<String> = comments_note.into_iter().collect();
             if !behind.is_empty() {
+                let unknown = behind.iter().filter(|thread| !thread.history_known).count();
+                let mut reading = Vec::new();
+                if unknown > 0 {
+                    reading.push(format!("{unknown} threads from before enrollment to read"));
+                }
+                if unknown < behind.len() {
+                    reading.push(format!(
+                        "{} threads to read again after more comments than one listing reports",
+                        behind.len() - unknown
+                    ));
+                }
                 detail.push(format!(
-                    "{} threads from before enrollment to read{}",
-                    behind.len(),
+                    "{}{}",
+                    reading.join(", "),
                     failing_reads(&behind, READ_COMMENTS)
                 ));
             }
@@ -1182,7 +1275,12 @@ impl Orchestrator {
         }
     }
 
-    fn save_pass(&self, pass: Pass, now: Timestamp) -> Result<()> {
+    fn save_pass(&self, mut pass: Pass, now: Timestamp) -> Result<()> {
+        if pass.people_enrolled {
+            for update in &mut pass.signals {
+                update.enrolled |= [SIGNAL_COMMENTS, SIGNAL_REVIEWS].contains(&update.signal);
+            }
+        }
         let changed: Vec<StoredThread> = pass
             .changed
             .iter()

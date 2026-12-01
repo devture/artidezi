@@ -147,6 +147,13 @@ impl CommentResponse {
 /// Pages of a listing read before refusing it as too large for one observation pass.
 const MAX_OBSERVATION_PAGES: u32 = 40;
 
+fn too_large(path: &str) -> ForgeError {
+    ForgeError::TooLarge(format!(
+        "{path}: more than {} entries; too large to observe",
+        MAX_OBSERVATION_PAGES * 50
+    ))
+}
+
 #[derive(Deserialize)]
 struct RefInfo {
     #[serde(rename = "ref")]
@@ -315,6 +322,10 @@ impl ForgejoForge {
                     "{path}: the listing changed while reading it; retry"
                 )));
             }
+            // A listing reported larger than one read accepts is refused at its first page.
+            if total.is_some_and(|total| total > MAX_OBSERVATION_PAGES as usize * 50) {
+                return Err(too_large(path));
+            }
             expected = total;
             let short = batch.is_empty();
             items.extend(batch);
@@ -330,10 +341,7 @@ impl ForgejoForge {
                 _ => {}
             }
         }
-        Err(ForgeError::Other(format!(
-            "{path}: more than {} entries; too large to observe",
-            MAX_OBSERVATION_PAGES * 50
-        )))
+        Err(too_large(path))
     }
 
     /// Streams a plaintext job log into `consume`, bounded like every collected CI log.
@@ -1280,6 +1288,22 @@ mod tests {
         let forge = ForgejoForge::new(&url, "token", "artidezi");
         let error = forge.list_threads("o/r", None).unwrap_err();
         assert!(error.is_temporary(), "{error}");
+    }
+
+    #[test]
+    fn a_listing_larger_than_one_read_is_refused_at_its_first_page() {
+        // Any second page would panic the stub and fail the read as an outage instead.
+        let first: Vec<Value> = (1..=50).map(|n| issue(n, "ann", 7, None, false)).collect();
+        let url = serve_listing(vec![(
+            "/issues?state=all&since=2026-01-01T00:00:00Z&limit=50&page=1".into(),
+            2_001,
+            Value::Array(first),
+        )]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        let since = "2026-01-01T00:00:00Z".parse().unwrap();
+        let error = forge.list_threads("o/r", Some(since)).unwrap_err();
+        assert!(matches!(error, ForgeError::TooLarge(_)), "{error}");
+        assert!(!error.is_temporary());
     }
 
     #[test]

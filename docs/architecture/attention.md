@@ -174,15 +174,28 @@ read at a spread offset, and at most four repositories are read per tick. A pass
    Closing and reopening move the update time, so incremental listings see them. A complete listing
    does not move the watermark: it reports only open threads, so a thread closed before the newest
    update it reported would otherwise never be listed closed. An open thread missing from two
-   complete listings in a row counts as closed.
+   complete listings in a row counts as closed. An incremental listing with more entries than one
+   listing reports, such as after an outage of some hours, would be refused on every pass: the
+   pass lists every open thread instead and moves the watermark to the newest update it reported
+   or to ten minutes before the pass, whichever is later. The next pass lists every open thread
+   again, so a thread closed meanwhile counts as closed then. The `threads` signal's detail and
+   the logs say so. A complete listing that is itself too large is retried after the complete-listing
+   interval rather than every pass.
 2. **Conversation comments** of the repository since their own watermark. On enrollment it starts
    ten minutes before enrollment; earlier replies come from the backfill. A comment on a thread no
    listing has reported yet, such as one opened after this pass's issue listing, is not kept, but
    its thread number is (`unlisted_comments`, for two complete-listing intervals): once listed,
-   that thread's whole conversation is read before it gives an item.
+   that thread's whole conversation is read before it gives an item. A listing with more
+   comments than one listing reports would be refused on every pass: instead, it continues from
+   ten minutes before the pass, and every open thread updated since the old watermark (a comment
+   moves its thread's update time) has its conversation read again by the backfill
+   (`history_due`). What was read before stays evidence until then, so items stay as they were
+   rather than becoming backlog, and nothing is skipped. The `comments` signal's detail and the
+   logs say so; the signal is `catching_up` until the threads are read.
 3. **Backfill**: every comment of up to ten threads per pass that were open at enrollment and had
-   comments, including bots' pull requests but not bots' issues, and of threads with unlisted
-   comments, which come first. The read replaces the thread's comments, so a deleted one goes. Until a thread's history (and,
+   comments, including bots' pull requests but not bots' issues, of threads with unlisted
+   comments, which come first, and of threads read again after a comment listing too large,
+   which come after every thread whose history is unknown. The read replaces the thread's comments, so a deleted one goes. Until a thread's history (and,
    for a pull request open at enrollment, its reviews) is read, it gives no item, and the
    `comments` signal is `catching_up`.
 4. **Reviews** of up to 20 open, non-draft pull requests whose update time changed since their
@@ -200,13 +213,14 @@ read at a spread offset, and at most four repositories are read per tick. A pass
    default, on complete listings and when a Renovate issue changed.
 
 Steps 2 to 5 serve only classification of people's activity: when no project watching the
-repository keeps `people` on, they are skipped and their signals are not updated, and the
-repository's people enrollment (`people_enrolled_at`) is cleared. When a project observes people
+repository keeps `people` on, they are skipped, the `comments` and `reviews` signals are
+`not_observed`, and the repository's people enrollment (`people_enrolled_at`) is cleared. When a project observes people
 there again, people's activity is enrolled afresh, as on enrollment: the comment watermark starts
 ten minutes before then, since the comments made meanwhile may be more than one listing reports,
 every stored thread becomes baseline, and open threads with comments have their history and
 reviews read again by the backfill and review steps. What is unresolved then is backlog from the
-new enrollment, and people's items wait for it like on a new repository.
+new enrollment, and people's items wait for it like on a new repository. The `comments` and
+`reviews` signals' enrollment restarts then too.
 
 The inventory ([migration](../../crates/store/src/migrations/0021_attention_observation.sql)) keeps
 each repository's schedule, watermarks, enrollment time and Renovate health
@@ -214,9 +228,12 @@ each repository's schedule, watermarks, enrollment time and Renovate health
 ready-for-review times and every reply from accounts the forge does not mark as bots
 (`observed_threads`, closed ones for 30 days so a reopening is recognized), and the freshness of
 each signal (`observation_signals`: `threads`, `comments`, `reviews` and `renovate`, each with its
-enrollment, last attempt, last success, status and a trusted detail). A failed read keeps the
-evidence and marks its signal `failing`; credentials that cannot observe mark it `unsupported` and
-retry daily. A read of one thread's history, reviews or target that fails for that thread alone,
+enrollment, last attempt, last success, status and a trusted detail). The status is `current`,
+`catching_up`, `unknown` (read, but no Renovate dashboard found), `unsupported`, `failing` or
+`not_observed`; the last two keep the last success as it was. A failed read keeps the evidence and
+marks its signal `failing`; credentials that cannot observe mark it `unsupported` and retry daily.
+Adapters report a listing with more entries than one listing reports as an error of its own
+(`ForgeError::TooLarge`), distinct from outages, rate limits and rejected credentials. A read of one thread's history, reviews or target that fails for that thread alone,
 such as a conversation over the listing limit, is noted on the thread (`read_failures`) and retried
 after one interval, then twice as long after each further failure, up to the complete-listing
 interval. Meanwhile the other threads are read, the thread keeps its signal `catching_up` and the
@@ -340,7 +357,7 @@ for Renovate costs the issue listing alone. Each adapter declares its support
 | Credentials | The forge token | A separate one-repository token with Metadata, Issues and Pull requests read; without Issues: Read on the installation every signal is `unsupported` |
 | Bots | Gitea's `Bot` user type and negative IDs; Forgejo marks none | The `Bot` user type |
 | Drafts | Work-in-progress title prefix | The draft flag |
-| Limit per listing | 2,000 entries | 2,000 entries |
+| Limit per listing | 2,000 entries; a larger `X-Total-Count` is refused at the first page | 2,000 entries, refused after 20 pages |
 | Target branch | `/pulls/{number}` | `/pulls/{number}` with the observation token, conditionally |
 
 The [fake adapter](../../crates/forge/src/fake.rs) supports observation for tests; other adapters

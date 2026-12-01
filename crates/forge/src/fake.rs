@@ -246,8 +246,8 @@ impl FakeForge {
 
     fn unreadable(state: &State, remote: &str, number: u64) -> Result<()> {
         if state.unreadable.contains(&(remote.to_owned(), number)) {
-            return Err(ForgeError::Other(format!(
-                "#{number}: more than 2000 entries; too large to observe"
+            return Err(ForgeError::TooLarge(format!(
+                "#{number}: more than {OBSERVATION_LISTING_LIMIT} entries; too large to observe"
             )));
         }
         Ok(())
@@ -357,7 +357,7 @@ impl ForgeAdapter for FakeForge {
     }
     fn list_threads(&self, remote: &str, since: Option<Timestamp>) -> Result<Vec<ObservedThread>> {
         let state = self.observe(remote)?;
-        Ok(state
+        let threads: Vec<ObservedThread> = state
             .threads
             .iter()
             .filter(|((r, _), thread)| {
@@ -368,7 +368,14 @@ impl ForgeAdapter for FakeForge {
                     }
             })
             .map(|(_, thread)| thread.clone())
-            .collect())
+            .collect();
+        // As the real adapters refuse a listing too large for one pass.
+        if threads.len() > OBSERVATION_LISTING_LIMIT {
+            return Err(ForgeError::TooLarge(format!(
+                "issues: more than {OBSERVATION_LISTING_LIMIT} entries; too large to observe"
+            )));
+        }
+        Ok(threads)
     }
     fn list_comments_since(&self, remote: &str, since: Timestamp) -> Result<Vec<ObservedComment>> {
         let state = self.observe(remote)?;
@@ -380,7 +387,7 @@ impl ForgeAdapter for FakeForge {
             .collect();
         // As the real adapters refuse a listing too large for one pass.
         if comments.len() > OBSERVATION_LISTING_LIMIT {
-            return Err(ForgeError::Other(format!(
+            return Err(ForgeError::TooLarge(format!(
                 "comments: more than {OBSERVATION_LISTING_LIMIT} entries; too large to observe"
             )));
         }

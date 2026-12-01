@@ -711,9 +711,10 @@ impl ForgeAdapter for GithubForge {
                     return Ok(threads);
                 }
             }
-            Err(invalid(
-                "GitHub issue listing is too large to observe in one pass",
-            ))
+            Err(ForgeError::TooLarge(format!(
+                "GitHub issue listing has more than {} entries; too large to observe in one pass",
+                super::MAX_OBSERVATION_PAGES * 100
+            )))
         })
     }
     fn list_comments_since(

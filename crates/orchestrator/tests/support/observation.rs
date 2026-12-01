@@ -892,6 +892,14 @@ fn observing_people_again_enrolls_them_afresh() {
     let quiet = enrolled + SignedDuration::from_secs(601);
     observe(&mut w, quiet);
     assert!(items(&mut w, quiet).is_empty());
+    // What nobody asks for says so, rather than looking current or failing.
+    for name in ["comments", "reviews"] {
+        assert_eq!(signal(&w, name), SignalStatus::NotObserved);
+        assert_eq!(
+            signal_detail(&w, name),
+            "no project watching this repository observes people"
+        );
+    }
 
     // Observing people again starts from now: the comment listing is not refused, and the
     // history of each open thread is read instead, a few per pass.
@@ -900,6 +908,14 @@ fn observing_people_again_enrolls_them_afresh() {
     observe(&mut w, again);
     assert_eq!(items(&mut w, again), vec![people(1, "backlog")]);
     assert_eq!(signal(&w, "comments"), SignalStatus::Current);
+    // The signals' enrollment restarts with people's.
+    for name in ["comments", "reviews"] {
+        assert_eq!(signal_row(&w, name).enrolled_at, again, "{name}");
+    }
+    assert_eq!(
+        signal_row(&w, "threads").enrolled_at,
+        t0 + SignedDuration::from_secs(120)
+    );
     // Answered since: resolved on the next pass.
     w.forge.add_comment(
         "org/role",
@@ -995,4 +1011,246 @@ fn renovate_activity_outlives_forgotten_pull_requests() {
     observe(&mut w, now);
     // 33 days after its last activity Renovate is not stale yet, with a 60-day threshold.
     assert!(items(&mut w, now).is_empty(), "{:?}", items(&mut w, now));
+}
+
+fn signal_row(w: &World, name: &str) -> artidezi_store::model::ObservationSignal {
+    w.orchestrator
+        .db
+        .list_observation_signals()
+        .unwrap()
+        .into_iter()
+        .find(|signal| signal.signal == name)
+        .unwrap()
+}
+
+/// Runs observation and returns the errors it reports.
+fn observe_reporting(w: &mut World, now: Timestamp) -> Vec<String> {
+    w.orchestrator.observe_repositories_at(now).unwrap()
+}
+
+#[test]
+fn comments_too_many_for_one_listing_have_their_threads_read_again() {
+    let mut w = World::new();
+    let enrolled = enroll(&mut w);
+    // Ann's issue waits; Bob's and Dave's issues wait too, and twelve conversations are going on.
+    let opened = enrolled + SignedDuration::from_secs(10);
+    w.forge
+        .put_thread("org/role", thread(1, "ann", "Crash on start", opened));
+    for number in 3..=14 {
+        w.forge
+            .put_thread("org/role", thread(number, "erin", "Question", opened));
+    }
+    w.forge
+        .put_thread("org/role", thread(20, "bob", "Docs typo", opened));
+    w.forge
+        .put_thread("org/role", thread(21, "dave", "Feature idea", opened));
+    let pass = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, pass);
+    let mut all: Vec<_> = [1, 20, 21]
+        .into_iter()
+        .chain(3..=14)
+        .map(|number| people(number, "new_issue"))
+        .collect();
+    all.sort();
+    assert_eq!(items(&mut w, pass), all);
+
+    // While ArtiDezi is down for days, people write more comments than one listing reports:
+    // Erin and Carol talk on twelve threads, Carol last; Carol answers Bob, and Dave follows up.
+    let start = pass + SignedDuration::from_secs(DAY);
+    let mut id = 100;
+    for number in 3..=14 {
+        for n in 0..170 {
+            id += 1;
+            let author = if n % 2 == 0 { "erin" } else { "carol" };
+            let at = start + SignedDuration::from_secs(id as i64);
+            w.forge
+                .add_comment("org/role", comment(id, number, author, at));
+        }
+    }
+    w.forge
+        .add_comment("org/role", comment(id + 1, 20, "carol", start));
+    w.forge
+        .add_comment("org/role", comment(id + 2, 21, "dave", start));
+
+    // The comment listing is refused once. Instead, the threads updated since are read again, a
+    // few per pass, and their items stay meanwhile; the listing continues from now.
+    let back = start + SignedDuration::from_secs(3 * DAY);
+    let before = w.forge.observation_requests();
+    let errors = observe_reporting(&mut w, back);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("too large to observe"), "{errors:?}");
+    assert!(
+        errors[0].contains("15 open threads updated since are read again"),
+        "{errors:?}"
+    );
+    // The thread listing, the refused comment listing and ten conversations.
+    assert_eq!(w.forge.observation_requests() - before, 12);
+    assert_eq!(signal(&w, "comments"), SignalStatus::CatchingUp);
+    let detail = signal_detail(&w, "comments");
+    assert!(
+        detail.contains("were more than one listing reports"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("5 threads to read again after more comments than one listing reports"),
+        "{detail}"
+    );
+    // Read: Ann's issue, updated after the watermark too, and nine conversations answered by
+    // Carol. Not read yet: three conversations, #20 and #21, which keep their items as they were.
+    assert_eq!(
+        items(&mut w, back),
+        vec![
+            people(1, "new_issue"),
+            people(12, "new_issue"),
+            people(13, "new_issue"),
+            people(14, "new_issue"),
+            people(20, "new_issue"),
+            people(21, "new_issue"),
+        ]
+    );
+
+    // The next pass reads the rest: Bob was answered, Dave and Ann still wait, nothing is backlog.
+    let next = back + SignedDuration::from_secs(601);
+    let before = w.forge.observation_requests();
+    observe(&mut w, next);
+    assert_eq!(w.forge.observation_requests() - before, 2 + 5);
+    assert_eq!(
+        items(&mut w, next),
+        vec![people(1, "new_issue"), people(21, "new_issue")]
+    );
+    assert_eq!(signal(&w, "comments"), SignalStatus::Current);
+    assert_eq!(signal_detail(&w, "comments"), "");
+    assert!(
+        item(&w, "people:roles/role#21").details.waiting_for_reply,
+        "Dave has waited days"
+    );
+
+    // Then quiet passes cost the two listings again, and new comments arrive as before.
+    w.forge
+        .add_comment("org/role", comment(id + 3, 1, "carol", next));
+    let quiet = next + SignedDuration::from_secs(601);
+    let before = w.forge.observation_requests();
+    observe(&mut w, quiet);
+    assert_eq!(w.forge.observation_requests() - before, 2);
+    assert_eq!(items(&mut w, quiet), vec![people(21, "new_issue")]);
+}
+
+#[test]
+fn issue_listings_too_large_for_one_read_are_replaced_by_the_open_listing() {
+    let mut w = World::new();
+    let enrolled = enroll(&mut w);
+    let opened = enrolled + SignedDuration::from_secs(10);
+    w.forge
+        .put_thread("org/role", thread(1, "ann", "Crash on start", opened));
+    w.forge
+        .put_thread("org/role", thread(2, "bob", "Docs typo", opened));
+    let pass = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, pass);
+    assert_eq!(
+        items(&mut w, pass),
+        vec![people(1, "new_issue"), people(2, "new_issue")]
+    );
+
+    // While ArtiDezi is down for some hours, more issues change than one listing reports: a flood
+    // of spam is opened and closed, Bob closes his issue and Erin opens one.
+    let start = pass + SignedDuration::from_secs(3_600);
+    for number in 100..2_101 {
+        let at = start + SignedDuration::from_secs(number as i64);
+        w.forge.put_thread(
+            "org/role",
+            ObservedThread {
+                open: false,
+                closed_at: Some(at),
+                updated_at: at,
+                ..thread(number, "spammer", "Spam", at)
+            },
+        );
+    }
+    w.forge.put_thread(
+        "org/role",
+        ObservedThread {
+            open: false,
+            closed_at: Some(start),
+            updated_at: start,
+            ..thread(2, "bob", "Docs typo", opened)
+        },
+    );
+    w.forge
+        .put_thread("org/role", thread(3_000, "erin", "Question", start));
+
+    // Before the daily complete listing is due, the incremental listing is refused once and the
+    // open listing replaces it.
+    let back = start + SignedDuration::from_secs(12 * 3_600);
+    let before = w.forge.observation_requests();
+    let errors = observe_reporting(&mut w, back);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("listing every open issue and pull request instead"),
+        "{errors:?}"
+    );
+    // The refused and the open issue listings, and the comments.
+    assert_eq!(w.forge.observation_requests() - before, 3);
+    assert_eq!(signal(&w, "threads"), SignalStatus::Current);
+    assert!(
+        signal_detail(&w, "threads").contains("every open one was listed instead"),
+        "{}",
+        signal_detail(&w, "threads")
+    );
+    // Bob's issue is missing from one complete listing: not yet closed.
+    assert_eq!(
+        items(&mut w, back),
+        vec![
+            people(1, "new_issue"),
+            people(2, "new_issue"),
+            people(3_000, "new_issue")
+        ]
+    );
+
+    // The next pass lists every open one again, which confirms the closure.
+    let next = back + SignedDuration::from_secs(601);
+    let before = w.forge.observation_requests();
+    observe(&mut w, next);
+    assert_eq!(w.forge.observation_requests() - before, 2);
+    assert_eq!(
+        items(&mut w, next),
+        vec![people(1, "new_issue"), people(3_000, "new_issue")]
+    );
+    assert_eq!(signal_detail(&w, "threads"), "");
+
+    // Then the incremental listing continues from the open listing: nothing is refused again.
+    let quiet = next + SignedDuration::from_secs(601);
+    let before = w.forge.observation_requests();
+    observe(&mut w, quiet);
+    assert_eq!(w.forge.observation_requests() - before, 2);
+}
+
+#[test]
+fn an_open_listing_too_large_for_one_read_is_not_asked_for_every_pass() {
+    let mut w = World::new();
+    watch(&mut w);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(DAY);
+    for number in 1..=2_001 {
+        w.forge
+            .put_thread("org/role", thread(number, "ann", "Question", past));
+    }
+    observe(&mut w, t0);
+    let first = t0 + SignedDuration::from_secs(120);
+    let errors = observe_reporting(&mut w, first);
+    assert!(
+        errors.len() == 1 && errors[0].contains("too large to observe"),
+        "{errors:?}"
+    );
+    assert_eq!(w.forge.observation_requests(), 1);
+    assert_eq!(signal(&w, "threads"), SignalStatus::Failing);
+
+    // It does not shrink by asking often: the next attempt waits for the complete-listing interval.
+    for pass in 1..=6 {
+        assert!(
+            observe_reporting(&mut w, first + SignedDuration::from_secs(pass * 601)).is_empty()
+        );
+    }
+    assert_eq!(w.forge.observation_requests(), 1);
+    observe_reporting(&mut w, first + SignedDuration::from_secs(DAY));
+    assert_eq!(w.forge.observation_requests(), 2);
 }

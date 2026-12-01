@@ -46,6 +46,10 @@ pub enum ForgeError {
     /// The adapter or this forge cannot provide what was asked; retrying does not help.
     #[error("{0}")]
     Unsupported(String),
+    /// A listing reports more entries than one read accepts. Asking the same again soon gives
+    /// the same answer; a narrower read may not.
+    #[error("{0}")]
+    TooLarge(String),
     #[error("{0}")]
     Other(String),
 }

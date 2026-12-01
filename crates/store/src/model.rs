@@ -1023,6 +1023,10 @@ pub struct StoredThread {
     /// Every reply since it opened is known. Baseline threads with comments start without it.
     #[serde(default)]
     pub history_known: bool,
+    /// Its conversation is read again: comments made meanwhile may have been more than the
+    /// repository's comment listing reports. What was read before stays evidence until then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_due: bool,
     #[serde(default)]
     pub reopened_at: Option<Timestamp>,
     #[serde(default)]
@@ -1230,6 +1234,9 @@ pub enum SignalStatus {
     Unsupported,
     /// The latest attempt failed; `last_success_at` says how old the evidence is.
     Failing,
+    /// Not read, because no project watching the repository asks for it, such as comments and
+    /// reviews while none observes people. `last_success_at` says when it was last read.
+    NotObserved,
     #[serde(other)]
     Other,
 }

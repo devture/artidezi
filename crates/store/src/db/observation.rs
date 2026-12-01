@@ -14,6 +14,8 @@ pub struct SignalUpdate {
     pub signal: &'static str,
     pub status: SignalStatus,
     pub detail: Option<String>,
+    /// The signal was enrolled afresh: its enrollment time becomes this update's.
+    pub enrolled: bool,
 }
 
 impl SignalUpdate {
@@ -22,13 +24,14 @@ impl SignalUpdate {
             signal,
             status,
             detail,
+            enrolled: false,
         }
     }
 
     fn succeeded(&self) -> bool {
         !matches!(
             self.status,
-            SignalStatus::Failing | SignalStatus::Unsupported
+            SignalStatus::Failing | SignalStatus::Unsupported | SignalStatus::NotObserved
         )
     }
 }
@@ -117,6 +120,7 @@ impl ConnectionDb {
                 "INSERT INTO observation_signals (repository, signal, status, enrolled_at,
                  last_attempt_at, last_success_at, detail) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)
                  ON CONFLICT (repository, signal) DO UPDATE SET status = excluded.status,
+                 enrolled_at = CASE WHEN ?7 THEN excluded.enrolled_at ELSE enrolled_at END,
                  last_attempt_at = excluded.last_attempt_at,
                  last_success_at = COALESCE(excluded.last_success_at, last_success_at),
                  detail = excluded.detail",
@@ -127,7 +131,8 @@ impl ConnectionDb {
                 enum_to_str(&update.status),
                 ts(now),
                 update.succeeded().then(|| ts(now)),
-                update.detail
+                update.detail,
+                update.enrolled
             ])?;
         }
         tx.commit()?;
@@ -187,6 +192,7 @@ mod tests {
             replies_overflow: false,
             reviews_read_at: None,
             reviews_due: false,
+            history_due: false,
             missing_from_full: 0,
             read_failures: Default::default(),
             body: None,
@@ -247,6 +253,25 @@ mod tests {
                 signal.last_attempt_at
             ),
             (at(10), Some(at(20)), at(30))
+        );
+
+        // A signal nobody asks for is not a success; enrolling it afresh restarts its enrollment.
+        let off = SignalUpdate::new("threads", SignalStatus::NotObserved, None);
+        db.save_observation(&repo, &[], &[off], at(40)).unwrap();
+        let signal = &db.list_observation_signals().unwrap()[0];
+        assert_eq!(
+            (signal.status, signal.enrolled_at, signal.last_success_at),
+            (SignalStatus::NotObserved, at(10), Some(at(20)))
+        );
+        let afresh = SignalUpdate {
+            enrolled: true,
+            ..SignalUpdate::new("threads", SignalStatus::CatchingUp, None)
+        };
+        db.save_observation(&repo, &[], &[afresh], at(50)).unwrap();
+        let signal = &db.list_observation_signals().unwrap()[0];
+        assert_eq!(
+            (signal.enrolled_at, signal.last_success_at),
+            (at(50), Some(at(50)))
         );
 
         // Closed threads are forgotten after 30 days; open ones are kept however old.

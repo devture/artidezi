@@ -150,9 +150,10 @@ fn all_comments(
             return Ok(comments);
         }
     }
-    Err(ForgeError::Other(
-        "GitHub comment listing is too large to observe in one pass".into(),
-    ))
+    Err(ForgeError::TooLarge(format!(
+        "GitHub comment listing has more than {} entries; too large to observe in one pass",
+        MAX_OBSERVATION_PAGES * 100
+    )))
 }
 
 #[derive(Debug, Deserialize, Serialize)]
