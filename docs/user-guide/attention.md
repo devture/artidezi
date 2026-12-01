@@ -262,19 +262,22 @@ only when something is new, and lists everything open. A pending wait survives a
 An email digest lists every item (up to the configured limit), with a link to each. An ntfy
 message is a short push for your phone or desktop, suited to an immediate subscription:
 
-- Its title counts what is open, for example "ArtiDezi production: 3 need attention (1 new)", or
-  "Reminder: ArtiDezi production: 3 still need attention".
+- Its title counts what is open, like an email subject: for example "3 need attention (1 new) ·
+  ArtiDezi production", "3 need attention · ArtiDezi production" when all of them are new, or
+  "Reminder: 3 still need attention · ArtiDezi production".
 - Its body names the kinds and the subscription, then lists the top items grouped by project, one
-  line each with **[New]** markers, what is needed, the item, its quoted title and its age. Titles
-  are shortened more than in email, shown as plain text (Markdown is off) and their web addresses
-  and host names are broken up, as in email.
+  line each with what is needed, the item, its quoted title and how long it has been open. When it
+  lists new items next to older ones, the new ones are marked **[New]**. Titles are shortened more
+  than in email, shown as plain text (Markdown is off) and their web addresses and host names are
+  broken up, as in email.
 - It lists at most a configured number of items (10 by default) and stays under ntfy's message
   size limit; the rest are summarized as "…and N more on the Attention page" and count as new next
   time, like items beyond an email's limit.
-- Tapping it opens the **Attention** page; its buttons open the **Attention** page and your
-  notification settings.
-- Its priority is high when it lists something new that needs a decision (or, for administrators,
-  a new system problem), low for a reminder, and the default otherwise.
+- Tapping it opens the **Attention** page; its **Settings** button opens your notification
+  settings.
+- Its priority is high only when it lists a new question waiting for your answer (**Answer
+  needed**) or, for administrators, a new system problem. Reminders are low priority, everything
+  else, including new reviews and merges, the default.
 
 To receive the messages, subscribe to your topic in the ntfy app or web app on the server the
 section names, signed in with the ntfy account the operator gave you. Your topic is private to you:

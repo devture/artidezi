@@ -69,31 +69,40 @@ impl std::fmt::Debug for NtfyMessage {
     }
 }
 
-/// Which priority a message gets: low for a reminder (nothing new), high when a listed new item
-/// needs a decision or is a system problem, and the default otherwise.
-pub fn priority(selection: &Selection<'_>) -> u8 {
+/// Which priority a message gets, from the items it shows: high when a new one is a system
+/// problem or a question waiting for an answer, low for a reminder (nothing new), and the default
+/// otherwise.
+pub fn priority(selection: &Selection<'_>, shown: usize) -> u8 {
+    let urgent = |item: &AttentionItem| {
+        item.kind == AttentionKind::System
+            || (item.kind == AttentionKind::Decision && item.reason == "question")
+    };
     if selection.reminder {
         2
-    } else if selection.listed.iter().any(|(item, new)| {
-        *new && matches!(item.kind, AttentionKind::Decision | AttentionKind::System)
-    }) {
+    } else if selection.listed[..shown.min(selection.listed.len())]
+        .iter()
+        .any(|(item, new)| *new && urgent(item))
+    {
         4
     } else {
         3
     }
 }
 
-/// `ArtiDezi main: 3 need attention (1 new)`, or a reminder.
+/// `3 need attention (1 new) · ArtiDezi main`, like the email subject: the count first, and the
+/// new count only when some are not new. A reminder says what is still open.
 fn title(instance: &str, selection: &Selection<'_>) -> String {
     let total = selection.listed.len() + selection.more;
     let verb = if total == 1 { "needs" } else { "need" };
     if selection.reminder {
-        format!("Reminder: ArtiDezi {instance}: {total} still {verb} attention")
-    } else {
+        format!("Reminder: {total} still {verb} attention · ArtiDezi {instance}")
+    } else if selection.new < total {
         format!(
-            "ArtiDezi {instance}: {total} {verb} attention ({} new)",
+            "{total} {verb} attention ({} new) · ArtiDezi {instance}",
             selection.new
         )
+    } else {
+        format!("{total} {verb} attention · ArtiDezi {instance}")
     }
 }
 
@@ -127,6 +136,8 @@ pub fn render(
         /// Instance items last, then by project.
         group: (bool, &'a str),
         index: usize,
+        new: bool,
+        /// Without the `[New] ` marker.
         text: String,
     }
     let mut lines: Vec<Line<'_>> = Vec::new();
@@ -141,9 +152,9 @@ pub fn render(
         lines.push(Line {
             group: (project.is_none(), project.unwrap_or("")),
             index,
+            new: *new,
             text: format!(
-                "• {}{}: {}{quoted} · {}\n",
-                if *new { "[New] " } else { "" },
+                "• {}: {}{quoted} · open {}\n",
                 item.needed(),
                 plain(&item.details.label),
                 attention_age(item.opened_at, now)
@@ -158,16 +169,24 @@ pub fn render(
     let body = loop {
         let mut body = message.clone();
         let mut group = None;
-        for line in lines.iter().filter(|line| line.index < shown) {
+        let visible = || lines.iter().filter(|line| line.index < shown);
+        // Markers help only when the message mixes new and older items.
+        let mark = visible().any(|line| line.new) && visible().any(|line| !line.new);
+        for line in visible() {
             if group != Some(line.group) {
                 let heading: String = match line.group {
                     (true, _) => "Instance".into(),
                     (false, project) => plain(project).chars().take(60).collect(),
                 };
-                write!(body, "\n{heading}\n").unwrap();
+                write!(body, "\n{heading}:\n").unwrap();
                 group = Some(line.group);
             }
-            body.push_str(&line.text);
+            if mark && line.new {
+                body.push_str("• [New] ");
+                body.push_str(&line.text["• ".len()..]);
+            } else {
+                body.push_str(&line.text);
+            }
         }
         let more = selection.more + selection.listed.len() - shown;
         if more > 0 {
@@ -179,26 +198,19 @@ pub fn render(
         shown -= 1;
     };
     message = body.trim_end().to_owned();
-    let attention = format!("{base}/attention");
     let ntfy = NtfyMessage {
         topic: topic.to_owned(),
         title: title(&instance, selection),
         message,
-        priority: priority(selection),
+        priority: priority(selection, shown),
         tags: vec![if selection.reminder { "repeat" } else { "bell" }],
-        click: attention.clone(),
-        actions: vec![
-            NtfyAction {
-                action: "view",
-                label: "Attention page",
-                url: attention,
-            },
-            NtfyAction {
-                action: "view",
-                label: "Notification settings",
-                url: format!("{base}/account#notifications"),
-            },
-        ],
+        // Tapping the notification opens the Attention page, so it needs no button of its own.
+        click: format!("{base}/attention"),
+        actions: vec![NtfyAction {
+            action: "view",
+            label: "Settings",
+            url: format!("{base}/account#notifications"),
+        }],
         markdown: false,
     };
     (ntfy, shown)

@@ -608,18 +608,20 @@ HTML, embedded links and images, and anything that could inject mail headers. Sc
 names are broken up (`https[:]//`, `example[.]com`) so that clients do not turn them into links.
 
 The ntfy message ([`digests::push`](../../crates/orchestrator/src/digests/push.rs)) is shorter. The
-title is built from trusted text only: "ArtiDezi `<instance>`: N need attention (M new)", or
-"Reminder: ArtiDezi `<instance>`: N still need attention". The plain-text body (`markdown: false`)
-starts with the kinds' summary and the subscription's name, then lists items by project with
-`[New]` markers, what is needed, the label, the untrusted title (defanged and capped at 80
-characters) and the age. At most `max_items_per_message` items (10 by default) are listed, and the
-body stays under 3,800 bytes, below ntfy's default 4,096-byte message limit, past which ntfy turns
-a message into an attachment or refuses it. Items are cut in selection order, so never-delivered
-ones are the last to go; what is cut is summarized as "…and N more on the Attention page" and not
-recorded as delivered. The click URL and a view button open the Attention page, a second button the
-notification settings. Priority is kept simple: 4 (high) when a listed new item needs a decision
-or is a system problem, 2 (low) for a reminder, 3 (default) otherwise. The tag is `bell`, or
-`repeat` for a reminder.
+title is built from trusted text only and ordered like the email subject: "N need attention (M new)
+· ArtiDezi `<instance>`", without "(M new)" when all N are new, or "Reminder: N still need
+attention · ArtiDezi `<instance>`". The plain-text body (`markdown: false`) starts with the kinds'
+summary and the subscription's name, then lists items under `<project>:` headings with what is
+needed, the label, the untrusted title (defanged and capped at 80 characters) and "open `<age>`".
+`[New]` marks new items only when the message also shows older ones. At most
+`max_items_per_message` items (10 by default) are listed, and the body stays under 3,800 bytes,
+below ntfy's default 4,096-byte message limit, past which ntfy turns a message into an attachment
+or refuses it. Items are cut in selection order, so never-delivered ones are the last to go; what
+is cut is summarized as "…and N more on the Attention page" and not recorded as delivered. The
+click URL opens the Attention page and one view button, "Settings", the notification settings.
+Priority is kept simple and judged on the items shown: 4 (high) when a new one is a question
+("Answer needed") or a system problem, 2 (low) for a reminder, 3 (default) otherwise. The tag is
+`bell`, or `repeat` for a reminder.
 
 Optional model commentary per subscription comes last. The current worker harnesses run with tools
 and credentials, so it needs a separate generation path with tools disabled by construction and

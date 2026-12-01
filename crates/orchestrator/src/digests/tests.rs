@@ -1662,31 +1662,39 @@ fn an_ntfy_subscription_pushes_a_compact_message_to_the_accounts_topic() {
     assert_eq!(pushes.len(), 1);
     let push = &pushes[0];
     assert_eq!(push.topic, "artidezi-ann");
+    // The count first, like the email subject; everything is new, so no new count.
     assert_eq!(
         push.title,
-        format!(
-            "ArtiDezi {}: 2 need attention (2 new)",
-            f.config.instance.name
+        format!("2 need attention · ArtiDezi {}", f.config.instance.name)
+    );
+    // Tapping opens the Attention page; the one button opens the settings.
+    assert_eq!(push.click, "https://artidezi.example.com/attention");
+    assert_eq!(push.actions.len(), 1);
+    assert_eq!(
+        (push.actions[0].label, push.actions[0].url.as_str()),
+        (
+            "Settings",
+            "https://artidezi.example.com/account#notifications"
         )
     );
-    assert_eq!(push.click, "https://artidezi.example.com/attention");
-    assert_eq!(
-        push.actions[1].url,
-        "https://artidezi.example.com/account#notifications"
-    );
-    // A new decision is high priority; Markdown stays off and links in forge text are defanged.
-    assert_eq!(push.priority, 4);
+    // A review is not urgent: default priority. Markdown stays off and links in forge text are
+    // defanged.
+    assert_eq!(push.priority, 3);
     assert!(!push.markdown);
     assert!(
         push.message
-            .starts_with("1 decision needed, 1 stuck · Phone\n\napp\n"),
+            .starts_with("1 decision needed, 1 stuck · Phone\n\napp:\n"),
         "{}",
         push.message
     );
+    // All new: no markers. Ages read like email.
     assert!(
         push.message
-            .contains("• [New] Review needed: source:a label “Title of source:a” · ")
+            .contains("• Review needed: source:a label “Title of source:a” · open 1 day\n"),
+        "{}",
+        push.message
     );
+    assert!(!push.message.contains("[New]"));
     assert!(
         push.message.contains("https[:]//evil[.]example/x"),
         "{}",
@@ -1704,6 +1712,7 @@ fn an_ntfy_subscription_pushes_a_compact_message_to_the_accounts_topic() {
     let json: serde_json::Value = serde_json::to_value(push).unwrap();
     assert_eq!(json["markdown"], false);
     assert_eq!(json["actions"][0]["action"], "view");
+    assert_eq!(json["actions"][0]["label"], "Settings");
     assert_eq!(json["tags"][0], "bell");
 }
 
@@ -1719,15 +1728,12 @@ fn push_reminders_are_low_priority_and_say_so() {
     f.enqueue(at(2 * DAY));
     deliver(&f.db, &f.config, &f.mailer, at(2 * DAY)).unwrap();
     let reminder = f.mailer.take_ntfy().remove(0);
-    assert!(
-        reminder.title.starts_with("Reminder: ArtiDezi "),
-        "{}",
-        reminder.title
-    );
-    assert!(
-        reminder.title.ends_with(": 1 still needs attention"),
-        "{}",
-        reminder.title
+    assert_eq!(
+        reminder.title,
+        format!(
+            "Reminder: 1 still needs attention · ArtiDezi {}",
+            f.config.instance.name
+        )
     );
     assert!(
         reminder
@@ -1742,6 +1748,44 @@ fn push_reminders_are_low_priority_and_say_so() {
 }
 
 #[test]
+fn push_messages_mark_new_items_only_among_older_ones_and_rate_questions_high() {
+    let f = ntfy_fixture(&pushed(&[AttentionKind::Decision]), 10);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    f.enqueue(at(DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
+    assert!(!f.mailer.take_ntfy()[0].message.contains("[New]"));
+
+    // A question arrives next to the review already sent.
+    let mut question = decision("source:b", 0);
+    question.reason = "question".into();
+    f.db.apply_attention(&[decision("source:a", 0), question], at(DAY + 10))
+        .unwrap();
+    f.enqueue(at(2 * DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(2 * DAY)).unwrap();
+    let push = f.mailer.take_ntfy().remove(0);
+    assert_eq!(
+        push.title,
+        format!(
+            "2 need attention (1 new) · ArtiDezi {}",
+            f.config.instance.name
+        )
+    );
+    assert!(
+        push.message.contains("\n• [New] Answer needed: source:b"),
+        "{}",
+        push.message
+    );
+    assert!(
+        push.message.contains("\n• Review needed: source:a"),
+        "{}",
+        push.message
+    );
+    // A new question waits for an answer: high priority.
+    assert_eq!(push.priority, 4);
+}
+
+#[test]
 fn push_messages_cut_what_does_not_fit_and_leave_it_undelivered() {
     // The item cap.
     let f = ntfy_fixture(&pushed(&[AttentionKind::Decision]), 2);
@@ -1753,7 +1797,7 @@ fn push_messages_cut_what_does_not_fit_and_leave_it_undelivered() {
     deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
     let push = f.mailer.take_ntfy().remove(0);
     assert!(
-        push.title.contains(": 5 need attention (5 new)"),
+        push.title.starts_with("5 need attention · "),
         "{}",
         push.title
     );
@@ -1775,6 +1819,10 @@ fn push_messages_cut_what_does_not_fit_and_leave_it_undelivered() {
             item
         })
         .collect();
+    // The newest, selected last, is a question; it does not fit, so it does not raise the
+    // priority of a message that does not show it.
+    let mut items = items;
+    items[49].reason = "question".into();
     f.db.apply_attention(&items, at(100)).unwrap();
     f.enqueue(at(DAY));
     deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
@@ -1784,7 +1832,8 @@ fn push_messages_cut_what_does_not_fit_and_leave_it_undelivered() {
         "{}",
         push.message.len()
     );
-    let shown = push.message.matches("• [New]").count();
+    let shown = push.message.matches("\n• ").count();
+    assert_eq!(push.priority, 3);
     assert!(shown > 5 && shown < 50, "{shown}");
     assert!(
         push.message
@@ -1890,7 +1939,7 @@ fn transports_route_each_message_to_its_destination() {
 fn sample_push() -> NtfyMessage {
     NtfyMessage {
         topic: "artidezi-ann".into(),
-        title: "ArtiDezi test: 1 needs attention (1 new)".into(),
+        title: "1 needs attention · ArtiDezi test".into(),
         message: "1 decision needed · Phone".into(),
         priority: 4,
         tags: vec!["bell"],
@@ -1998,7 +2047,7 @@ fn the_ntfy_transport_publishes_json_with_credentials_and_classifies_refusals() 
     );
     let json: serde_json::Value = serde_json::from_str(&request.body).unwrap();
     assert_eq!(json["topic"], "artidezi-ann");
-    assert_eq!(json["title"], "ArtiDezi test: 1 needs attention (1 new)");
+    assert_eq!(json["title"], "1 needs attention · ArtiDezi test");
     assert_eq!(json["priority"], 4);
     assert_eq!(json["markdown"], false);
     assert_eq!(json["click"], "https://artidezi.example.com/attention");
