@@ -128,7 +128,7 @@ impl Http {
                         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                         .build(),
                 )
-                    .build()
+                .build()
                 .into(),
             cache: Mutex::new(BTreeMap::new()),
             backoff: Mutex::new(None),

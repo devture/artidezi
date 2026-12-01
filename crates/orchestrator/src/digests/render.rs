@@ -346,14 +346,20 @@ mod defang_tests {
     fn host_names_are_broken_up() {
         for (input, expected) in [
             ("Log in at evil.example now", "Log in at evil[.]example now"),
-            ("See https://evil.example/x.", "See https[:]//evil[.]example/x."),
+            (
+                "See https://evil.example/x.",
+                "See https[:]//evil[.]example/x.",
+            ),
             ("Visit www.evil.example.", "Visit www[.]evil[.]example."),
             ("mail me@sub.evil.example", "mail me@sub[.]evil[.]example"),
             ("Fix typo in README.md", "Fix typo in README[.]md"),
             ("EVIL.EXAMPLE", "EVIL[.]EXAMPLE"),
             // Not host names: versions, abbreviations, numbers and single letters.
             ("Update serde to v1.0.219", "Update serde to v1.0.219"),
-            ("Bump 2.3.4 to 2.4.0, e.g. now", "Bump 2.3.4 to 2.4.0, e.g. now"),
+            (
+                "Bump 2.3.4 to 2.4.0, e.g. now",
+                "Bump 2.3.4 to 2.4.0, e.g. now",
+            ),
             ("Ends with a dot.", "Ends with a dot."),
             ("a.b", "a.b"),
         ] {

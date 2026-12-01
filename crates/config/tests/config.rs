@@ -1487,6 +1487,14 @@ fn ntfy_notifications_need_https_credentials_and_a_topic_per_person() {
         "max_items_per_message",
     );
     fails("artidezi-bob", "bob/../alice", "invalid ntfy_topic");
+    // ntfy reserves the names of its own pages and API.
+    fails("artidezi-bob", "docs", "a name ntfy reserves");
+    fails("artidezi-bob", "v1", "a name ntfy reserves");
+    fails(
+        "      token_ref: ntfy-token\n",
+        "      token_ref: ntfy-token\n      timeout_seconds: 121\n",
+        "timeout_seconds must be between 1 and 120",
+    );
     fails("artidezi-bob", "artidezi-alice", "share an ntfy_topic");
     // Basic authentication, and plain HTTP to a server on the same host.
     assert!(

@@ -202,7 +202,7 @@ instance:
       # username: artidezi
       # password_ref: ntfy-password
       max_items_per_message: 10                # optional; 1 to 50
-      timeout_seconds: 30                      # optional
+      timeout_seconds: 30                      # optional; 1 to 120
 ui_access:
   schema_version: 1
   accounts:
@@ -226,12 +226,18 @@ access-controlled with ntfy's [access control](https://docs.ntfy.sh/config/#acce
 
 Configuration enforces what it can: credentials are required (`token_ref`, or `username` with
 `password_ref`), `base_url` must use HTTPS unless the server is on a loopback address, topics are
-1 to 64 letters, digits, `-` and `_`, and no two accounts may share a topic. Whether the server
+1 to 64 letters, digits, `-` and `_` other than the names ntfy reserves for its own pages (`docs`,
+`static`, `file`, `app`, `metrics`, `account`, `settings`, `signup`, `login` and `v1`), and no two
+accounts may share a topic. Whether the server
 restricts reading is up to the server.
 
 ArtiDezi publishes each message to the server's root URL with ntfy's JSON API: title, plain-text
 body (Markdown off), priority, a tag, the Attention page as its click URL and two view buttons.
-Credentials go to the configured server only: redirects are not followed. Delivery is the same as
+Credentials go to the configured server only: redirects are not followed and proxy environment
+variables are ignored. Certificates are verified against the system's trust store. A message counts
+as sent only when the server answers with ntfy's reply naming the new message; any other success,
+such as a sign-in page from a proxy in front of the wrong host, is a failure that is not retried.
+The timeout is at most 120 seconds, since push and email digests are sent in the same pass. Delivery is the same as
 for email, with the same batches, checks before every attempt, rate limits and retries: rate
 limits (429), timeouts and server errors are retried, other refusals such as rejected credentials
 or a forbidden topic are not. Each subscription keeps its destination; one whose destination is no

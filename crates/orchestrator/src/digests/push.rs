@@ -37,8 +37,9 @@ pub struct NtfyAction {
     pub url: String,
 }
 
-/// One message for ntfy's JSON publishing API.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// One message for ntfy's JSON publishing API. Its debug output leaves out the topic: the name is
+/// enough to read the messages on a server that lets anyone read.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct NtfyMessage {
     pub topic: String,
     pub title: String,
@@ -51,6 +52,21 @@ pub struct NtfyMessage {
     pub actions: Vec<NtfyAction>,
     /// Always false: untrusted text must not be interpreted as Markdown.
     pub markdown: bool,
+}
+
+impl std::fmt::Debug for NtfyMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NtfyMessage")
+            .field("topic", &"[redacted]")
+            .field("title", &self.title)
+            .field("message", &self.message)
+            .field("priority", &self.priority)
+            .field("tags", &self.tags)
+            .field("click", &self.click)
+            .field("actions", &self.actions)
+            .field("markdown", &self.markdown)
+            .finish()
+    }
 }
 
 /// Which priority a message gets: low for a reminder (nothing new), high when a listed new item

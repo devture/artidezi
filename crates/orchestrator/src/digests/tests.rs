@@ -2004,6 +2004,8 @@ fn the_ntfy_transport_publishes_json_with_credentials_and_classifies_refusals() 
     assert_eq!(json["click"], "https://artidezi.example.com/attention");
     // The token stays out of debug output.
     assert!(!format!("{client:?}").contains("tk_secret"));
+    // So does the topic: its name is enough to read it where the server lets anyone read.
+    assert!(!format!("{:?}", sample_push()).contains("artidezi-ann"));
 
     let (port, received) = fake_ntfy(vec![]);
     ntfy_client(
@@ -2045,6 +2047,19 @@ fn the_ntfy_transport_publishes_json_with_credentials_and_classifies_refusals() 
                 "{error:?}"
             );
         }
+    }
+    // A success without ntfy's reply is not a publication: a sign-in page or another site on a
+    // wrong host name answers 200 too.
+    for body in ["<html>Sign in</html>", "{}", r#"{"id":""}"#] {
+        let (port, _) = fake_ntfy(vec![(200, body)]);
+        let error = ntfy_client(port, ntfy::NtfyCredentials::Token("tk".into()))
+            .publish(&sample_push())
+            .unwrap_err();
+        assert!(error.permanent, "{body}: {error:?}");
+        assert!(
+            error.message.contains("without an ntfy message ID"),
+            "{error:?}"
+        );
     }
     // Rate limits and server errors pass.
     for status in [429, 500, 503] {

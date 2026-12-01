@@ -590,12 +590,15 @@ transport of its destination.
 [`digests::ntfy`](../../crates/orchestrator/src/digests/ntfy.rs) publishes with ureq (rustls, the
 platform verifier) to the configured server's root URL, using ntfy's JSON API, so titles and bodies
 need no header encoding. It authenticates with a bearer token or basic credentials from the secrets
-directory, sends them only to that server (redirects are not followed) and keeps them out of debug
-output. 2xx is acceptance. 408, 429, 5xx and transport failures are temporary and retried like SMTP
-4xx; every other status is permanent, with ntfy's own `error` text, plain and capped, in the
-failure. Configuration requires credentials, HTTPS except on a loopback address, valid topic names
-and a topic per account: topic names are disclosure, so topics must be readable only by their
-person, which only the server can enforce.
+directory, sends them only to that server (redirects are not followed, proxy environment variables
+are ignored) and keeps them and the topic out of debug output. A 2xx reply is acceptance only when
+its body is ntfy's JSON reply with a message `id`; any other 2xx, such as a sign-in page, is a
+permanent failure. 408, 429, 5xx and transport failures are temporary and retried like SMTP 4xx;
+every other status is permanent, with ntfy's own `error` text, plain and capped, in the failure. The
+timeout is capped at 120 seconds because push and email batches share one delivery pass.
+Configuration requires credentials, HTTPS except on a loopback address, valid topic names other than
+ntfy's reserved ones (`DefaultDisallowedTopics`) and a topic per account: topic names are
+disclosure, so topics must be readable only by their person, which only the server can enforce.
 
 ## Message content
 

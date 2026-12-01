@@ -79,13 +79,25 @@ pub fn valid_web_base_url(value: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || "?#@\\\"<>'`".contains(c))
 }
 
-/// An ntfy topic name as the server accepts it: 1 to 64 letters, digits, `-` and `_`.
+/// Topic names an ntfy server refuses by default because its own pages and API use them
+/// (`DefaultDisallowedTopics` in ntfy's `server/config.go`, compared exactly).
+pub const RESERVED_NTFY_TOPICS: &[&str] = &[
+    "docs", "static", "file", "app", "metrics", "account", "settings", "signup", "login", "v1",
+];
+
+/// An ntfy topic name as the server accepts it: 1 to 64 letters, digits, `-` and `_`, and not a
+/// name the server reserves.
 pub fn valid_ntfy_topic(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !RESERVED_NTFY_TOPICS.contains(&value)
 }
+
+/// The longest ntfy publish timeout. Push digests are sent in the same pass as email, so a server
+/// that does not answer must not hold the others back for long.
+pub const MAX_NTFY_TIMEOUT_SECONDS: u32 = 120;
 
 fn loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
@@ -156,10 +168,10 @@ fn validate_ntfy(config: &Config, ntfy: &NtfyNotifications, problems: &mut Vec<P
             "instance.notifications.ntfy.max_items_per_message must be between 1 and {MAX_NTFY_ITEMS_PER_MESSAGE}"
         )));
     }
-    if ntfy.timeout_seconds == 0 || ntfy.timeout_seconds > 600 {
-        problems.push(problem(
-            "instance.notifications.ntfy.timeout_seconds must be between 1 and 600",
-        ));
+    if ntfy.timeout_seconds == 0 || ntfy.timeout_seconds > MAX_NTFY_TIMEOUT_SECONDS {
+        problems.push(problem(format!(
+            "instance.notifications.ntfy.timeout_seconds must be between 1 and {MAX_NTFY_TIMEOUT_SECONDS}"
+        )));
     }
 }
 
@@ -615,7 +627,8 @@ pub fn validate(config: &Config) -> Vec<Problem> {
             if let Some(topic) = &account.ntfy_topic {
                 if !valid_ntfy_topic(topic) {
                     problems.push(problem(format!(
-                        "ui_access account {id:?} has an invalid ntfy_topic; use 1 to 64 letters, digits, '-' or '_'"
+                        "ui_access account {id:?} has an invalid ntfy_topic; use 1 to 64 letters, digits, '-' or '_', other than a name ntfy reserves ({})",
+                        RESERVED_NTFY_TOPICS.join(", ")
                     )));
                 } else if let Some(other) = ui.accounts.iter().find(|(other, account)| {
                     other.as_str() < id.as_str() && account.ntfy_topic.as_ref() == Some(topic)

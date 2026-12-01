@@ -148,7 +148,7 @@ pub struct NtfyNotifications {
     /// kept under ntfy's size limit.
     #[serde(default = "default_ntfy_max_items_per_message")]
     pub max_items_per_message: u32,
-    /// Limit for one publish request.
+    /// Limit for one publish request, at most 120 seconds.
     #[serde(default = "default_ntfy_timeout_seconds")]
     pub timeout_seconds: u32,
 }

@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Publishes push digests to the operator's ntfy server (ureq, rustls).
+//! Publishes push digests to the operator's ntfy server (ureq, rustls with the platform verifier).
 //!
 //! Messages go to ntfy's JSON publishing endpoint, the server's root URL, so that titles and
 //! bodies need no header encoding. Credentials are sent only to the configured server: redirects
-//! are not followed.
+//! are not followed and proxy environment variables are ignored. A message counts as accepted only
+//! when the server answers with ntfy's JSON reply naming the new message's ID.
 
 use std::time::Duration;
 
@@ -18,8 +19,8 @@ use super::render::plain;
 use super::{DigestMessage, SendError, Transport};
 use crate::{OrchestratorError, Result};
 
-/// The longest error reply read from the server.
-const ERROR_BODY_LIMIT: u64 = 4_096;
+/// The longest reply read from the server.
+const REPLY_LIMIT: u64 = 16_384;
 
 pub struct NtfyClient {
     agent: ureq::Agent,
@@ -77,6 +78,14 @@ impl NtfyClient {
             .max_redirects(0)
             .max_redirects_will_error(false)
             .user_agent(format!("ArtiDezi/{}", artidezi_contract::app_version()))
+            // The system's trust store, so a server behind a private certificate authority works.
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            // Credentials go to the configured server directly, never through `HTTPS_PROXY`.
+            .proxy(None)
             .build()
             .into();
         Ok(Self {
@@ -103,18 +112,34 @@ impl NtfyClient {
                 permanent: false,
             })?;
         let status = response.status().as_u16();
-        if (200..300).contains(&status) {
-            return Ok(());
-        }
         let reply = response
             .body_mut()
             .with_config()
-            .limit(ERROR_BODY_LIMIT)
+            .limit(REPLY_LIMIT)
             .read_to_string()
             .unwrap_or_default();
+        let json = serde_json::from_str::<serde_json::Value>(&reply).ok();
+        if (200..300).contains(&status) {
+            // ntfy answers `{"id":"…","time":…,"event":"message",…}`. Anything else, such as a
+            // sign-in page or another site on a wrong host name, did not publish the message.
+            let published = json
+                .as_ref()
+                .and_then(|value| value.get("id")?.as_str())
+                .is_some_and(|id| !id.is_empty());
+            return if published {
+                Ok(())
+            } else {
+                Err(SendError {
+                    message: format!(
+                        "the server answered HTTP {status} without an ntfy message ID; check that base_url points to the ntfy server"
+                    ),
+                    permanent: true,
+                })
+            };
+        }
         // ntfy explains refusals as `{"code":40301,"http":403,"error":"forbidden",...}`.
-        let detail = serde_json::from_str::<serde_json::Value>(&reply)
-            .ok()
+        let detail = json
+            .as_ref()
             .and_then(|value| value.get("error")?.as_str().map(plain))
             .map(|detail| format!(": {}", detail.chars().take(200).collect::<String>()))
             .unwrap_or_default();
