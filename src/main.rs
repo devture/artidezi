@@ -629,6 +629,11 @@ fn task(command: TaskCommand, url: &str, token_file: &PathBuf) -> anyhow::Result
         .to_owned();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build()
         .into();
     let call = |method: &str,

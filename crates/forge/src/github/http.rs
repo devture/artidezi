@@ -95,6 +95,11 @@ impl Http {
             .timeout_global(Some(remaining))
             .http_status_as_error(false)
             .max_redirects(0)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .build()
             .into();
         response = download
@@ -118,7 +123,12 @@ impl Http {
                 .timeout_global(Some(std::time::Duration::from_secs(30)))
                 .http_status_as_error(false)
                 .max_redirects(0)
-                .build()
+                .tls_config(
+                    ureq::tls::TlsConfig::builder()
+                        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                        .build(),
+                )
+                    .build()
                 .into(),
             cache: Mutex::new(BTreeMap::new()),
             backoff: Mutex::new(None),

@@ -20,7 +20,8 @@ serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
 thiserror.workspace = true
-ureq = { version = "3.5", features = ["json"] }
+# The platform verifier trusts the system certificate store, so private CAs work.
+ureq = { version = "3.5", features = ["json", "platform-verifier"] }
 base64 = "0.23"
 openssl = { version = "0.10", features = ["vendored"] }
 

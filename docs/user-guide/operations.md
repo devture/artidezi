@@ -294,6 +294,9 @@ hands out work; a worker leasing from an older orchestrator leaves them out.
 A forge may set `web_base_url` when its browser-facing root differs from `api_base_url` (for example,
 `http://127.0.0.1:3081` versus `http://forgejo:3000` in a local stack). Repository and assessment-list
 PR links use that root; it does not change controller API or Git access. Omit it to use the API root.
+Forge API requests verify HTTPS certificates against the system's trust store, like the worker's
+connection to the orchestrator and `artidezi task`, so a forge behind a private certificate authority
+works once that authority is installed in the store (in a container, the image's).
 
 The server reads configuration and credentials at startup; there is no hot reload or configuration
 editor in the UI. Validate a changed file before restarting. Model settings are harness-specific;
