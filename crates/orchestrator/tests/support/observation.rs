@@ -1000,6 +1000,35 @@ fn deleted_comments_no_longer_count() {
 }
 
 #[test]
+fn backlog_shows_as_waiting_for_a_reply_from_enrollment() {
+    let mut w = World::new();
+    watch(&mut w);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(40 * DAY);
+    w.forge
+        .put_thread("org/role", thread(1, "ann", "Crash on start", past));
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+    assert_eq!(items(&mut w, enrolled), vec![people(1, "backlog")]);
+    let before = item(&w, "people:roles/role#1");
+    assert_eq!(before.needed(), "Open, no reply");
+
+    // Three days after enrollment it shows as waiting for a reply; it is still backlog.
+    let early = enrolled + SignedDuration::from_secs(3 * DAY - 1);
+    items(&mut w, early);
+    assert_eq!(item(&w, "people:roles/role#1").needed(), "Open, no reply");
+    let later = enrolled + SignedDuration::from_secs(3 * DAY);
+    items(&mut w, later);
+    let after = item(&w, "people:roles/role#1");
+    assert_eq!(after.needed(), "Waiting for a reply");
+    assert_eq!(
+        (after.episode, after.revision, after.reason.as_str()),
+        (before.episode, before.revision, "backlog")
+    );
+}
+
+#[test]
 fn renovate_activity_outlives_forgotten_pull_requests() {
     let mut w = World::new();
     watch(&mut w);

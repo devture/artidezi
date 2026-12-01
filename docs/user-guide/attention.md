@@ -63,14 +63,14 @@ automatic work is paused.
 | **Comment on bot PR**, **Changes requested** | A person commented on or reviewed a bot's pull request; it stays until someone else answers or the pull request closes. Requesting changes asks again even right after answering someone |
 | **Bot PR, no handler** | A bot opened a pull request that no `assess` handler of the project takes, for example a bot no handler names or another target branch |
 | **Waiting for a reply** | The author has waited three days for anyone but themselves and bots, for example after replying to a maintainer's question, or since opening it |
-| **Open, no reply** | Backlog: it was already waiting when ArtiDezi started observing the repository |
+| **Open, no reply** | Backlog: it was already waiting when ArtiDezi started observing the repository. After three days of observation it shows **Waiting for a reply** too |
 
 An item ends when someone other than the author answers with a comment or a review, or when the
 issue or pull request is closed. A new issue that nobody answers shows **Waiting for a reply**
 after three days. It is still the same item: a snooze of it holds, and digests do not list it as
 new again. Drafts, also bots', give no item until they are ready, and what was said on a draft
 ends when it becomes ready.
-The age counts from when the wait began.
+The age counts from when the wait began, for backlog from when observation began.
 
 A deleted comment no longer counts once ArtiDezi reads the conversation again. Forges do not list
 deletions, so it does so when a listing reports fewer comments than before. Forgejo does not mark

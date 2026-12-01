@@ -427,10 +427,15 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
         waits.push((at, "comment"));
     }
     let (since, trigger) = waits.into_iter().min_by_key(|(at, _)| *at)?;
-    if since <= ctx.enrolled_at || trigger == "backlog" {
-        return people("backlog", ctx.enrolled_at);
-    }
     let unanswered = SignedDuration::from_secs(i64::from(ctx.unanswered_days) * 86_400);
+    if since <= ctx.enrolled_at || trigger == "backlog" {
+        // Backlog waits from enrollment, as far as ArtiDezi can tell.
+        return Some(ThreadItem {
+            reason: "backlog",
+            since: ctx.enrolled_at,
+            waiting_for_reply: ctx.now - ctx.enrolled_at >= unanswered,
+        });
+    }
     let waiting_for_reply = ctx.now - since >= unanswered;
     let reason = match trigger {
         // The author's own comment needs nobody until it has waited.
@@ -2106,6 +2111,34 @@ mod tests {
         listing.comments = 2;
         let fewer = ingest_thread(Some(&mut thread), &listing, &repo, false).unwrap();
         assert!(fewer.history_due && fewer.history_known);
+    }
+
+    #[test]
+    fn backlog_waits_for_a_reply_from_enrollment() {
+        let repo = repository(None);
+        let thread = ingest_thread(None, &listed(4, "ann", -30 * DAY), &repo, true).unwrap();
+        let classify = |now: i64| {
+            let ctx = ThreadContext {
+                enrolled_at: at(0),
+                is_bot: &bots,
+                artidezi: "artidezi",
+                covered: true,
+                unanswered_days: 3,
+                now: at(now),
+            };
+            classify_thread(&thread, &ctx).unwrap()
+        };
+        // Shown as waiting once it has lasted from enrollment; what it is about stays.
+        let early = classify(3 * DAY - 1);
+        assert_eq!(
+            (early.reason, early.since, early.waiting_for_reply),
+            ("backlog", at(0), false)
+        );
+        let late = classify(3 * DAY);
+        assert_eq!(
+            (late.reason, late.since, late.waiting_for_reply),
+            ("backlog", at(0), true)
+        );
     }
 
     #[test]

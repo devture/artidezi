@@ -294,8 +294,8 @@ have items of their own and are skipped.
   `backlog` from enrollment. A wait that began by opening, reopening or leaving draft is
   `new_issue`, `new_pull_request`, `reopened` or `ready_for_review`; one that began with the
   author's own comment gives nothing until it has lasted `unanswered_days` (three by default), then
-  `unanswered`. Once a wait has lasted that long, the item's details mark it `waiting_for_reply`
-  and it shows as "Waiting for a reply". That is a display field: the reason stays, so the
+  `unanswered`. Once a wait has lasted that long, counted from enrollment for backlog, the item's
+  details mark it `waiting_for_reply` and it shows as "Waiting for a reply". That is a display field: the reason stays, so the
   revision, snoozes and digests' New markers are unaffected by age alone.
 
 These items have the `people` kind and the `people_seconds` grace (an hour by default), so a quick
