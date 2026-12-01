@@ -7,7 +7,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 /// Filter tabs, in page order. `system` is shown to administrators only.
-pub(in super::super) const TABS: &[&str] = &["decision", "stuck", "system", "snoozed"];
+pub(in super::super) const TABS: &[&str] = &["decision", "people", "stuck", "system", "snoozed"];
 
 /// Snooze choices: form value, menu label and duration (`None` until the item changes).
 pub(in super::super) const SNOOZES: &[(&str, &str, Option<i64>)] = &[
@@ -58,6 +58,7 @@ fn tab_of(
     }
     match item.kind {
         AttentionKind::Decision => Some("decision"),
+        AttentionKind::People => Some("people"),
         AttentionKind::Stuck => Some("stuck"),
         AttentionKind::System | AttentionKind::Unknown => Some("system"),
     }
@@ -97,8 +98,9 @@ fn absolute(at: Timestamp, timezone: &str) -> (String, String) {
     )
 }
 
+/// The subject's page: in ArtiDezi, or on the forge for observed issues and pull requests.
 fn link(item: &AttentionItem) -> String {
-    item.page_path()
+    item.link("")
 }
 
 fn hidden_fields(token: &Session, item: &AttentionItem, tab: &str) -> String {
@@ -181,9 +183,19 @@ fn row(
         None => snooze_control(token, item, tab),
     };
     format!(
-        r#"<div class="attention-row"><div class="attention-main"><h3 class="task-heading"><a class="text-link attention-link" href="{}">{}</a><span class="status attention-pill {}">{}</span></h3><div class="task-meta">{title}<time datetime="{}" title="Open since {} — {}" data-waiting-time>{}</time></div></div><div class="attention-actions">{action}</div></div>"#,
+        r#"<div class="attention-row"><div class="attention-main"><h3 class="task-heading"><a class="text-link attention-link" href="{}"{}>{}{}</a><span class="status attention-pill {}">{}</span></h3><div class="task-meta">{title}<time datetime="{}" title="Open since {} — {}" data-waiting-time>{}</time></div></div><div class="attention-actions">{action}</div></div>"#,
         e(&link(item)),
+        if item.links_to_forge() {
+            r#" rel="noopener noreferrer" title="Open on the forge""#
+        } else {
+            ""
+        },
         e(&item.details.label),
+        if item.links_to_forge() {
+            icon("external")
+        } else {
+            String::new()
+        },
         pill_class(item),
         item.needed(),
         item.opened_at.to_rfc3339(),
@@ -220,7 +232,11 @@ fn empty_state(tab: &str) -> String {
     let (title, text) = match tab {
         "stuck" => (
             "Nothing is stuck",
-            "Automatic waits and retries appear here when they have not recovered within their grace period.",
+            "Automatic waits and retries appear here when they have not recovered within their grace period, and so do problems Renovate reports.",
+        ),
+        "people" => (
+            "Nothing from people",
+            "New issues and pull requests, replies on bot pull requests and threads waiting for an answer appear here.",
         ),
         "system" => (
             "No instance problems",
@@ -261,6 +277,7 @@ pub(in super::super) fn attention(
     body.push_str(r#"<nav class="tabs" aria-label="Filter attention items">"#);
     for (key, label, symbol) in [
         ("decision", "Needs a decision", "alert"),
+        ("people", "From people", "account"),
         ("stuck", "Stuck", "clock"),
         ("system", "System", "worker"),
         ("snoozed", "Snoozed", "minus"),
@@ -271,6 +288,7 @@ pub(in super::super) fn attention(
         let count = visible.iter().filter(|(of, _)| *of == key).count();
         let tone = match key {
             "decision" => "attention",
+            "people" => "people",
             "stuck" => "waiting",
             "system" => "review",
             _ => "all",

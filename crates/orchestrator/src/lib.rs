@@ -13,6 +13,7 @@ pub mod forges;
 mod holds;
 pub mod ingest;
 pub mod maintenance;
+pub mod observation;
 pub mod prompt;
 mod proposal_branch_cleanup;
 pub mod publish;

@@ -212,6 +212,7 @@ fn grace_seconds(grace: AttentionGrace, kind: AttentionKind) -> u32 {
     match kind {
         AttentionKind::Decision => grace.decision_seconds,
         AttentionKind::Stuck => grace.stuck_seconds,
+        AttentionKind::People => grace.people_seconds,
         AttentionKind::System | AttentionKind::Unknown => grace.system_seconds,
     }
 }
@@ -284,8 +285,8 @@ impl Orchestrator {
                 label: format!("{} #{}", source.remote, source.number),
                 task_number: task.map(|task| task.number),
                 source_id: Some(source.id.clone()),
-                worker_pool: None,
                 untrusted_title: source.title.clone(),
+                ..AttentionDetails::default()
             };
             observe(
                 format!("source:{}", source.id),
@@ -342,6 +343,9 @@ impl Orchestrator {
                 ..AttentionDetails::default()
             };
             observe(format!("pool:{pool}"), None, found, details);
+        }
+        for (subject, project, found, details) in self.observation_items(now)? {
+            observe(subject, Some(project), found, details);
         }
         self.db.apply_attention(&observed, now)?;
         Ok(())

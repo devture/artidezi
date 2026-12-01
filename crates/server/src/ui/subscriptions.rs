@@ -145,7 +145,7 @@ pub(super) fn parse(
                 digests::MAX_REMINDER_DAYS
             ));
         };
-        if !["decision", "stuck", "system"]
+        if !["decision", "people", "stuck", "system"]
             .iter()
             .any(|value| all("kind").contains(value))
             || kinds.is_empty()

@@ -1,0 +1,310 @@
+// SPDX-FileCopyrightText: 2026 Slavi Pantaleev
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Observation-only attention: enrollment, forge load, pause independence and Renovate health.
+
+use super::*;
+use artidezi_config::model::{PullRequestAction, PullRequestDiscovery, PullRequestHandler};
+use artidezi_contract::time::{SignedDuration, Timestamp};
+use artidezi_forge::{Actor, MergeRequestReview, ObservedComment, ObservedThread, ReviewState};
+
+const DAY: i64 = 86_400;
+
+fn watch(w: &mut World) {
+    w.orchestrator
+        .config
+        .forges
+        .get_mut("fake")
+        .unwrap()
+        .automation_logins = vec!["updater".into()];
+    w.orchestrator
+        .config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .pull_requests = Some(PullRequestDiscovery {
+        poll_interval_seconds: 60,
+        settle_seconds: 0,
+        max_runs_per_pull_request: 2,
+        max_active_tasks: 1,
+        repositories: vec!["role".into()],
+        ci_log_context: Default::default(),
+        retries: Default::default(),
+        handlers: vec![PullRequestHandler {
+            adaptation_action: Default::default(),
+            target_conflicts: Default::default(),
+            safe_verdict_action: Default::default(),
+            safe_verdict_checks: Default::default(),
+            mode: Default::default(),
+            id: "renovate".into(),
+            agent_profile: None,
+            authors: Some(vec!["renovate[bot]".into()]),
+            author_regex: None,
+            title_regex: None,
+            catch_all: false,
+            action: PullRequestAction::Assess,
+            wait_for_checks_to_finish: false,
+            require_successful_checks: false,
+            ci_context: Default::default(),
+            instructions: "Assess the update.".into(),
+        }],
+    });
+}
+
+fn thread(number: u64, author: &str, title: &str, created: Timestamp) -> ObservedThread {
+    ObservedThread {
+        number,
+        pull_request: false,
+        title: title.into(),
+        body: String::new(),
+        author: Actor {
+            login: author.into(),
+            bot: author.ends_with("[bot]"),
+        },
+        open: true,
+        merged: false,
+        draft: false,
+        created_at: created,
+        updated_at: created,
+        closed_at: None,
+        comments: 0,
+    }
+}
+
+fn pull(number: u64, author: &str, created: Timestamp) -> ObservedThread {
+    ObservedThread {
+        pull_request: true,
+        ..thread(number, author, "Update dependency", created)
+    }
+}
+
+fn comment(id: u64, number: u64, author: &str, at: Timestamp) -> ObservedComment {
+    ObservedComment {
+        id,
+        number,
+        author: Actor {
+            login: author.into(),
+            bot: false,
+        },
+        created_at: at,
+        updated_at: at,
+    }
+}
+
+fn items(w: &mut World, now: Timestamp) -> Vec<(String, AttentionKind, String)> {
+    w.orchestrator.project_attention_at(now).unwrap();
+    let mut items: Vec<_> = w
+        .orchestrator
+        .db
+        .list_attention_items()
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.subject.starts_with("people:") || item.subject.starts_with("renovate:"))
+        .map(|item| (item.subject, item.kind, item.reason))
+        .collect();
+    items.sort();
+    items
+}
+
+fn people(number: u64, reason: &str) -> (String, AttentionKind, String) {
+    (
+        format!("people:roles/role#{number}"),
+        AttentionKind::People,
+        reason.into(),
+    )
+}
+
+/// Runs observation until the repository's next pass, as maintenance ticks would.
+fn observe(w: &mut World, now: Timestamp) {
+    let errors = w.orchestrator.observe_repositories_at(now).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn observation_enrolls_quietly_then_reports_people_while_paused_and_forgets_unwatched() {
+    let mut w = World::new();
+    watch(&mut w);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    let past = t0 - SignedDuration::from_secs(40 * DAY);
+    // Before enrollment: an unanswered issue, an answered one, a covered and an uncovered bot
+    // pull request, and Renovate's dashboard, all quiet for 40 days.
+    w.forge
+        .put_thread("org/role", thread(1, "ann", "Crash on start", past));
+    w.forge.put_thread(
+        "org/role",
+        ObservedThread {
+            comments: 1,
+            ..thread(2, "bob", "Question", past)
+        },
+    );
+    w.forge.add_comment(
+        "org/role",
+        comment(10, 2, "carol", past + SignedDuration::from_secs(60)),
+    );
+    w.forge
+        .put_thread("org/role", pull(3, "renovate[bot]", past));
+    w.forge
+        .put_thread("org/role", pull(4, "dependabot[bot]", past));
+    w.forge.put_thread(
+        "org/role",
+        thread(5, "renovate[bot]", "Dependency Dashboard", past),
+    );
+    // Activity by a configured automation account is no person's.
+    w.forge.put_thread("org/role", pull(6, "updater", past));
+
+    // The first pass is due within two minutes of the repository being watched.
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+    let enrollment_requests = w.forge.observation_requests();
+    // The open listing, the comments since enrollment and one thread's earlier comments.
+    assert_eq!(enrollment_requests, 3);
+    assert_eq!(
+        items(&mut w, enrolled),
+        vec![
+            people(1, "backlog"),
+            people(4, "uncovered_bot"),
+            people(6, "uncovered_bot"),
+            (
+                "renovate:roles/role:run".into(),
+                AttentionKind::Stuck,
+                "renovate_stale".into()
+            ),
+        ]
+    );
+    // What was open at enrollment waits its grace period from then on.
+    let backlog = w
+        .orchestrator
+        .db
+        .list_attention_items()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.subject == "people:roles/role#1")
+        .unwrap();
+    assert_eq!(backlog.opened_at, enrolled);
+    assert_eq!(
+        backlog.eligible_at,
+        enrolled + SignedDuration::from_secs(3_600)
+    );
+    assert_eq!(
+        backlog.details.forge_url.as_deref(),
+        Some("http://fake.invalid/org/role/issues/1")
+    );
+    let signals = w.orchestrator.db.list_observation_signals().unwrap();
+    let status = |name: &str| {
+        signals
+            .iter()
+            .find(|signal| signal.signal == name)
+            .map(|signal| signal.status)
+    };
+    assert_eq!(status("threads"), Some(SignalStatus::Current));
+    assert_eq!(status("comments"), Some(SignalStatus::Current));
+    assert_eq!(status("renovate"), Some(SignalStatus::Current));
+
+    // A quiet pass costs two listings; nothing is read before the interval.
+    observe(&mut w, enrolled + SignedDuration::from_secs(300));
+    assert_eq!(w.forge.observation_requests(), enrollment_requests);
+    let second = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, second);
+    assert_eq!(w.forge.observation_requests(), enrollment_requests + 2);
+
+    // Automatic work paused: observation and the projection go on.
+    w.orchestrator
+        .db
+        .set_discovery_paused(true, "test")
+        .unwrap();
+    let opened = second + SignedDuration::from_secs(30);
+    w.forge
+        .put_thread("org/role", thread(7, "dave", "Feature idea", opened));
+    w.forge
+        .add_comment("org/role", comment(11, 3, "ann", opened));
+    w.forge.add_review(
+        "org/role",
+        4,
+        MergeRequestReview {
+            state: ReviewState::ChangesRequested,
+            id: 12,
+            author_login: "erin".into(),
+            head_commit: artidezi_contract::common::CommitSha("a".repeat(40)),
+            body: "This breaks the build.".into(),
+            submitted_at: Some(opened),
+            author_bot: false,
+        },
+    );
+    let third = second + SignedDuration::from_secs(601);
+    w.orchestrator.tick_at(third).unwrap();
+    let now = items(&mut w, third);
+    assert!(now.contains(&people(7, "new_issue")), "{now:?}");
+    assert!(now.contains(&people(3, "bot_comment")), "{now:?}");
+    assert!(now.contains(&people(4, "changes_requested")), "{now:?}");
+
+    // Someone answering the new issue resolves it on the next pass.
+    w.forge.add_comment(
+        "org/role",
+        comment(13, 7, "ann", third + SignedDuration::from_secs(10)),
+    );
+    let fourth = third + SignedDuration::from_secs(601);
+    observe(&mut w, fourth);
+    assert!(!items(&mut w, fourth).contains(&people(7, "new_issue")));
+
+    // A failed listing keeps the evidence and reports the signal as failing.
+    w.forge.fail_next_observation("org/role");
+    let fifth = fourth + SignedDuration::from_secs(601);
+    let errors = w.orchestrator.observe_repositories_at(fifth).unwrap();
+    assert_eq!(errors.len(), 1);
+    assert!(items(&mut w, fifth).contains(&people(4, "changes_requested")));
+    let threads = w
+        .orchestrator
+        .db
+        .list_observation_signals()
+        .unwrap()
+        .into_iter()
+        .find(|signal| signal.signal == "threads")
+        .unwrap();
+    assert_eq!(threads.status, SignalStatus::Failing);
+    assert!(threads.last_success_at.is_some());
+
+    // No project watches it any more: its records and items go.
+    w.orchestrator
+        .config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .pull_requests = None;
+    observe(&mut w, fifth + SignedDuration::from_secs(1));
+    assert!(
+        w.orchestrator
+            .db
+            .list_observed_repositories()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(items(&mut w, fifth + SignedDuration::from_secs(1)).is_empty());
+}
+
+#[test]
+fn projects_can_turn_observation_signals_off() {
+    let mut w = World::new();
+    watch(&mut w);
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    w.forge
+        .put_thread("org/role", thread(1, "ann", "Crash on start", t0));
+    let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
+    project.attention = Some(artidezi_config::model::ProjectAttention {
+        observe: artidezi_config::model::ProjectObservation {
+            people: false,
+            renovate: false,
+        },
+        ..Default::default()
+    });
+    observe(&mut w, t0 + SignedDuration::from_secs(200));
+    assert_eq!(w.forge.observation_requests(), 0, "nothing is read");
+    assert!(
+        w.orchestrator
+            .db
+            .list_observed_repositories()
+            .unwrap()
+            .is_empty()
+    );
+}

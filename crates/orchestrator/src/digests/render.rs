@@ -109,7 +109,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// `2 decisions needed, 1 stuck`.
+/// `2 decisions needed, 3 from people, 1 stuck`.
 pub fn summary(selection: &Selection<'_>) -> String {
     let mut parts = Vec::new();
     if selection.decisions > 0 {
@@ -118,6 +118,9 @@ pub fn summary(selection: &Selection<'_>) -> String {
             "decision needed",
             "decisions needed",
         ));
+    }
+    if selection.people > 0 {
+        parts.push(format!("{} from people", selection.people));
     }
     if selection.stuck > 0 {
         parts.push(format!("{} stuck", selection.stuck));
@@ -132,6 +135,7 @@ fn pill_colors(kind: AttentionKind) -> (&'static str, &'static str) {
     match kind {
         AttentionKind::Decision => ("#fbeade", "#934922"),
         AttentionKind::Stuck => ("#e9f0fb", "#345c91"),
+        AttentionKind::People => ("#efe9fb", "#5b3f91"),
         _ => ("#fff0d4", "#83570e"),
     }
 }
@@ -220,7 +224,7 @@ pub fn render(
         )
         .unwrap();
         for (item, new) in items {
-            let link = format!("{base}{}", item.page_path());
+            let link = item.link(base);
             let label = plain(&item.details.label);
             let title = untrusted(&item.details.untrusted_title, TITLE_LIMIT);
             let age = attention_age(item.opened_at, now);

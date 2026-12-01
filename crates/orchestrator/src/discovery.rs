@@ -180,6 +180,15 @@ impl Orchestrator {
         let listed = self
             .forge(&repository.forge)?
             .list_open_merge_request_summaries(&repository.remote, None)?;
+        // Observation shares the complete listing instead of reading target branches again.
+        let summaries: Vec<_> = listed.iter().map(|l| l.summary.clone()).collect();
+        if let Err(error) =
+            self.share_open_pull_listing(&repository.forge, &repository.remote, &summaries, now)
+        {
+            report
+                .errors
+                .push(format!("{project}/{repository_id} observation: {error}"));
+        }
         let tracked = self.db.list_pull_request_sources(Some(project))?;
         let mut pulls = Vec::new();
         for listing in &listed {

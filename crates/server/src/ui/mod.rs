@@ -1420,7 +1420,10 @@ async fn attention(
         waiting_to_retry: in_state(TaskState::WaitingToRetry),
         oldest_wait: items
             .iter()
-            .filter(|item| item.kind == AttentionKind::Stuck)
+            // Renovate's problems are not ArtiDezi's own waits.
+            .filter(|item| {
+                item.kind == AttentionKind::Stuck && !item.reason.starts_with("renovate_")
+            })
             .map(|item| item.opened_at)
             .min(),
         workers_online: configured

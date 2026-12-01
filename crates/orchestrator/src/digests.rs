@@ -216,6 +216,7 @@ pub struct Selection<'a> {
     pub more: usize,
     /// Included items per kind, listed or not.
     pub decisions: usize,
+    pub people: usize,
     pub stuck: usize,
     pub system: usize,
     /// Included items that are new, listed or not.
@@ -285,6 +286,7 @@ pub fn select<'a>(
     for (item, new) in &included {
         match item.kind {
             AttentionKind::Decision => selection.decisions += 1,
+            AttentionKind::People => selection.people += 1,
             AttentionKind::Stuck => selection.stuck += 1,
             _ => selection.system += 1,
         }

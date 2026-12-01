@@ -17,6 +17,8 @@ use crate::{Result, StoreError};
 mod attention;
 #[path = "digests.rs"]
 pub(super) mod digests;
+#[path = "observation.rs"]
+pub(super) mod observation;
 #[path = "sessions.rs"]
 pub(super) mod sessions;
 #[path = "ui_users.rs"]
@@ -45,6 +47,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0018_attention_episodes.sql"),
     include_str!("../migrations/0019_attention_digests.sql"),
     include_str!("../migrations/0020_digest_schedules.sql"),
+    include_str!("../migrations/0021_attention_observation.sql"),
 ];
 
 /// Brings the schema up to date in one transaction. `user_version` counts the applied migrations.

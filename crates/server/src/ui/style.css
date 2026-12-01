@@ -122,6 +122,7 @@ main#main { width: 100%; padding: 32px 36px; flex: 1; }
 .filter-count.nonzero.review { background: #ffe3b4; color: #76470c; }
 .filter-count.nonzero.attention { background: #fbe0cf; color: #86421c; }
 .filter-count.nonzero.paused { background: #fff0c2; color: #765500; }
+.filter-count.nonzero.people { background: #e9e1f8; color: #553a87; }
 .task-row { --row-background: #fff; --row-hover: #f5f9f7; display: flex; align-items: center; gap: 14px; padding: 18px 20px; border-bottom: 1px solid var(--line); background: var(--row-background); transition: background .15s; }
 .task-row:last-child { border-bottom: 0; }
 .task-row:hover { background: var(--row-hover); }
@@ -602,6 +603,8 @@ textarea.auto-grow { overflow-y: hidden; }
 .status.attention-pill.decision.review { background: #fff0d4; color: #83570e; }
 .status.attention-pill.stuck { background: #e9f0fb; color: #345c91; }
 .status.attention-pill.system { background: #fff0d4; color: #83570e; }
+.status.attention-pill.people { background: #efe9fb; color: #5b3f91; }
+.attention-link .external-icon { width: 16px; height: 16px; margin-left: 4px; vertical-align: -2px; }
 .attention-actions { flex-shrink: 0; }
 .snooze { position: relative; display: inline-flex; align-items: stretch; }
 .snooze > form { display: flex; }

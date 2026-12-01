@@ -61,7 +61,8 @@ pub(in super::super) struct SubscriptionForm {
 }
 
 impl SubscriptionForm {
-    /// The suggested first subscription: decisions and stuck items of every project, daily.
+    /// The suggested first subscription: decisions, activity from people and stuck items of every
+    /// project, daily.
     pub fn daily() -> Self {
         Self {
             id: None,
@@ -72,7 +73,11 @@ impl SubscriptionForm {
             weekday: 1,
             scope: SubscriptionScope::All,
             projects: Vec::new(),
-            kinds: vec![AttentionKind::Decision, AttentionKind::Stuck],
+            kinds: vec![
+                AttentionKind::Decision,
+                AttentionKind::People,
+                AttentionKind::Stuck,
+            ],
             reminder_days: None,
         }
     }
@@ -102,10 +107,16 @@ pub(in super::super) const KINDS: &[(AttentionKind, &str, &str, &str)] = &[
         "Reviews, merges, questions and stopped work",
     ),
     (
+        AttentionKind::People,
+        "people",
+        "From people",
+        "New issues and PRs, replies on bot PRs and threads waiting for an answer",
+    ),
+    (
         AttentionKind::Stuck,
         "stuck",
         "Stuck",
-        "Automatic retries and waits that have not recovered",
+        "Automatic retries and waits that have not recovered, and Renovate problems",
     ),
     (
         AttentionKind::System,

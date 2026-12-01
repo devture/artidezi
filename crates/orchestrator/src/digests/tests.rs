@@ -1544,3 +1544,50 @@ fn a_retry_queued_before_switching_to_immediate_waits_for_the_rate_limit() {
         assert_eq!(f.mailer.take().len(), 1);
     }
 }
+
+#[test]
+fn people_items_reach_only_subscriptions_that_include_them_and_link_to_the_forge() {
+    // A subscription made before the kind existed lists decisions and stuck items only.
+    let f = Fixture::new(&[AttentionKind::Decision, AttentionKind::Stuck]);
+    let mut issue = observed(
+        "people:app/app#7",
+        Some("app"),
+        AttentionKind::People,
+        "new_issue",
+        0,
+    );
+    issue.details.forge_url = Some("https://code.example.org/org/app/issues/7".into());
+    f.db.apply_attention(&[issue.clone()], at(10)).unwrap();
+    assert!(f.run(at(DAY)).is_empty(), "nothing it asked for is open");
+
+    let sub = f.subscription();
+    let with_people = settings(&[AttentionKind::Decision, AttentionKind::People]);
+    assert!(
+        f.db.update_attention_subscription(
+            "ann",
+            &sub.id,
+            sub.version,
+            &with_people,
+            (None, None),
+            at(DAY)
+        )
+        .unwrap()
+    );
+    f.db.apply_attention(&[issue, decision("source:a", 0)], at(DAY + 10))
+        .unwrap();
+    let sent = f.run(at(2 * DAY));
+    assert!(
+        sent[0]
+            .subject
+            .starts_with("1 decision needed, 1 from people"),
+        "{}",
+        sent[0].subject
+    );
+    assert!(sent[0].text.contains("New issue: people:app/app#7 label"));
+    assert!(
+        sent[0]
+            .text
+            .contains("\n  https://code.example.org/org/app/issues/7\n")
+    );
+    assert!(sent[0].html.contains("#efe9fb"), "its own pill colour");
+}

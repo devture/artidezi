@@ -569,6 +569,8 @@ pub enum AttentionKind {
     Stuck,
     /// An instance problem, shown to administrators only.
     System,
+    /// Activity from people on the forge that nobody answered yet, seen by observation only.
+    People,
     /// Recorded by a newer controller.
     #[serde(other)]
     Unknown,
@@ -580,6 +582,7 @@ impl AttentionKind {
             Self::Decision => "decision",
             Self::Stuck => "stuck",
             Self::System => "system",
+            Self::People => "people",
             Self::Unknown => "unknown",
         }
     }
@@ -609,6 +612,10 @@ pub struct AttentionDetails {
     /// Untrusted text: the source PR's forge title, or the first line of a manual task's instructions.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub untrusted_title: String,
+    /// A forge page built by the controller from configuration and trusted identifiers, for
+    /// subjects ArtiDezi has no page of its own for, such as an observed issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_url: Option<String>,
 }
 
 /// One classification of a subject by the attention projection.
@@ -669,10 +676,36 @@ impl AttentionItem {
             (AttentionKind::Stuck, "target_conflict") => "Waiting for rebase",
             (AttentionKind::Stuck, "waiting_for_ci") => "Waiting for CI",
             (AttentionKind::Stuck, "automatic_merge") => "Waiting to merge",
+            (AttentionKind::Stuck, "renovate_stale") => "Renovate not running",
+            (AttentionKind::Stuck, "renovate_config_error") => "Renovate config error",
             (AttentionKind::Stuck, _) => "Waiting to retry",
             (AttentionKind::System, "no_worker") => "No worker available",
+            (AttentionKind::People, "new_issue") => "New issue",
+            (AttentionKind::People, "new_pull_request") => "New pull request",
+            (AttentionKind::People, "reopened") => "Reopened",
+            (AttentionKind::People, "ready_for_review") => "Ready for review",
+            (AttentionKind::People, "bot_comment") => "Comment on bot PR",
+            (AttentionKind::People, "changes_requested") => "Changes requested",
+            (AttentionKind::People, "uncovered_bot") => "Bot PR, no handler",
+            (AttentionKind::People, "unanswered") => "Waiting for a reply",
+            (AttentionKind::People, "backlog") => "Open, no reply",
             _ => "Needs attention",
         }
+    }
+
+    /// Where the subject is shown: its forge page for observed subjects, otherwise the web UI
+    /// path of its task, its incoming change or the workers, under `base`. Built from trusted
+    /// identifiers only.
+    pub fn link(&self, base: &str) -> String {
+        match &self.details.forge_url {
+            Some(url) => url.clone(),
+            None => format!("{base}{}", self.page_path()),
+        }
+    }
+
+    /// Whether the link leaves ArtiDezi for the forge.
+    pub fn links_to_forge(&self) -> bool {
+        self.details.forge_url.is_some()
     }
 
     /// The web UI path that shows the subject: its task, its incoming change or the workers.
@@ -877,4 +910,156 @@ pub struct DeliveredItem {
     pub subject: String,
     pub episode: i64,
     pub revision: i64,
+}
+
+/// A repository that attention observes, with its schedule, listing watermarks and updater
+/// health. Stored as JSON, so fields added later need defaults.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedRepository {
+    /// `<forge>/<lowercased remote>`.
+    pub key: String,
+    pub forge: String,
+    pub remote: String,
+    /// The first successful listing. What happened before stays silent.
+    pub enrolled_at: Option<Timestamp>,
+    pub next_at: Timestamp,
+    /// Forge time of the newest thread update seen; the next listing starts there.
+    #[serde(default)]
+    pub threads_watermark: Option<Timestamp>,
+    #[serde(default)]
+    pub comments_watermark: Option<Timestamp>,
+    #[serde(default)]
+    pub last_full_at: Option<Timestamp>,
+    #[serde(default)]
+    pub renovate_checked_at: Option<Timestamp>,
+    #[serde(default)]
+    pub renovate: RenovateHealth,
+}
+
+/// What the latest Renovate check found. Problem texts are untrusted forge text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenovateHealth {
+    /// The open Dependency Dashboard issue, if one was found.
+    #[serde(default)]
+    pub dashboard: Option<u64>,
+    /// The latest Renovate activity seen: the dashboard's last change, or the newest update to a
+    /// pull request or comment of the dashboard's author.
+    #[serde(default)]
+    pub last_activity_at: Option<Timestamp>,
+    /// An open issue in which Renovate asks for its configuration to be fixed.
+    #[serde(default)]
+    pub config_error: Option<u64>,
+    #[serde(default)]
+    pub config_error_since: Option<Timestamp>,
+    /// Configuration problems listed under the dashboard's "Repository Problems".
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+
+/// One person's reply on an observed thread: a conversation comment or a submitted review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadActivity {
+    pub id: u64,
+    #[serde(default)]
+    pub review: bool,
+    pub at: Timestamp,
+    pub login: String,
+    #[serde(default)]
+    pub changes_requested: bool,
+}
+
+/// An issue or pull request of an observed repository. Titles are untrusted forge text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredThread {
+    pub repository: String,
+    pub number: u64,
+    pub pull_request: bool,
+    pub title: String,
+    pub author: String,
+    /// The forge marks the author as a bot or system account.
+    pub author_bot: bool,
+    pub open: bool,
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(default)]
+    pub draft: bool,
+    /// Pull requests: the branch they target, when a listing reported it.
+    #[serde(default)]
+    pub target_branch: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    #[serde(default)]
+    pub closed_at: Option<Timestamp>,
+    #[serde(default)]
+    pub comments: u64,
+    /// Open when its repository was enrolled: its past stays silent.
+    #[serde(default)]
+    pub baseline: bool,
+    /// Every reply since it opened is known. Baseline threads with comments start without it.
+    #[serde(default)]
+    pub history_known: bool,
+    #[serde(default)]
+    pub reopened_at: Option<Timestamp>,
+    #[serde(default)]
+    pub ready_at: Option<Timestamp>,
+    /// Replies from accounts the forge does not mark as bots, oldest first, the latest few only.
+    #[serde(default)]
+    pub activity: Vec<ThreadActivity>,
+    /// Pull requests: the update time at which their reviews were last read.
+    #[serde(default)]
+    pub reviews_read_at: Option<Timestamp>,
+    /// Complete open listings in a row that did not include this open thread.
+    #[serde(default)]
+    pub missing_from_full: u8,
+    /// Renovate dashboard and configuration issues only: the problems section of the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+impl StoredThread {
+    /// The most replies kept per thread.
+    pub const ACTIVITY_LIMIT: usize = 20;
+
+    /// Adds or updates a reply, keeping the latest ones in time order.
+    pub fn record(&mut self, activity: ThreadActivity) {
+        self.activity
+            .retain(|known| !(known.id == activity.id && known.review == activity.review));
+        self.activity.push(activity);
+        self.activity
+            .sort_by(|a, b| a.at.cmp(&b.at).then(a.id.cmp(&b.id)));
+        let excess = self.activity.len().saturating_sub(Self::ACTIVITY_LIMIT);
+        self.activity.drain(..excess);
+    }
+}
+
+/// How well one kind of observation of a repository works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalStatus {
+    /// The latest attempt succeeded.
+    Current,
+    /// Succeeded, but enrollment is still reading history that its items depend on.
+    CatchingUp,
+    /// Read, but what it looks for was not found, such as a Renovate dashboard.
+    Unknown,
+    /// This forge or its credentials cannot provide it.
+    Unsupported,
+    /// The latest attempt failed; `last_success_at` says how old the evidence is.
+    Failing,
+    #[serde(other)]
+    Other,
+}
+
+/// Freshness of one kind of observation of one repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservationSignal {
+    pub repository: String,
+    /// `threads`, `comments`, `reviews` or `renovate`.
+    pub signal: String,
+    pub status: SignalStatus,
+    pub enrolled_at: Timestamp,
+    pub last_attempt_at: Timestamp,
+    pub last_success_at: Option<Timestamp>,
+    /// Trusted explanation of the status, such as an error from the forge adapter.
+    pub detail: Option<String>,
 }

@@ -58,7 +58,12 @@ impl Orchestrator {
         }
         report.lost_attempts = self.state_access().recover_expired_at(now)?;
         self.reject_unfinished_validations()?;
-        // Before the pause check: pausing automatic work does not silence attention.
+        // Before the pause check: pausing automatic work does not silence attention. Observation
+        // reads the forge first, so the projection sees what it found.
+        match self.observe_repositories_at(now) {
+            Ok(errors) => report.errors.extend(errors),
+            Err(error) => report.errors.push(format!("observation: {error}")),
+        }
         if let Err(error) = self.project_attention_at(now) {
             report.errors.push(format!("attention: {error}"));
         }

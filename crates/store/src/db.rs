@@ -14,6 +14,7 @@ use crate::model::*;
 mod connection;
 use connection::ConnectionDb;
 pub use connection::digests::{DigestClaim, DigestSnapshot, NextRun};
+pub use connection::observation::SignalUpdate;
 pub use connection::sessions::UiSession;
 pub use connection::ui_users::{UiAccountDeclaration, UiGrant, UiUser};
 
@@ -680,5 +681,32 @@ impl Db {
 
     pub fn prune_attention_digests(&self, now: Timestamp) -> Result<()> {
         self.connection().prune_attention_digests(now)
+    }
+
+    pub fn list_observed_repositories(&self) -> Result<Vec<ObservedRepository>> {
+        self.connection().list_observed_repositories()
+    }
+
+    pub fn list_observed_threads(&self, repository: Option<&str>) -> Result<Vec<StoredThread>> {
+        self.connection().list_observed_threads(repository)
+    }
+
+    pub fn list_observation_signals(&self) -> Result<Vec<ObservationSignal>> {
+        self.connection().list_observation_signals()
+    }
+
+    pub fn save_observation(
+        &self,
+        repository: &ObservedRepository,
+        threads: &[StoredThread],
+        signals: &[SignalUpdate],
+        now: Timestamp,
+    ) -> Result<()> {
+        self.connection()
+            .save_observation(repository, threads, signals, now)
+    }
+
+    pub fn forget_observed_repository(&self, repository: &str) -> Result<()> {
+        self.connection().forget_observed_repository(repository)
     }
 }

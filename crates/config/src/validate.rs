@@ -11,7 +11,8 @@ use regex::Regex;
 
 use crate::model::{
     CONFIG_SCHEMA_VERSION, Config, DeliveryMode, ForgeProvider, MAX_ATTENTION_GRACE_SECONDS,
-    MAX_ITEMS_PER_MESSAGE, ModelProvider, Notifications, SmtpTls,
+    MAX_ITEMS_PER_MESSAGE, MAX_OBSERVATION_DAYS, MIN_OBSERVATION_INTERVAL_SECONDS, ModelProvider,
+    Notifications, SmtpTls,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -198,6 +199,7 @@ pub fn validate(config: &Config) -> Vec<Problem> {
         grace.decision_seconds,
         grace.stuck_seconds,
         grace.system_seconds,
+        grace.people_seconds,
     ]
     .iter()
     .any(|seconds| *seconds > MAX_ATTENTION_GRACE_SECONDS)
@@ -206,18 +208,55 @@ pub fn validate(config: &Config) -> Vec<Problem> {
             "instance.attention.grace periods must be at most 90 days (7776000 seconds)",
         ));
     }
+    let observation = &config.instance.attention.observation;
+    if [
+        observation.interval_seconds,
+        observation.full_reconciliation_seconds,
+        observation.renovate_interval_seconds,
+    ]
+    .iter()
+    .any(|seconds| {
+        !(MIN_OBSERVATION_INTERVAL_SECONDS..=MAX_ATTENTION_GRACE_SECONDS).contains(seconds)
+    }) {
+        problems.push(problem(
+            "instance.attention.observation intervals must be between 60 seconds and 90 days",
+        ));
+    }
+    if observation.full_reconciliation_seconds < observation.interval_seconds {
+        problems.push(problem(
+            "instance.attention.observation.full_reconciliation_seconds must be at least interval_seconds",
+        ));
+    }
+    if !(1..=MAX_OBSERVATION_DAYS).contains(&observation.unanswered_days)
+        || !(1..=MAX_OBSERVATION_DAYS).contains(&observation.renovate_stale_days)
+    {
+        problems.push(problem(
+            "instance.attention.observation day counts must be between 1 and 365",
+        ));
+    }
     for (name, project) in &config.projects {
-        if let Some(attention) = &project.attention
-            && [
-                attention.grace.decision_seconds,
-                attention.grace.stuck_seconds,
-            ]
-            .iter()
-            .flatten()
-            .any(|seconds| *seconds > MAX_ATTENTION_GRACE_SECONDS)
+        let Some(attention) = &project.attention else {
+            continue;
+        };
+        if [
+            attention.grace.decision_seconds,
+            attention.grace.stuck_seconds,
+            attention.grace.people_seconds,
+        ]
+        .iter()
+        .flatten()
+        .any(|seconds| *seconds > MAX_ATTENTION_GRACE_SECONDS)
         {
             problems.push(problem(format!(
                 "project {name}: attention.grace periods must be at most 90 days (7776000 seconds)"
+            )));
+        }
+        if attention
+            .unanswered_days
+            .is_some_and(|days| !(1..=MAX_OBSERVATION_DAYS).contains(&days))
+        {
+            problems.push(problem(format!(
+                "project {name}: attention.unanswered_days must be between 1 and 365"
             )));
         }
     }
@@ -395,6 +434,15 @@ pub fn validate(config: &Config) -> Vec<Problem> {
         {
             problems.push(problem(format!(
                 "forge {name}: web_base_url must be an http(s) URL"
+            )));
+        }
+        if forge
+            .automation_logins
+            .iter()
+            .any(|login| login.trim().is_empty() || login.chars().any(char::is_whitespace))
+        {
+            problems.push(problem(format!(
+                "forge {name}: automation_logins must be logins without spaces"
             )));
         }
         if forge.credential_ref.trim().is_empty() || forge.bot_login.trim().is_empty() {

@@ -1198,20 +1198,26 @@ fn attention_grace_has_defaults_project_overrides_and_bounds() {
 
     config.projects.get_mut(&project).unwrap().attention = Some(ProjectAttention {
         grace: ProjectAttentionGrace {
-            decision_seconds: None,
             stuck_seconds: Some(3_600),
+            people_seconds: Some(60),
+            ..Default::default()
         },
+        ..Default::default()
     });
     let own = config.attention_grace(Some(&project));
-    assert_eq!((own.decision_seconds, own.stuck_seconds), (900, 3_600));
+    assert_eq!(
+        (own.decision_seconds, own.stuck_seconds, own.people_seconds),
+        (900, 3_600, 60)
+    );
     assert_eq!(config.attention_grace(Some("unknown")), instance);
     assert!(artidezi_config::validate(&config).is_empty());
 
     config.projects.get_mut(&project).unwrap().attention = Some(ProjectAttention {
         grace: ProjectAttentionGrace {
             decision_seconds: Some(91 * 86_400),
-            stuck_seconds: None,
+            ..Default::default()
         },
+        ..Default::default()
     });
     config.instance.attention.grace.system_seconds = 91 * 86_400;
     let problems: Vec<_> = artidezi_config::validate(&config)
@@ -1244,6 +1250,93 @@ fn attention_grace_has_defaults_project_overrides_and_bounds() {
         1,
     );
     assert!(parse(&unknown).is_err());
+}
+
+#[test]
+fn observation_has_defaults_project_switches_and_bounds() {
+    use artidezi_config::model::{ProjectAttention, ProjectObservation};
+    let mut config = parse(VALID).unwrap();
+    let project = config.projects.keys().next().unwrap().clone();
+    let observation = config.instance.attention.observation;
+    assert_eq!(
+        (
+            observation.interval_seconds,
+            observation.full_reconciliation_seconds,
+            observation.unanswered_days,
+            observation.renovate_interval_seconds,
+            observation.renovate_stale_days
+        ),
+        (600, 86_400, 3, 21_600, 30)
+    );
+    assert_eq!(config.attention_grace(None).people_seconds, 3_600);
+    // Every signal is observed unless a project turns it off.
+    assert_eq!(
+        config.observation_of(&project),
+        ProjectObservation::default()
+    );
+    assert!(config.observation_of(&project).people && config.observation_of(&project).renovate);
+    assert_eq!(config.unanswered_days(&project), 3);
+
+    config.projects.get_mut(&project).unwrap().attention = Some(ProjectAttention {
+        observe: ProjectObservation {
+            people: false,
+            renovate: true,
+        },
+        unanswered_days: Some(10),
+        ..Default::default()
+    });
+    assert!(!config.observation_of(&project).people);
+    assert_eq!(config.unanswered_days(&project), 10);
+    assert!(artidezi_config::validate(&config).is_empty());
+
+    config.projects.get_mut(&project).unwrap().attention = Some(ProjectAttention {
+        unanswered_days: Some(0),
+        ..Default::default()
+    });
+    config.instance.attention.observation.interval_seconds = 10;
+    let forge = config.forges.values_mut().next().unwrap();
+    forge.automation_logins = vec!["renovate bot".into()];
+    let problems: Vec<_> = artidezi_config::validate(&config)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    for expected in [
+        "attention.unanswered_days must be between 1 and 365",
+        "instance.attention.observation intervals must be between 60 seconds and 90 days",
+        "automation_logins must be logins without spaces",
+    ] {
+        assert!(
+            problems.iter().any(|p| p.contains(expected)),
+            "{expected}: {problems:?}"
+        );
+    }
+
+    let yaml = VALID.replacen(
+        "instance:\n",
+        "instance:\n  attention:\n    observation:\n      unanswered_days: 7\n",
+        1,
+    );
+    assert_eq!(
+        parse(&yaml)
+            .unwrap()
+            .instance
+            .attention
+            .observation
+            .unanswered_days,
+        7
+    );
+}
+
+#[test]
+fn forges_know_their_web_root_and_automation_accounts() {
+    let mut config = parse(VALID).unwrap();
+    let forge = config.forges.values_mut().next().unwrap();
+    forge.automation_logins = vec!["Renovate".into()];
+    assert!(forge.automation_login("renovate"));
+    assert!(forge.automation_login(&forge.bot_login.to_uppercase()));
+    assert!(!forge.automation_login("ann"));
+    forge.web_base_url = Some("https://code.example.org/".into());
+    assert_eq!(forge.web_root(), "https://code.example.org");
 }
 
 #[test]

@@ -4003,3 +4003,148 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
     let (_, _, page) = browser_request(&off, "/attention", Some(&reader), None, None);
     assert!(page.contains("Digests are not sent: email is not set up on this instance."));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_them() {
+    use artidezi_store::model::{
+        AttentionDetails, AttentionKind, AttentionObservation, AttentionSeverity,
+        SubscriptionScope, SubscriptionSettings,
+    };
+    let mut config = notifications_config(true);
+    let mut hidden = config.projects["roles"].clone();
+    hidden.description = "Hidden project".into();
+    config.projects.insert("other".into(), hidden);
+    let w = world_configured_with(
+        Some(UiConfig::new(false)),
+        Duration::from_secs(60),
+        config,
+        |_| {},
+    )
+    .await;
+    let observed =
+        |subject: &str, project: &str, kind, reason: &str, title: &str| AttentionObservation {
+            subject: subject.into(),
+            project: Some(project.into()),
+            kind,
+            severity: AttentionSeverity::Action,
+            reason: reason.into(),
+            since: Timestamp::now() - SignedDuration::from_secs(7_200),
+            grace_seconds: 0,
+            details: AttentionDetails {
+                label: "org/role #7".into(),
+                untrusted_title: title.into(),
+                forge_url: Some("https://code.example.org/org/role/issues/7".into()),
+                ..Default::default()
+            },
+        };
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.create_ui_user(&test_ui_user(
+            "reader",
+            "Reader",
+            false,
+            BTreeMap::from([("roles".into(), UiGrant::Read)]),
+        ))
+        .unwrap();
+        o.db.apply_attention(
+            &[
+                observed(
+                    "people:roles/role#7",
+                    "roles",
+                    AttentionKind::People,
+                    "new_issue",
+                    "<b>Crash</b> on start",
+                ),
+                observed(
+                    "people:other/role#8",
+                    "other",
+                    AttentionKind::People,
+                    "new_issue",
+                    "Hidden issue",
+                ),
+                observed(
+                    "renovate:roles/role:config",
+                    "roles",
+                    AttentionKind::Stuck,
+                    "renovate_config_error",
+                    "",
+                ),
+            ],
+            Timestamp::now(),
+        )
+        .unwrap();
+        // A subscription from before this kind existed keeps what it chose.
+        o.db.create_attention_subscription(
+            "reader",
+            &SubscriptionSettings {
+                name: "Earlier".into(),
+                cadence: artidezi_store::model::DigestCadence::Daily,
+                time: "09:00".into(),
+                weekday: None,
+                scope: SubscriptionScope::All,
+                projects: vec![],
+                kinds: vec![AttentionKind::Decision, AttentionKind::Stuck],
+                reminder_days: None,
+            },
+            (None, None),
+            10,
+            Timestamp::now(),
+        )
+        .unwrap();
+    }
+    let base = &w.base_url;
+    let reader = login_named_browser(base, "reader", UI_PASSWORD);
+    let (_, _, page) = browser_request(base, "/attention", Some(&reader), None, None);
+    let tabs: Vec<&str> = page
+        .split("href=\"/attention?tab=")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect();
+    assert_eq!(tabs, ["decision", "people", "stuck", "snoozed"]);
+    assert!(
+        page.contains("From people<span class=\"filter-count nonzero people\">1</span>"),
+        "{page}"
+    );
+
+    let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&reader), None, None);
+    assert!(page.contains(r#"<span class="status attention-pill people">New issue</span>"#));
+    // The forge page is the link, opened without a referrer; the title stays untrusted text.
+    assert!(page.contains(r#"href="https://code.example.org/org/role/issues/7" rel="noopener noreferrer" title="Open on the forge">org/role #7"#));
+    assert!(page.contains("&lt;b&gt;Crash&lt;/b&gt; on start"));
+    assert!(!page.contains("Hidden issue"), "grants apply");
+    let (_, _, page) = browser_request(base, "/attention?tab=stuck", Some(&reader), None, None);
+    assert!(page.contains("Renovate config error"));
+
+    // Snoozing works like for every other item and returns to the tab.
+    let csrf = page_csrf(&page);
+    let (code, headers, _) = browser_request(
+        base,
+        "/attention/snooze",
+        Some(&reader),
+        Some(base),
+        Some(&[
+            ("csrf", csrf.as_str()),
+            ("subject", "people:roles/role#7"),
+            ("episode", "1"),
+            ("revision", "1"),
+            ("duration", "1d"),
+            ("tab", "people"),
+        ]),
+    );
+    assert_eq!(
+        (code, headers["location"].to_str().unwrap()),
+        (303, "/attention?tab=people")
+    );
+    let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&reader), None, None);
+    assert!(page.contains("Nothing from people"));
+
+    // The form offers the kind; the suggested daily digest includes it, earlier ones do not.
+    let (_, _, page) =
+        browser_request(base, "/account?subscription=new", Some(&reader), None, None);
+    assert!(
+        page.contains(r#"<input type="checkbox" name="kind" value="people" checked> From people"#),
+        "{page}"
+    );
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(page.contains("Needs a decision · Stuck"), "{page}");
+}

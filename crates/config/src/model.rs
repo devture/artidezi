@@ -176,6 +176,8 @@ pub enum SmtpTls {
 #[serde(default, deny_unknown_fields)]
 pub struct InstanceAttention {
     pub grace: AttentionGrace,
+    /// Forge reads that watch people's activity and updater health in discovery repositories.
+    pub observation: AttentionObservation,
 }
 
 impl InstanceAttention {
@@ -195,6 +197,9 @@ pub struct AttentionGrace {
     pub stuck_seconds: u32,
     /// Instance problems shown to administrators, such as no worker serving waiting work.
     pub system_seconds: u32,
+    /// Activity from people: a new issue or pull request, a reply on an updater's pull request.
+    /// Someone who answers within this time keeps it off the page.
+    pub people_seconds: u32,
 }
 
 impl Default for AttentionGrace {
@@ -203,15 +208,78 @@ impl Default for AttentionGrace {
             decision_seconds: 900,
             stuck_seconds: 86_400,
             system_seconds: 1_800,
+            people_seconds: 3_600,
         }
     }
 }
+
+/// How ArtiDezi observes the repositories that projects discover pull requests in. Observation
+/// only reads the forge; nothing it sees starts work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AttentionObservation {
+    /// How often each watched repository's issue, pull request and comment listings are refreshed.
+    pub interval_seconds: u32,
+    /// How often a complete listing of open threads replaces the incremental one, to catch what
+    /// incremental listings miss.
+    pub full_reconciliation_seconds: u32,
+    /// A thread whose author has waited this many days without a reply from another person is
+    /// listed as waiting for a reply.
+    pub unanswered_days: u32,
+    /// How often the Renovate Dependency Dashboard of each repository is checked.
+    pub renovate_interval_seconds: u32,
+    /// Renovate counts as not running when its dashboard has not changed for this many days.
+    pub renovate_stale_days: u32,
+}
+
+impl Default for AttentionObservation {
+    fn default() -> Self {
+        Self {
+            interval_seconds: 600,
+            full_reconciliation_seconds: 86_400,
+            unanswered_days: 3,
+            renovate_interval_seconds: 21_600,
+            renovate_stale_days: 30,
+        }
+    }
+}
+
+/// The longest day count accepted for observation thresholds.
+pub const MAX_OBSERVATION_DAYS: u32 = 365;
+
+/// The shortest observation interval accepted, so that a typo cannot hammer a forge.
+pub const MIN_OBSERVATION_INTERVAL_SECONDS: u32 = 60;
 
 /// A project's own grace periods; unset ones use the instance's.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectAttention {
     pub grace: ProjectAttentionGrace,
+    /// Which observation-only items this project's discovery repositories produce.
+    pub observe: ProjectObservation,
+    /// Overrides `instance.attention.observation.unanswered_days`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unanswered_days: Option<u32>,
+}
+
+/// Observation-only signals of a project, all on by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectObservation {
+    /// From people: new, reopened and ready-for-review threads, replies on bot pull requests,
+    /// pull requests from bots that no handler covers and threads waiting for a reply.
+    pub people: bool,
+    /// Renovate health from each repository's Dependency Dashboard.
+    pub renovate: bool,
+}
+
+impl Default for ProjectObservation {
+    fn default() -> Self {
+        Self {
+            people: true,
+            renovate: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -221,6 +289,8 @@ pub struct ProjectAttentionGrace {
     pub decision_seconds: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stuck_seconds: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub people_seconds: Option<u32>,
 }
 
 /// The longest grace period accepted, 90 days.
@@ -372,9 +442,34 @@ pub struct Forge {
     pub credential_ref: String,
     /// Login of the identity ArtiDezi publishes as, for author checks and self-recognition.
     pub bot_login: String,
+    /// Other accounts that act automatically on this forge, such as `renovate`, compared ignoring
+    /// case. Attention treats them as bots, not people. GitHub marks App accounts itself; Forgejo
+    /// and Gitea have no such mark, so list updater accounts there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation_logins: Vec<String>,
     /// One GitHub App installation per forge binding. GitHub currently permits dry runs only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_app: Option<GithubApp>,
+}
+
+impl Forge {
+    /// Browser-facing root without a trailing slash.
+    pub fn web_root(&self) -> &str {
+        match (&self.web_base_url, self.provider) {
+            (Some(url), _) => url.trim_end_matches('/'),
+            (None, ForgeProvider::Github) => "https://github.com",
+            (None, _) => self.api_base_url.trim_end_matches('/'),
+        }
+    }
+
+    /// Whether `login` is ArtiDezi itself or a configured automation account.
+    pub fn automation_login(&self, login: &str) -> bool {
+        login.eq_ignore_ascii_case(&self.bot_login)
+            || self
+                .automation_logins
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(login))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -847,8 +942,29 @@ impl Config {
             if let Some(seconds) = own.grace.stuck_seconds {
                 grace.stuck_seconds = seconds;
             }
+            if let Some(seconds) = own.grace.people_seconds {
+                grace.people_seconds = seconds;
+            }
         }
         grace
+    }
+
+    /// Days a thread's author waits without a reply before the thread is listed.
+    pub fn unanswered_days(&self, project: &str) -> u32 {
+        self.projects
+            .get(project)
+            .and_then(|project| project.attention.as_ref())
+            .and_then(|attention| attention.unanswered_days)
+            .unwrap_or(self.instance.attention.observation.unanswered_days)
+    }
+
+    /// The observation-only signals a project asked for.
+    pub fn observation_of(&self, project: &str) -> ProjectObservation {
+        self.projects
+            .get(project)
+            .and_then(|project| project.attention.as_ref())
+            .map(|attention| attention.observe)
+            .unwrap_or_default()
     }
 }
 
