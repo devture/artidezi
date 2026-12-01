@@ -170,9 +170,11 @@ read at a spread offset, and at most four repositories are read per tick. A pass
 
 1. **Issues and pull requests**: every open one on enrollment and on each complete listing (daily
    by default), otherwise everything updated since the watermark, in every state. The watermark is
-   the newest update time the forge reported, so clocks need not agree. Closing and reopening move
-   the update time, so incremental listings see them. An open thread missing from two complete
-   listings in a row counts as closed.
+   the newest update time an enrollment or incremental listing reported, so clocks need not agree.
+   Closing and reopening move the update time, so incremental listings see them. A complete listing
+   does not move the watermark: it reports only open threads, so a thread closed before the newest
+   update it reported would otherwise never be listed closed. An open thread missing from two
+   complete listings in a row counts as closed.
 2. **Conversation comments** of the repository since their own watermark. On enrollment it starts
    ten minutes before enrollment; earlier replies come from the backfill. A comment on a thread no
    listing has reported yet, such as one opened after this pass's issue listing, is not kept, but

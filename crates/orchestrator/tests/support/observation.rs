@@ -733,3 +733,44 @@ fn reviews_read_after_the_comments_count_where_they_were_submitted() {
     observe(&mut w, next);
     assert_eq!(items(&mut w, next), vec![people(9, "bot_comment")]);
 }
+
+#[test]
+fn threads_closed_before_a_complete_listing_are_still_seen_closed() {
+    let mut w = World::new();
+    let enrolled = enroll(&mut w);
+    let opened = enrolled + SignedDuration::from_secs(10);
+    w.forge
+        .put_thread("org/role", thread(7, "dave", "Feature idea", opened));
+    let pass = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, pass);
+    assert_eq!(items(&mut w, pass), vec![people(7, "new_issue")]);
+    // Before the daily complete listing, the issue is closed and another one is updated.
+    let closed = pass + SignedDuration::from_secs(100);
+    w.forge.put_thread(
+        "org/role",
+        ObservedThread {
+            open: false,
+            closed_at: Some(closed),
+            updated_at: closed,
+            ..thread(7, "dave", "Feature idea", opened)
+        },
+    );
+    w.forge.put_thread(
+        "org/role",
+        ObservedThread {
+            updated_at: closed + SignedDuration::from_secs(100),
+            ..thread(8, "erin", "Question", opened)
+        },
+    );
+    // The complete listing reports only the open one, so the closed one stays as it was...
+    let full = enrolled + SignedDuration::from_secs(DAY + 1);
+    observe(&mut w, full);
+    assert_eq!(
+        items(&mut w, full),
+        vec![people(7, "new_issue"), people(8, "new_issue")]
+    );
+    // ...until the next incremental listing reports its closing.
+    let next = full + SignedDuration::from_secs(601);
+    observe(&mut w, next);
+    assert_eq!(items(&mut w, next), vec![people(8, "new_issue")]);
+}

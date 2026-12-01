@@ -715,8 +715,12 @@ impl Orchestrator {
                 pass.put(changed);
             }
         }
+        // A complete listing reports only open threads: had it moved the watermark, a thread
+        // closed before the newest update it reported would never be listed closed. Only
+        // enrollment and incremental listings move it.
         let newest = listed.iter().map(|thread| thread.updated_at).max();
         pass.repository.threads_watermark = match (pass.repository.threads_watermark, newest) {
+            (Some(old), _) if full && !enrolling => Some(old),
             (Some(old), Some(new)) => Some(old.max(new)),
             (old, new) => new
                 .or(old)
