@@ -280,18 +280,30 @@ mod tests {
     }
 
     #[test]
-    fn threads_keep_their_latest_replies_once_each() {
+    fn threads_keep_every_reply_once_until_it_is_known_complete() {
         let mut thread = thread(1, true, 0);
-        // Replies by turns, read newest first in one listing.
+        // Replies by turns, read newest first in one listing: all kept, in time order.
         thread.record_all((0..30).map(|n| {
             let login = if n % 2 == 0 { "bob" } else { "ann" };
             reply(n, login, 100 - n as i64)
         }));
-        assert_eq!(thread.activity.len(), StoredThread::ACTIVITY_LIMIT);
-        assert_eq!(thread.activity.last().unwrap().at, at(100));
+        assert_eq!(thread.activity.len(), 30);
         assert!(thread.activity.windows(2).all(|w| w[0].at <= w[1].at));
-        // The older ones are folded, and folded ones read again change nothing.
+        // Nothing is folded before every comment up to it is known.
+        thread.compact(None);
+        assert_eq!(thread.activity.len(), 30);
+        thread.history_known = false;
+        thread.compact(Some(at(1_000)));
+        assert_eq!(thread.activity.len(), 30);
+        // Known up to 80: only replies before then are folded, beyond the kept ones.
+        thread.history_known = true;
+        thread.compact(Some(at(80)));
+        assert_eq!(thread.activity.len(), 21);
+        assert_eq!(thread.activity[0].at, at(80));
+        thread.compact(Some(at(1_000)));
+        assert_eq!(thread.activity.len(), StoredThread::ACTIVITY_LIMIT);
         assert_eq!(thread.folded.as_ref().unwrap().through, at(80));
+        // Folded ones read again change nothing.
         let before = thread.clone();
         thread.record(reply(25, "ann", 75));
         assert_eq!(thread, before);
@@ -309,38 +321,19 @@ mod tests {
     }
 
     #[test]
-    fn a_run_of_replies_by_one_account_keeps_its_first_and_last() {
+    fn pull_requests_fold_only_replies_before_their_last_review_read() {
         let mut thread = thread(1, true, 0);
-        thread.record(reply(1, "bob", 200));
-        // The author follows up more often than the limit: the answer before stays known.
-        for n in 0..25 {
-            thread.record(reply(10 + n, "ann", 300 + n as i64));
-        }
-        let kept: Vec<(&str, Timestamp)> = thread
-            .activity
-            .iter()
-            .map(|a| (a.login.as_str(), a.at))
-            .collect();
-        assert_eq!(
-            kept,
-            vec![("bob", at(200)), ("ann", at(300)), ("ann", at(324))]
-        );
-        // A change request in the middle of a run stays on the run's first reply, also when
-        // that reply is read again.
-        thread.record(ThreadActivity {
-            review: true,
-            changes_requested: true,
-            ..reply(99, "ann", 310)
-        });
-        assert!(thread.activity[1].changes_requested);
-        assert_eq!(thread.activity.len(), 3);
-        thread.record(reply(10, "ann", 300));
-        assert!(thread.activity[1].changes_requested);
-        // Someone else replying ends the run; the first two runs keep their ends.
-        thread.record(reply(50, "Bob", 400));
-        thread.record(reply(51, "bob", 401));
-        thread.record(reply(52, "bob", 402));
-        let logins: Vec<_> = thread.activity.iter().map(|a| a.at).collect();
-        assert_eq!(logins, vec![at(200), at(300), at(324), at(400), at(402)]);
+        thread.pull_request = true;
+        thread.record_all((0..30).map(|n| reply(n, "ann", 100 + n as i64)));
+        // Comments are complete, reviews were never read: a review may still come before them.
+        thread.compact(Some(at(1_000)));
+        assert_eq!(thread.activity.len(), 30);
+        thread.reviews_read_at = Some(at(105));
+        thread.compact(Some(at(1_000)));
+        assert_eq!(thread.activity[0].at, at(105));
+        // A thread read too often unsuccessfully still keeps a bounded number.
+        thread.record_all((100..400).map(|n| reply(n, "bob", 200 + n as i64)));
+        thread.compact(Some(at(1_000)));
+        assert_eq!(thread.activity.len(), StoredThread::ACTIVITY_HARD_LIMIT);
     }
 }

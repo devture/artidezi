@@ -211,15 +211,26 @@ signal's detail names it. Rejected credentials, rate limits and backoffs stop th
 until the next pass; so does a forge that cannot be reached, which also counts against the thread
 it was reading. Observation never writes to a forge and never creates, changes or releases work.
 
-Of the replies, only what classification needs is kept: of each run of replies by one account its
-first and last, a change request among the others carried on the first, and of those the latest
-20. Older ones are folded, in time order, into what classification needs of them (`folded`): the
-state of the runs on a bot's pull request, the latest answer to the author and the author's first
-reply since. A long conversation therefore classifies as if every reply were kept. Replies are
-recorded per thread and listing, in any order; a reply older than the newest folded one counts as
-read already, since review listings repeat old reviews. Only a thread reopened or made ready in the
-middle of the folded replies, or of one person's run, may wait from a different reply than its
-first one after that.
+Every reply is kept per thread (`activity`), in time order, until it can be folded without
+changing classification. Comments and reviews arrive in separate streams: comments from the
+repository's comment listing and the backfill, reviews from per-pull-request review listings that
+may run passes later. A thread's replies are therefore complete only up to the earlier of two
+points: its comment watermark once its history is known, and for a pull request the update time
+at which its reviews were last read (`StoredThread::complete_before`). At the end of each pass,
+while a thread keeps more than 20 replies, the oldest ones before that point are folded, in order,
+into the state classification needs (`folded`): who replied last, the request waiting for someone
+else on a bot's pull request, and on a person's thread the latest answer and the author's first
+reply since.
+
+The invariant: every folded reply came before the point where both streams were complete when it
+was folded. So nothing can arrive between folded replies later, a reply arriving no later than the
+newest folded one is one read again (review listings repeat every review), and the folded state
+continued by the kept replies equals the state of the whole history. A property test delivers the
+two streams separately, out of order and with repeats, and compares classification with the whole
+history. Two exceptions remain: a reopening or readiness recorded at a time before the newest
+folded reply, and a thread with more than 200 kept replies, such as one whose reviews cannot be
+read, whose oldest replies are folded even if earlier ones may still arrive; those are then not
+counted.
 
 ### People and bots
 
@@ -236,11 +247,13 @@ Every open thread of a watched repository is classified for each project that wa
 have items of their own and are skipped.
 
 - A pull request from a bot gives `changes_requested` or `bot_comment` from the first reply by a
-  person after it opened or was reopened until a different person replies; the run after that
-  answer asks again, while follow-ups within one person's run neither ask nor answer. Otherwise it
-  gives `uncovered_bot` when no `assess` handler of the project matches its author and title, or it
-  targets another branch than the configured one. A request still unanswered at enrollment counts
-  too, waiting from enrollment. A bot's issue, such as a dashboard, gives nothing.
+  person after it opened, was reopened or left draft until a different person replies; the reply
+  after that answer asks again, while follow-ups within one person's run neither ask nor answer. A
+  change request always asks: it starts a request of its own when nothing waits, also right after
+  its author answered someone, and marks a waiting one. Otherwise it gives `uncovered_bot` when no
+  `assess` handler of the project matches its author and title, or it targets another branch than
+  the configured one. A request still unanswered at enrollment counts too, waiting from
+  enrollment. A bot's issue, such as a dashboard, and a bot's draft give nothing.
 - A thread from a person waits from the earliest of its opening, reopening, leaving draft and its
   author's comments that no other person has answered since. Activity before a reopening or before
   a draft became ready is ignored. Drafts give nothing. A wait that began before enrollment is

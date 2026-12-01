@@ -694,3 +694,42 @@ fn changed_bot_pull_requests_have_only_their_target_read() {
         vec![people(1, "uncovered_bot"), people(2, "uncovered_bot")]
     );
 }
+
+#[test]
+fn reviews_read_after_the_comments_count_where_they_were_submitted() {
+    let mut w = World::new();
+    let enrolled = enroll(&mut w);
+    let opened = enrolled + SignedDuration::from_secs(10);
+    let after = |seconds: i64| opened + SignedDuration::from_secs(seconds);
+    w.forge
+        .put_thread("org/role", pull(9, "renovate[bot]", opened));
+    // Carl reviews a covered Renovate pull request, then Ann and Bob answer each other, more
+    // often than replies are kept.
+    w.forge.add_review(
+        "org/role",
+        9,
+        MergeRequestReview {
+            state: ReviewState::Commented,
+            id: 1,
+            author_login: "carl".into(),
+            head_commit: artidezi_contract::common::CommitSha("a".repeat(40)),
+            body: "Why this version?".into(),
+            submitted_at: Some(after(20)),
+            author_bot: false,
+        },
+    );
+    for n in 0..22 {
+        let login = if n % 2 == 0 { "ann" } else { "bob" };
+        w.forge
+            .add_comment("org/role", comment(100 + n, 9, login, after(30 + n as i64)));
+    }
+    // The comments are read on a pass whose review listing fails.
+    w.forge.fail_next_reviews("org/role");
+    let pass = enrolled + SignedDuration::from_secs(601);
+    let errors = w.orchestrator.observe_repositories_at(pass).unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    // Read on the next pass, Carl's review still came first: Bob's latest comment asks again.
+    let next = pass + SignedDuration::from_secs(601);
+    observe(&mut w, next);
+    assert_eq!(items(&mut w, next), vec![people(9, "bot_comment")]);
+}
