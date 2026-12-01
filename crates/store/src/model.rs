@@ -942,6 +942,10 @@ pub struct ObservedRepository {
     pub renovate_checked_at: Option<Timestamp>,
     #[serde(default)]
     pub renovate: RenovateHealth,
+    /// Threads that people commented on before any listing reported them, with when: once listed,
+    /// their whole conversation is read.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub unlisted_comments: std::collections::BTreeMap<u64, Timestamp>,
 }
 
 /// What the latest Renovate check found. Problem texts are untrusted forge text.

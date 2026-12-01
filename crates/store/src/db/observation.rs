@@ -202,6 +202,7 @@ mod tests {
             last_full_at: Some(at(0)),
             renovate_checked_at: None,
             renovate: RenovateHealth::default(),
+            unlisted_comments: Default::default(),
         }
     }
 

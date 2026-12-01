@@ -501,3 +501,48 @@ fn requests_on_bot_pull_requests_from_before_enrollment_are_not_hidden() {
         Some("http://fake.invalid/org/role/pulls/1")
     );
 }
+
+#[test]
+fn comments_read_before_their_thread_is_listed_are_not_lost() {
+    let mut w = World::new();
+    let enrolled = enroll(&mut w);
+    // An issue is opened and answered between one pass's issue listing and its comment
+    // listing: the comment arrives before any listing reported its thread.
+    let opened = enrolled + SignedDuration::from_secs(300);
+    let answered = opened + SignedDuration::from_secs(60);
+    w.forge
+        .add_comment("org/role", comment(20, 8, "bob", answered));
+    // The author thanks them; the comment watermark moves past the answer.
+    let thanked = answered + SignedDuration::from_secs(30);
+    w.forge
+        .add_comment("org/role", comment(21, 8, "dave", thanked));
+    let pass = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, pass);
+    w.forge.put_thread(
+        "org/role",
+        ObservedThread {
+            comments: 2,
+            updated_at: thanked,
+            ..thread(8, "dave", "Question", opened)
+        },
+    );
+    // Listed on the next pass, its conversation is read again: it was answered, so no item.
+    let next = pass + SignedDuration::from_secs(601);
+    observe(&mut w, next);
+    assert_eq!(items(&mut w, next), vec![]);
+    let stored = w
+        .orchestrator
+        .db
+        .list_observed_threads(None)
+        .unwrap()
+        .into_iter()
+        .find(|thread| thread.number == 8)
+        .unwrap();
+    assert!(stored.history_known && !stored.baseline);
+    assert_eq!(stored.activity.len(), 2);
+    assert!(
+        w.orchestrator.db.list_observed_repositories().unwrap()[0]
+            .unlisted_comments
+            .is_empty()
+    );
+}

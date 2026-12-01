@@ -157,6 +157,8 @@ pub fn ingest_thread(
         let baseline = !new;
         // An older thread first seen open after enrollment was closed then: it was reopened.
         let reopened_at = (!enrolling && baseline && listed.open).then_some(listed.updated_at);
+        // Commented on before this listing reported it: those comments were not kept.
+        let unlisted = repository.unlisted_comments.contains_key(&listed.number);
         return Some(StoredThread {
             repository: repository.key.clone(),
             number: listed.number,
@@ -175,9 +177,8 @@ pub fn ingest_thread(
             baseline,
             // A bot's issue, such as a dashboard, gives no item; a bot's pull request may carry a
             // person's request from before enrollment.
-            history_known: new
-                || listed.comments == 0
-                || (listed.author.bot && !listed.pull_request),
+            history_known: (listed.author.bot && !listed.pull_request)
+                || (!unlisted && (new || listed.comments == 0)),
             reopened_at,
             ready_at: None,
             activity: Vec::new(),
@@ -528,6 +529,7 @@ impl Orchestrator {
                         last_full_at: None,
                         renovate_checked_at: None,
                         renovate: RenovateHealth::default(),
+                        unlisted_comments: Default::default(),
                     };
                     self.db.save_observation(&repository, &[], &[], now)?;
                     if repository.next_at <= now {
@@ -651,6 +653,7 @@ impl Orchestrator {
                 &pass.repository,
                 enrolling,
             );
+            pass.repository.unlisted_comments.remove(&thread.number);
             if let Some(changed) = changed {
                 renovate_changed |= renovate_title(&changed.title);
                 pass.put(changed);
@@ -715,6 +718,14 @@ impl Orchestrator {
                         continue;
                     }
                     let Some(thread) = pass.threads.get(&comment.number) else {
+                        // Its thread was opened or changed after the listing: the watermark moves
+                        // past this comment, so its whole conversation is read once it is listed.
+                        let seen = pass
+                            .repository
+                            .unlisted_comments
+                            .entry(comment.number)
+                            .or_insert(comment.created_at);
+                        *seen = (*seen).max(comment.created_at);
                         continue;
                     };
                     let mut thread = thread.clone();
@@ -729,6 +740,15 @@ impl Orchestrator {
                         pass.put(thread);
                     }
                 }
+                // A thread that no listing reported for this long is closed and was not listed
+                // again; its comments do not matter.
+                let forget = now
+                    - SignedDuration::from_secs(
+                        2 * i64::from(settings.full_reconciliation_seconds),
+                    );
+                pass.repository
+                    .unlisted_comments
+                    .retain(|_, seen| *seen >= forget);
                 if let Some(newest) = comments.iter().map(|comment| comment.updated_at).max() {
                     pass.repository.comments_watermark = Some(comments_since.max(newest));
                 } else {
@@ -748,10 +768,15 @@ impl Orchestrator {
                 && !thread.history_known
                 && (thread.pull_request || !is_bot(&thread.author, thread.author_bot))
         };
-        let backfill: Vec<u64> = pass
+        // Threads opened since enrollment first: they are new, and only missed a comment.
+        let mut backfill: Vec<&StoredThread> = pass
             .threads
             .values()
             .filter(|thread| needs_history(thread))
+            .collect();
+        backfill.sort_by_key(|thread| (thread.baseline, thread.number));
+        let backfill: Vec<u64> = backfill
+            .into_iter()
             .map(|thread| thread.number)
             .take(BACKFILL_PER_PASS)
             .collect();
@@ -1142,6 +1167,7 @@ mod tests {
             last_full_at: None,
             renovate_checked_at: None,
             renovate: RenovateHealth::default(),
+            unlisted_comments: Default::default(),
         }
     }
 
