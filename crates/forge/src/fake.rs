@@ -165,6 +165,26 @@ impl FakeForge {
         state.comments.push((remote.to_owned(), comment));
     }
 
+    /// Deletes a conversation comment. Forges list no deletions; `moved` is the update time its
+    /// thread moves to, if the forge moves it at all.
+    pub fn delete_comment(&self, remote: &str, id: u64, moved: Option<Timestamp>) {
+        let mut state = self.state.lock().unwrap();
+        let Some(index) = state
+            .comments
+            .iter()
+            .position(|(r, comment)| r == remote && comment.id == id)
+        else {
+            return;
+        };
+        let (_, comment) = state.comments.remove(index);
+        if let Some(thread) = state.threads.get_mut(&(remote.to_owned(), comment.number)) {
+            thread.comments = thread.comments.saturating_sub(1);
+            if let Some(at) = moved {
+                thread.updated_at = thread.updated_at.max(at);
+            }
+        }
+    }
+
     /// Adds a review of a pull request and moves its update time.
     pub fn add_review(&self, remote: &str, number: u64, review: MergeRequestReview) {
         let mut state = self.state.lock().unwrap();

@@ -957,6 +957,49 @@ fn dismissed_change_requests_no_longer_count() {
 }
 
 #[test]
+fn deleted_comments_no_longer_count() {
+    let mut w = World::new();
+    let enrolled = enroll(&mut w);
+    // Two Renovate pull requests: on one Bob answers Ann, on the other Ann asks something later.
+    let opened = enrolled + SignedDuration::from_secs(10);
+    let asked = opened + SignedDuration::from_secs(20);
+    let answered = asked + SignedDuration::from_secs(20);
+    for number in 1..=2 {
+        w.forge
+            .put_thread("org/role", pull(number, "renovate[bot]", opened));
+    }
+    w.forge.add_comment(
+        "org/role",
+        comment(30, 1, "ann", answered + SignedDuration::from_secs(20)),
+    );
+    w.forge
+        .add_comment("org/role", comment(31, 2, "ann", asked));
+    w.forge
+        .add_comment("org/role", comment(32, 2, "bob", answered));
+    let pass = enrolled + SignedDuration::from_secs(601);
+    observe(&mut w, pass);
+    assert_eq!(items(&mut w, pass), vec![people(1, "bot_comment")]);
+
+    // Ann deletes her question, and the pull request is updated meanwhile: the next listing
+    // reports one comment fewer, so its conversation is read again and nothing waits.
+    w.forge
+        .delete_comment("org/role", 30, Some(pass + SignedDuration::from_secs(60)));
+    // Bob deletes his answer, and the update time stays, as on Forgejo: incremental listings,
+    // which report what was updated since the newest update they reported, miss it.
+    w.forge.delete_comment("org/role", 32, None);
+    let next = pass + SignedDuration::from_secs(601);
+    observe(&mut w, next);
+    assert_eq!(items(&mut w, next), vec![]);
+
+    // The daily complete listing reports every open thread's comments: Ann's question waits again.
+    let full = enrolled + SignedDuration::from_secs(DAY + 1);
+    observe(&mut w, full);
+    assert_eq!(items(&mut w, full), vec![people(2, "bot_comment")]);
+    assert_eq!(signal(&w, "comments"), SignalStatus::Current);
+    assert_eq!(item(&w, "people:roles/role#2").opened_at, asked);
+}
+
+#[test]
 fn renovate_activity_outlives_forgotten_pull_requests() {
     let mut w = World::new();
     watch(&mut w);
@@ -1091,10 +1134,7 @@ fn comments_too_many_for_one_listing_have_their_threads_read_again() {
         detail.contains("were more than one listing reports"),
         "{detail}"
     );
-    assert!(
-        detail.contains("5 threads to read again after more comments than one listing reports"),
-        "{detail}"
-    );
+    assert!(detail.contains("5 threads to read again"), "{detail}");
     // Read: Ann's issue, updated after the watermark too, and nine conversations answered by
     // Carol. Not read yet: three conversations, #20 and #21, which keep their items as they were.
     assert_eq!(

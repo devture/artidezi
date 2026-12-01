@@ -211,6 +211,11 @@ pub fn ingest_thread(
     stored.draft = listed.draft;
     stored.updated_at = stored.updated_at.max(listed.updated_at);
     stored.closed_at = listed.closed_at;
+    // Fewer comments than before: one was deleted. Deletions are not listed, so the thread's
+    // conversation is read again, and the comment no longer counts.
+    if listed.comments < stored.comments && stored.history_known && !stored.replies_overflow {
+        stored.history_due = true;
+    }
     stored.comments = listed.comments;
     stored.missing_from_full = 0;
     stored.body = body;
@@ -1113,10 +1118,7 @@ impl Orchestrator {
                     reading.push(format!("{unknown} threads from before enrollment to read"));
                 }
                 if unknown < behind.len() {
-                    reading.push(format!(
-                        "{} threads to read again after more comments than one listing reports",
-                        behind.len() - unknown
-                    ));
+                    reading.push(format!("{} threads to read again", behind.len() - unknown));
                 }
                 detail.push(format!(
                     "{}{}",
@@ -2087,6 +2089,23 @@ mod tests {
         assert_eq!(again.reopened_at, Some(at(10 * DAY + 90)));
         // Listing it again unchanged changes nothing.
         assert!(ingest_thread(Some(&mut known), &closed, &repo, false).is_none());
+    }
+
+    #[test]
+    fn fewer_comments_than_before_have_the_conversation_read_again() {
+        let repo = repository(Some(0));
+        let mut listing = listed(6, "ann", 5);
+        listing.comments = 2;
+        let mut thread = ingest_thread(None, &listing, &repo, false).unwrap();
+        assert!(thread.history_known && !thread.history_due);
+        // New comments arrive through the comment listing.
+        listing.comments = 3;
+        let more = ingest_thread(Some(&mut thread), &listing, &repo, false).unwrap();
+        assert!(!more.history_due);
+        // A deleted one is listed nowhere: the conversation is read again.
+        listing.comments = 2;
+        let fewer = ingest_thread(Some(&mut thread), &listing, &repo, false).unwrap();
+        assert!(fewer.history_due && fewer.history_known);
     }
 
     #[test]

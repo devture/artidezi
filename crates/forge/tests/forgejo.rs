@@ -60,6 +60,7 @@ fn api_as(url: &str, token: &str, method: &str, path: &str, body: serde_json::Va
             .patch(&uri)
             .header("Authorization", &auth)
             .send_json(body),
+        "DELETE" => agent.delete(&uri).header("Authorization", &auth).call(),
         _ => unreachable!(),
     }
     .unwrap();
@@ -796,6 +797,25 @@ fn forgejo_observation_contract() {
     assert_eq!(
         forge.list_thread_comments(&remote, number).unwrap(),
         comments
+    );
+
+    // No listing reports a deleted comment, and its thread's update time stays: the count that
+    // the complete listing reports drops.
+    api_as(
+        &url,
+        &token,
+        "DELETE",
+        &format!("/repos/{remote}/issues/comments/{}", comments[0].id),
+        serde_json::Value::Null,
+    );
+    let listed = forge.list_threads(&remote, None).unwrap();
+    let deleted = listed.iter().find(|t| t.number == number).unwrap();
+    assert_eq!(deleted.comments, 0);
+    assert!(
+        forge
+            .list_thread_comments(&remote, number)
+            .unwrap()
+            .is_empty()
     );
 
     // Closing moves the update time, so an incremental listing reports it.

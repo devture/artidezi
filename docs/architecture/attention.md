@@ -195,7 +195,12 @@ read at a spread offset, and at most four repositories are read per tick. A pass
 3. **Backfill**: every comment of up to ten threads per pass that were open at enrollment and had
    comments, including bots' pull requests but not bots' issues, of threads with unlisted
    comments, which come first, and of threads read again after a comment listing too large,
-   which come after every thread whose history is unknown. The read replaces the thread's comments, so a deleted one goes. Until a thread's history (and,
+   which come after every thread whose history is unknown. The read replaces the thread's
+   comments, so a deleted one goes. Forges list no deletions: a listing that reports a thread with
+   fewer comments than before marks its conversation for reading again (`history_due`), with the
+   threads read again after a comment listing too large. Forgejo does not move a thread's update
+   time on a deletion, so there the daily complete listing, or the thread's next update, notices
+   it. A deletion and a new comment between two listings of a thread cancel out and go unnoticed. Until a thread's history (and,
    for a pull request open at enrollment, its reviews) is read, it gives no item, and the
    `comments` signal is `catching_up`.
 4. **Reviews** of up to 20 open, non-draft pull requests whose update time changed since their

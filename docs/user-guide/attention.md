@@ -72,6 +72,12 @@ new again. Drafts, also bots', give no item until they are ready, and what was s
 ends when it becomes ready.
 The age counts from when the wait began.
 
+A deleted comment no longer counts once ArtiDezi reads the conversation again. Forges do not list
+deletions, so it does so when a listing reports fewer comments than before. Forgejo does not mark
+the thread as updated when a comment is deleted, so there this happens at the daily complete
+listing, or sooner when the thread changes otherwise. A comment deleted and another added between
+two listings of a thread leave the count unchanged and are not noticed.
+
 When ArtiDezi starts observing a repository, it reads only what is open then: what happened earlier
 stays silent. Open threads still waiting for an answer become **Open, no reply** items, a person's
 unanswered comment or change request on a bot's open pull request is listed, and so is a bot's open

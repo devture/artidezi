@@ -1024,7 +1024,8 @@ pub struct StoredThread {
     #[serde(default)]
     pub history_known: bool,
     /// Its conversation is read again: comments made meanwhile may have been more than the
-    /// repository's comment listing reports. What was read before stays evidence until then.
+    /// repository's comment listing reports, or a listing reported fewer comments than before, so
+    /// one was deleted. What was read before stays evidence until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history_due: bool,
     #[serde(default)]
