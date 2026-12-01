@@ -1247,6 +1247,38 @@ mod tests {
     }
 
     #[test]
+    fn many_follow_ups_keep_what_they_follow() {
+        // Someone answered, then the author followed up more often than replies are kept.
+        let mut issue = stored(13, "ann", 100);
+        issue.record(reply(1, "bob", 200));
+        for n in 0..21 {
+            issue.record(reply(10 + n, "ann", 300 + n as i64));
+        }
+        assert_eq!(classify_at(&issue, true, 400), None);
+        assert_eq!(
+            classify_at(&issue, true, 300 + 3 * DAY),
+            Some(("unanswered", at(300)))
+        );
+
+        // A person's request on a bot's pull request waits from its first comment, and a change
+        // request among many comments still leads.
+        let mut bot = stored(14, "renovate", 100);
+        bot.pull_request = true;
+        bot.record(ThreadActivity {
+            review: true,
+            changes_requested: true,
+            ..reply(1, "ann", 150)
+        });
+        for n in 0..25 {
+            bot.record(reply(10 + n, "ann", 200 + n as i64));
+        }
+        assert_eq!(
+            classify_at(&bot, true, 400),
+            Some(("changes_requested", at(150)))
+        );
+    }
+
+    #[test]
     fn a_reopening_or_readiness_ends_every_earlier_wait() {
         // An unanswered comment from before the issue was closed does not hide its reopening.
         let mut issue = stored(11, "ann", 100);

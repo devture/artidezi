@@ -264,36 +264,70 @@ mod tests {
         assert!(db.list_observation_signals().unwrap().is_empty());
     }
 
+    fn reply(id: u64, login: &str, seconds: i64) -> ThreadActivity {
+        ThreadActivity {
+            id,
+            review: false,
+            at: at(seconds),
+            login: login.into(),
+            changes_requested: false,
+        }
+    }
+
     #[test]
     fn threads_keep_their_latest_replies_once_each() {
         let mut thread = thread(1, true, 0);
+        // Replies by turns, recorded newest first, as a backfill may.
         for n in 0..30 {
-            thread.record(ThreadActivity {
-                id: n,
-                review: false,
-                at: at(100 - n as i64),
-                login: "bob".into(),
-                changes_requested: false,
-            });
+            let login = if n % 2 == 0 { "bob" } else { "ann" };
+            thread.record(reply(n, login, 100 - n as i64));
         }
         assert_eq!(thread.activity.len(), StoredThread::ACTIVITY_LIMIT);
         assert_eq!(thread.activity.last().unwrap().at, at(100));
         assert!(thread.activity.windows(2).all(|w| w[0].at <= w[1].at));
         // An edited comment replaces its earlier copy; a review with the same ID is another reply.
+        thread.record(reply(0, "bob", 100));
         thread.record(ThreadActivity {
-            id: 0,
-            review: false,
-            at: at(100),
-            login: "bob".into(),
-            changes_requested: false,
-        });
-        thread.record(ThreadActivity {
-            id: 0,
             review: true,
-            at: at(101),
-            login: "bob".into(),
             changes_requested: true,
+            ..reply(0, "ann", 101)
         });
         assert_eq!(thread.activity.iter().filter(|a| a.id == 0).count(), 2);
+    }
+
+    #[test]
+    fn a_run_of_replies_by_one_account_keeps_its_first_and_last() {
+        let mut thread = thread(1, true, 0);
+        thread.record(reply(1, "bob", 200));
+        // The author follows up more often than the limit: the answer before stays known.
+        for n in 0..25 {
+            thread.record(reply(10 + n, "ann", 300 + n as i64));
+        }
+        let kept: Vec<(&str, Timestamp)> = thread
+            .activity
+            .iter()
+            .map(|a| (a.login.as_str(), a.at))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![("bob", at(200)), ("ann", at(300)), ("ann", at(324))]
+        );
+        // A change request in the middle of a run stays on the run's first reply, also when
+        // that reply is read again.
+        thread.record(ThreadActivity {
+            review: true,
+            changes_requested: true,
+            ..reply(99, "ann", 310)
+        });
+        assert!(thread.activity[1].changes_requested);
+        assert_eq!(thread.activity.len(), 3);
+        thread.record(reply(10, "ann", 300));
+        assert!(thread.activity[1].changes_requested);
+        // Someone else replying ends the run; the first two runs keep their ends.
+        thread.record(reply(50, "Bob", 400));
+        thread.record(reply(51, "bob", 401));
+        thread.record(reply(52, "bob", 402));
+        let logins: Vec<_> = thread.activity.iter().map(|a| a.at).collect();
+        assert_eq!(logins, vec![at(200), at(300), at(324), at(400), at(402)]);
     }
 }

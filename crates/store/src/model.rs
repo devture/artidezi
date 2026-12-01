@@ -1010,7 +1010,8 @@ pub struct StoredThread {
     pub reopened_at: Option<Timestamp>,
     #[serde(default)]
     pub ready_at: Option<Timestamp>,
-    /// Replies from accounts the forge does not mark as bots, oldest first, the latest few only.
+    /// Replies from accounts the forge does not mark as bots, oldest first: of each run of replies
+    /// by one account only the first and the last, and of those the latest few.
     #[serde(default)]
     pub activity: Vec<ThreadActivity>,
     /// Pull requests: the update time at which their reviews were last read.
@@ -1029,14 +1030,38 @@ impl StoredThread {
     pub const ACTIVITY_LIMIT: usize = 20;
 
     /// Adds or updates a reply, keeping the latest ones in time order.
-    pub fn record(&mut self, activity: ThreadActivity) {
-        self.activity
-            .retain(|known| !(known.id == activity.id && known.review == activity.review));
+    ///
+    /// Whether a thread waits depends on who replied last, when that account's run of replies
+    /// began and whether it requested changes. So within a run of replies by one account only the
+    /// first and the last are kept, with a change request among the others kept on the first;
+    /// then the oldest go beyond the limit. However many times the author follows up, the answer
+    /// before stays known.
+    pub fn record(&mut self, mut activity: ThreadActivity) {
+        if let Some(known) = self
+            .activity
+            .iter()
+            .position(|known| known.id == activity.id && known.review == activity.review)
+        {
+            // A change request folded into this reply stays with it.
+            activity.changes_requested |= self.activity.remove(known).changes_requested;
+        }
         self.activity.push(activity);
         self.activity
             .sort_by(|a, b| a.at.cmp(&b.at).then(a.id.cmp(&b.id)));
-        let excess = self.activity.len().saturating_sub(Self::ACTIVITY_LIMIT);
-        self.activity.drain(..excess);
+        let mut kept: Vec<ThreadActivity> = Vec::with_capacity(self.activity.len());
+        for activity in self.activity.drain(..) {
+            let n = kept.len();
+            let same = |known: &ThreadActivity| known.login.eq_ignore_ascii_case(&activity.login);
+            if n >= 2 && same(&kept[n - 1]) && same(&kept[n - 2]) {
+                // At most two of a run are kept, so `kept[n - 2]` is its first.
+                let middle = kept.pop().unwrap();
+                kept[n - 2].changes_requested |= middle.changes_requested;
+            }
+            kept.push(activity);
+        }
+        let excess = kept.len().saturating_sub(Self::ACTIVITY_LIMIT);
+        kept.drain(..excess);
+        self.activity = kept;
     }
 }
 

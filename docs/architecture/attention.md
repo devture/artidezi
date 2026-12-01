@@ -188,12 +188,18 @@ read at a spread offset, and at most four repositories are read per tick. A pass
 The inventory ([migration](../../crates/store/src/migrations/0021_attention_observation.sql)) keeps
 each repository's schedule, watermarks, enrollment time and Renovate health
 (`observed_repositories`), each thread's state, author, draft flag, target branch, reopen and
-ready-for-review times and its latest 20 replies from accounts the forge does not mark as bots
+ready-for-review times and its replies from accounts the forge does not mark as bots
 (`observed_threads`, closed ones for 30 days so a reopening is recognized), and the freshness of
 each signal (`observation_signals`: `threads`, `comments`, `reviews` and `renovate`, each with its
 enrollment, last attempt, last success, status and a trusted detail). A failed read keeps the
 evidence and marks its signal `failing`; credentials that cannot observe mark it `unsupported` and
 retry daily. Observation never writes to a forge and never creates, changes or releases work.
+
+Of the replies, only what classification needs is kept: of each run of replies by one account its
+first and last, a change request among the others carried on the first, and of those the latest
+20. Who answered last and when the author's follow-ups began stay known however long a run grows.
+Only a bot's pull request reopened in the middle of one person's run of comments may wait from that
+run's last reply instead of its first one after the reopening.
 
 ### People and bots
 
