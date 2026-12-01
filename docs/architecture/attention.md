@@ -243,7 +243,8 @@ from what Renovate itself leaves, from threads whose author is a bot:
 
 A configuration issue or problem gives `renovate:<project>/<repository id>:config`
 (`renovate_config_error`) from when it was first seen; no activity for `renovate_stale_days` (30 by
-default) gives `…:run` (`renovate_stale`). Both are Stuck items with the Stuck grace and never start
+default) gives `…:run` (`renovate_stale`, shown as "No recent Renovate activity": inactivity, not
+proof that Renovate stopped). Both are Stuck items with the Stuck grace and never start
 before enrollment. Without a dashboard or configuration issue, the `renovate` signal is `unknown`:
 not healthy, and no item. A repository whose dependencies rarely change can look stale.
 

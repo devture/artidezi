@@ -676,7 +676,7 @@ impl AttentionItem {
             (AttentionKind::Stuck, "target_conflict") => "Waiting for rebase",
             (AttentionKind::Stuck, "waiting_for_ci") => "Waiting for CI",
             (AttentionKind::Stuck, "automatic_merge") => "Waiting to merge",
-            (AttentionKind::Stuck, "renovate_stale") => "Renovate not running",
+            (AttentionKind::Stuck, "renovate_stale") => "No recent Renovate activity",
             (AttentionKind::Stuck, "renovate_config_error") => "Renovate config error",
             (AttentionKind::Stuck, _) => "Waiting to retry",
             (AttentionKind::System, "no_worker") => "No worker available",

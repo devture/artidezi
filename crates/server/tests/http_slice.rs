@@ -4069,6 +4069,13 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
                     "renovate_config_error",
                     "",
                 ),
+                observed(
+                    "renovate:roles/role:run",
+                    "roles",
+                    AttentionKind::Stuck,
+                    "renovate_stale",
+                    "",
+                ),
             ],
             Timestamp::now(),
         )
@@ -4114,6 +4121,8 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
     assert!(!page.contains("Hidden issue"), "grants apply");
     let (_, _, page) = browser_request(base, "/attention?tab=stuck", Some(&reader), None, None);
     assert!(page.contains("Renovate config error"));
+    // Inactivity is all observation can see; the pill does not claim that Renovate stopped.
+    assert!(page.contains("No recent Renovate activity"));
 
     // Snoozing works like for every other item and returns to the tab.
     let csrf = page_csrf(&page);

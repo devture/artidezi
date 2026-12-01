@@ -27,7 +27,7 @@ Items are grouped by project, oldest first, under these tabs:
 | --- | --- |
 | **Needs a decision** | Something only a person can move on: an agent's question, a used-up run budget, a delivery that stopped, a hold ArtiDezi cannot classify, an adaptation PR waiting for review, including one ArtiDezi was to merge but no longer can (its merge was switched off, needed your authorization or was refused), or a finished assessment whose source PR still waits for someone to merge it |
 | **From people** | What people did in the repositories your projects discover pull requests in, and nobody answered yet: a new, reopened or ready-for-review issue or pull request, a comment or change request on a bot's pull request, a bot's pull request that no handler assesses, and a thread whose author has waited for a reply (see [From people](#from-people)) |
-| **Stuck** | Automatic waits and retries that have not recovered within their grace period: delivery retries, failed runs and temporary blockers being tried again, failed checks being rechecked, CI waits, changes waiting for a rebase, and adaptations waiting to merge automatically. Also [Renovate problems](#renovate-health): **Renovate config error** and **Renovate not running** |
+| **Stuck** | Automatic waits and retries that have not recovered within their grace period: delivery retries, failed runs and temporary blockers being tried again, failed checks being rechecked, CI waits, changes waiting for a rebase, and adaptations waiting to merge automatically. Also [Renovate problems](#renovate-health): **Renovate config error** and **No recent Renovate activity** |
 | **System** | Instance problems, for administrators only: a worker pool with waiting work that no worker can take, because its workers are offline, quarantined, cooling down or never connected, or the online ones lack the harness, version or tags the work requires |
 | **Snoozed** | Items you snoozed, with when each snooze ends |
 
@@ -100,9 +100,10 @@ ArtiDezi lists under **Stuck**:
 - **Renovate config error**: Renovate opened an "Action Required: Fix Renovate Configuration" or
   "Action Required: Add missing credentials" issue, or its dashboard lists an ERROR about
   configuration under "Repository Problems". The first such line is quoted.
-- **Renovate not running**: for 30 days neither the dashboard nor any pull request of its author
-  changed. Renovate writes nothing when a run finds nothing to do, so this can also mean that a
-  repository's dependencies did not change for that long.
+- **No recent Renovate activity**: neither the dashboard nor any pull request of its author changed
+  for `renovate_stale_days` (30 days by default). ArtiDezi cannot see Renovate's runs, only what
+  they change: a run that finds nothing to do writes nothing. So this item does not prove that
+  Renovate stopped; it can also mean that a repository's dependencies did not change for that long.
 
 Only a dashboard opened by a bot counts, with its default title `Dependency Dashboard`. Without one,
 ArtiDezi does not know whether Renovate works there, and lists nothing.
