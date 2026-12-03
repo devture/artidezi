@@ -19,6 +19,8 @@ A coding agent ([Codex](https://github.com/openai/codex) or [Pi](https://www.npm
 - 🔧 **Adaptation**: the change needs more work, so ArtiDezi proposes a PR for you to review
 - 🙋 **Needs a human**: ArtiDezi stops and tells you why
 
+If you like, the agent also reports debt it noticed along the way, such as a deprecated setting, and ArtiDezi files it as an issue, then proposes a [fix PR](docs/user-guide/improvements.md) for you to review.
+
 ## How it works
 
 ArtiDezi has 2 parts, so that the *untrusted worker* agent doesn't get near your forge credentials or be allowed to merge stuff by itself:
@@ -72,6 +74,7 @@ Start at the [documentation index](docs/README.md), or go straight to a topic:
 - 🗂️ [Projects and instances](docs/user-guide/projects.md): what to group, and preparing a repository's CI
 - 📝 [Tasks and reviews](docs/user-guide/tasks.md): requesting work, reading evidence, asking for revisions
 - 📥 [Incoming changes](docs/user-guide/pr-discovery.md): assessing pull requests from updaters and people
+- 🧹 [Improvements](docs/user-guide/improvements.md): issues for debt that assessments find, and fix PRs that close them
 - 🐙 [GitHub enrollment](docs/user-guide/github-enrollment.md): the GitHub App, dry runs and publication
 - ⚙️ [Configuration and operation](docs/user-guide/operations.md): settings, accounts, backups, troubleshooting
 - 🏛️ [Architecture](docs/architecture/README.md): the design, and what each boundary does and doesn't guarantee
