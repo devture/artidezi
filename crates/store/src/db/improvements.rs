@@ -445,6 +445,18 @@ impl ConnectionDb {
         now: Timestamp,
     ) -> Result<bool> {
         let tx = self.conn.transaction()?;
+        let changed = Self::change_fix_row_in(&tx, finding_id, fix_task_id, change, now)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn change_fix_row_in(
+        tx: &Connection,
+        finding_id: &str,
+        fix_task_id: Option<&str>,
+        change: &FixRowChange,
+        now: Timestamp,
+    ) -> Result<bool> {
         let set_comment = change.close_comment.is_some();
         let row: Option<(String, String)> = tx
             .query_row(
@@ -475,15 +487,41 @@ impl ConnectionDb {
         let mut payload = change.payload.clone();
         payload["finding_id"] = finding_id.into();
         Self::insert_event(
-            &tx,
+            tx,
             Some(&task_id),
             Some(&attempt_id),
             &change.actor,
             &change.event,
             payload,
         )?;
-        tx.commit()?;
         Ok(true)
+    }
+
+    /// Records a fix PR's observed terminal state with what follows from it, in one transaction:
+    /// the PR's receipt (which queues a merged PR's branch cleanup), its event on the fix task, the
+    /// row's change and the fix task's new state. A crash never leaves a terminal receipt whose
+    /// outcome is missing, which reconciliation would skip for good. Nothing is stored when the
+    /// task can no longer make the transition.
+    pub fn record_fix_pr_outcome(&mut self, outcome: &FixPrOutcome) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let mr = &outcome.merge_request;
+        Self::upsert_merge_request_in(&tx, mr)?;
+        Self::insert_event(
+            &tx,
+            Some(&mr.task_id),
+            outcome.attempt_id.as_deref(),
+            "orchestrator",
+            &outcome.event,
+            outcome.payload.clone(),
+        )?;
+        if let Some((finding_id, change)) = &outcome.row {
+            Self::change_fix_row_in(&tx, finding_id, Some(&mr.task_id), change, mr.updated_at)?;
+        }
+        if let Some((state, actor)) = &outcome.task_state {
+            Self::set_task_state_in(&tx, &mr.task_id, *state, actor)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Queues a new fix task for an open row whose last fix ended without an open fix PR: the

@@ -373,7 +373,10 @@ Outcomes:
   and the task is `done`. The forge usually closes the issue itself, but not always (GitHub ignores
   closing keywords for PRs into a non-default branch). The merge is observed by the task's
   reconciliation, or for a fix PR whose task a person closed by a read of the PR in maintenance;
-  either queues the issue's close on the row (`fix.merged`). The reporting step then reads the
+  either queues the issue's close on the row (`fix.merged`). The PR's terminal receipt is stored in
+  one transaction with what follows from it (the row's `fixed` flag and queued close, or its
+  `declined` flag, and the task's new state), so a crash never leaves a merged receipt whose
+  outcome is missing, which reconciliation of open PRs would skip. The reporting step then reads the
   issue: one the forge closed just ends the row; one still open gets a comment naming the merged PR
   and is closed, as authorized, planned and receipted issue writes (`fix.issue_comment_planned`,
   `fix.issue_commented`, `fix.issue_close_planned`, `improvement.issue_closed`). A lost comment is

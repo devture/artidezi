@@ -237,6 +237,10 @@ impl Db {
             .change_fix_row(finding_id, fix_task_id, change, now)
     }
 
+    pub fn record_fix_pr_outcome(&self, outcome: &FixPrOutcome) -> Result<()> {
+        self.connection().record_fix_pr_outcome(outcome)
+    }
+
     pub fn retry_fix(&self, finding_id: &str, actor: &str, now: Timestamp) -> Result<bool> {
         self.connection().retry_fix(finding_id, actor, now)
     }

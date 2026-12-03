@@ -1334,3 +1334,152 @@ fn accepted_findings_settle_once_with_each_finding_id_once() {
     assert_eq!(opened[0].payload["finding_id"], finding_id.as_str());
     assert_eq!(opened[0].attempt_id.as_deref(), Some(a.id.as_str()));
 }
+
+/// An assessment with one open fix row whose fix task, admitted, awaits review with an open PR.
+fn fix_awaiting_review(db: &mut Db) -> (String, Task, PublishedMergeRequest) {
+    let assessment = task();
+    db.insert_task(&assessment).unwrap();
+    let a = attempt(&assessment.id, 1);
+    db.insert_attempt(&a).unwrap();
+    let now = Timestamp::now();
+    let finding_id = ImprovementIssue::finding_id(&a.id, 0);
+    let row = ImprovementIssue {
+        finding_id: finding_id.clone(),
+        task_id: assessment.id.clone(),
+        attempt_id: a.id.clone(),
+        entry_index: 0,
+        project: assessment.project.clone(),
+        repository_id: "role".into(),
+        forge: "local".into(),
+        forge_api_base_url: None,
+        forge_bot_login: Some("bot".into()),
+        remote: "org/role".into(),
+        kind: ImprovementIssueKind::Fix,
+        entry: ImprovementEntry::New,
+        covered_issue: None,
+        title: Some("Drop a setting".into()),
+        state: ImprovementIssueState::Open,
+        issue_number: None,
+        issue_url: None,
+        retry_count: 0,
+        next_attempt_at: None,
+        declined: false,
+        fix_task_id: None,
+        created_at: now,
+        updated_at: now,
+        gate: None,
+        fix_queued_at: None,
+        fixed: false,
+        close_comment: None,
+        observed_at: None,
+        observation: None,
+    };
+    db.lease_next_attempt("personal", "worker-1", SignedDuration::from_secs(120), now)
+        .unwrap();
+    db.receive_improvement_document(&a.id, &assessment.id, &artifact('c'), "worker-1", now)
+        .unwrap();
+    db.record_upload(&a.id, "worker-1", &artifact('b'), None, None)
+        .unwrap();
+    db.judge_attempt(&a.id, vec![], true).unwrap();
+    assert!(
+        db.settle_improvement_findings(&a.id, &FindingsSettlement::Processed(vec![row]), now)
+            .unwrap()
+    );
+    db.settle_fix_gate(&assessment.id, FixGate::Landed, serde_json::json!({}), now)
+        .unwrap();
+    let mut fix = task();
+    fix.kind = TaskKind::Improvement;
+    let fix_attempt = attempt(&fix.id, 1);
+    assert!(
+        db.admit_fix_batch(&[(finding_id.clone(), fix.clone(), fix_attempt)])
+            .unwrap()
+    );
+    db.set_task_state(&fix.id, TaskState::AwaitingReview, "orchestrator")
+        .unwrap();
+    let mr = PublishedMergeRequest {
+        task_id: fix.id.clone(),
+        repository_id: "role".into(),
+        forge: "local".into(),
+        number: 9,
+        url: "https://forge.example.org/org/role/pulls/9".into(),
+        source_branch: format!("artidezi/{}", fix.id),
+        head_commit: "a".repeat(40),
+        state: MergeRequestState::Open,
+        updated_at: now,
+    };
+    db.upsert_merge_request(&mr).unwrap();
+    (finding_id, fix, mr)
+}
+
+#[test]
+fn a_fix_pr_outcome_is_stored_whole_or_not_at_all() {
+    let mut db = Db::open_in_memory().unwrap();
+    let (finding_id, fix, mr) = fix_awaiting_review(&mut db);
+    let mut merged = mr.clone();
+    merged.state = MergeRequestState::Merged;
+    let outcome = |state| FixPrOutcome {
+        merge_request: merged.clone(),
+        attempt_id: None,
+        event: "merge_request.merged".into(),
+        payload: serde_json::json!({"number": 9}),
+        row: Some((
+            finding_id.clone(),
+            FixRowChange {
+                fixed: true,
+                close_comment: Some(Some("Fixed by #9.".into())),
+                ..FixRowChange::event("fix.merged", serde_json::json!({"fix_task": fix.id}))
+            },
+        )),
+        task_state: Some((state, "orchestrator".to_owned())),
+    };
+    let events = |db: &Db, kind: &str| {
+        db.list_events(&fix.id)
+            .unwrap()
+            .into_iter()
+            .chain(
+                db.list_events(&db.fix_row_of(&fix.id).unwrap().unwrap().task_id)
+                    .unwrap(),
+            )
+            .filter(|event| event.kind == kind)
+            .count()
+    };
+    // A step that fails, here the task's transition, leaves the receipt open and the row as it
+    // was: the next reconciliation observes the merge again.
+    assert!(matches!(
+        db.record_fix_pr_outcome(&outcome(TaskState::WaitingToRetry)),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+    assert_eq!(
+        db.get_merge_request(&fix.id, "role")
+            .unwrap()
+            .unwrap()
+            .state,
+        MergeRequestState::Open
+    );
+    let row = db.fix_row_of(&fix.id).unwrap().unwrap();
+    assert!(!row.fixed && row.close_comment.is_none());
+    assert_eq!(
+        db.get_task(&fix.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
+    assert_eq!(events(&db, "merge_request.merged"), 0);
+    assert_eq!(events(&db, "fix.merged"), 0);
+    let later = Timestamp::now() + SignedDuration::from_secs(3600);
+    assert!(db.due_branch_cleanups(later, 10).unwrap().is_empty());
+
+    db.record_fix_pr_outcome(&outcome(TaskState::Done)).unwrap();
+    assert_eq!(
+        db.get_merge_request(&fix.id, "role")
+            .unwrap()
+            .unwrap()
+            .state,
+        MergeRequestState::Merged
+    );
+    let row = db.fix_row_of(&fix.id).unwrap().unwrap();
+    assert!(row.fixed);
+    assert_eq!(row.close_comment.as_deref(), Some("Fixed by #9."));
+    assert_eq!(db.get_task(&fix.id).unwrap().state, TaskState::Done);
+    assert_eq!(events(&db, "merge_request.merged"), 1);
+    assert_eq!(events(&db, "fix.merged"), 1);
+    assert_eq!(db.due_branch_cleanups(later, 10).unwrap().len(), 1);
+}

@@ -621,33 +621,46 @@ impl ConnectionDb {
     }
 
     pub fn set_task_state(&mut self, id: &str, next: TaskState, actor: &str) -> Result<()> {
-        let task = self.get_task(id)?;
-        if !task.state.can_transition_to(next) {
+        let tx = self.conn.transaction()?;
+        Self::set_task_state_in(&tx, id, next, actor)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn set_task_state_in(conn: &Connection, id: &str, next: TaskState, actor: &str) -> Result<()> {
+        let current: TaskState = conn
+            .query_row("SELECT state FROM tasks WHERE id = ?1", [id], |row| {
+                enum_from_str(&row.get::<_, String>(0)?)
+            })
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "task",
+                id: id.to_owned(),
+            })?;
+        if !current.can_transition_to(next) {
             return Err(StoreError::InvalidTransition {
                 entity: "task",
                 id: id.to_owned(),
-                from: task.state.as_str().to_owned(),
+                from: current.as_str().to_owned(),
                 to: next.as_str().to_owned(),
             });
         }
-        let tx = self.conn.transaction()?;
-        tx.execute(
+        conn.execute(
             "UPDATE tasks SET state = ?2, updated_at = ?3 WHERE id = ?1",
             params![id, next.as_str(), ts(Timestamp::now())],
         )?;
         if next != TaskState::WaitingForCi {
-            tx.execute("DELETE FROM source_ci_waits WHERE task_id = ?1", [id])?;
+            conn.execute("DELETE FROM source_ci_waits WHERE task_id = ?1", [id])?;
         }
-        tx.execute("DELETE FROM task_holds WHERE task_id = ?1", [id])?;
+        conn.execute("DELETE FROM task_holds WHERE task_id = ?1", [id])?;
         Self::insert_event(
-            &tx,
+            conn,
             Some(id),
             None,
             actor,
             "task.state_changed",
-            serde_json::json!({"from": task.state, "to": next}),
+            serde_json::json!({"from": current, "to": next}),
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1230,6 +1243,12 @@ impl ConnectionDb {
 
     pub fn upsert_merge_request(&mut self, mr: &PublishedMergeRequest) -> Result<()> {
         let tx = self.conn.transaction()?;
+        Self::upsert_merge_request_in(&tx, mr)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn upsert_merge_request_in(tx: &Connection, mr: &PublishedMergeRequest) -> Result<()> {
         tx.execute(
             "INSERT INTO merge_requests (task_id, repository_id, forge, number, url, source_branch,
                                          head_commit, state, updated_at)
@@ -1264,7 +1283,6 @@ impl ConnectionDb {
                 ],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 

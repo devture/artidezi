@@ -1524,6 +1524,22 @@ impl FixRowChange {
     }
 }
 
+/// A fix PR's observed terminal state and what follows from it, stored together; see
+/// `Db::record_fix_pr_outcome`.
+#[derive(Clone, Debug)]
+pub struct FixPrOutcome {
+    /// The PR's receipt in its new state.
+    pub merge_request: PublishedMergeRequest,
+    pub attempt_id: Option<String>,
+    /// The event on the fix task, such as `merge_request.merged`.
+    pub event: String,
+    pub payload: serde_json::Value,
+    /// The change of the row (finding ID) the fix task fixes, if the outcome changes it.
+    pub row: Option<(String, FixRowChange)>,
+    /// The fix task's new state and the actor, if the outcome ends the task.
+    pub task_state: Option<(TaskState, String)>,
+}
+
 /// How processing settles a pending findings document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FindingsSettlement {

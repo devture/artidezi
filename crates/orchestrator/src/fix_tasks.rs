@@ -617,6 +617,26 @@ pub(crate) enum FixClose {
     Conflict(String),
 }
 
+/// A merged fix PR: the row is fixed for good and its issue is closed unless it already is.
+fn fix_merged(task: &Task, mr: &PublishedMergeRequest) -> FixRowChange {
+    FixRowChange {
+        fixed: true,
+        close_comment: Some(Some(format!("Fixed by {}.", mr.url))),
+        ..FixRowChange::event("fix.merged", serde_json::json!({"fix_task": task.id}))
+    }
+}
+
+/// A fix PR someone closed unmerged: no new fix starts for the row until someone tries again.
+fn fix_declined(task: &Task, mr: &PublishedMergeRequest) -> FixRowChange {
+    FixRowChange {
+        declined: Some(true),
+        ..FixRowChange::event(
+            "fix.declined",
+            serde_json::json!({"fix_task": task.id, "number": mr.number, "url": mr.url}),
+        )
+    }
+}
+
 impl Orchestrator {
     /// "No longer applies": closes the task's own open fix PR, queues the issue's close with the
     /// agent's summary and the base it checked, and finishes the task. The reporting job comments
@@ -659,26 +679,24 @@ impl Orchestrator {
             "ArtiDezi's fix found that this no longer applies as of `{base}`:\n\n{}",
             markdown_prose(&result.summary, TEXT_MAX_BYTES)
         );
-        self.request_issue_close(task, &fix, comment, "fix.no_longer_applies", false)?;
+        self.request_issue_close(task, &fix, comment, "fix.no_longer_applies")?;
         self.db
             .set_task_state(&task.id, TaskState::Done, "orchestrator")?;
         Ok(())
     }
 
-    /// Queues the close of a fix's issue, with the comment before it; `fixed` marks the row fixed.
+    /// Queues the close of a fix's issue, with the comment before it.
     fn request_issue_close(
         &mut self,
         task: &Task,
         fix: &ImprovementFix,
         comment: String,
         event: &str,
-        fixed: bool,
     ) -> Result<()> {
         self.db.change_fix_row(
             &fix.finding_id,
             Some(&task.id),
             &FixRowChange {
-                fixed,
                 close_comment: Some(Some(comment)),
                 ..FixRowChange::event(event, serde_json::json!({"fix_task": task.id}))
             },
@@ -758,7 +776,7 @@ impl Orchestrator {
                 FixClose::Closed
             }
         };
-        self.record_fix_pr_state(task, attempt_id, &policy, mr, &outcome)?;
+        self.record_fix_pr_state(task, attempt_id, mr, &outcome, None, None)?;
         Ok(outcome)
     }
 
@@ -771,15 +789,18 @@ impl Orchestrator {
         }))
     }
 
-    /// Records a fix PR's observed terminal state, and for a merge or a close by ArtiDezi cleans
-    /// up its branch.
+    /// Records a fix PR's observed terminal state, together with the row's change and the task's
+    /// new state that follow from it, and for a merge or a close by ArtiDezi cleans up its branch.
+    /// The receipt and its outcome are stored in one transaction, so a crash between them never
+    /// leaves a terminal receipt that reconciliation would skip with its outcome missing.
     fn record_fix_pr_state(
         &mut self,
         task: &Task,
         attempt_id: Option<&str>,
-        policy: &ResolvedProjectPolicy,
         mr: &PublishedMergeRequest,
         outcome: &FixClose,
+        row: Option<FixRowChange>,
+        task_state: Option<(TaskState, &str)>,
     ) -> Result<()> {
         let state = match outcome {
             FixClose::Merged => MergeRequestState::Merged,
@@ -792,23 +813,34 @@ impl Orchestrator {
         let mut mr = mr.clone();
         mr.state = state;
         mr.updated_at = Timestamp::now();
-        self.db.upsert_merge_request(&mr)?;
         let ours = state == MergeRequestState::Merged || self.fix_close_planned(task, &mr)?;
-        self.db.record_event(
-            Some(&task.id),
-            attempt_id,
-            "orchestrator",
-            if state == MergeRequestState::Merged {
+        let finding_id = match &row {
+            Some(_) => Some(
+                fix_of(task)?
+                    .ok_or_else(|| invalid("not a fix task"))?
+                    .finding_id,
+            ),
+            None => None,
+        };
+        self.db.record_fix_pr_outcome(&FixPrOutcome {
+            merge_request: mr.clone(),
+            attempt_id: attempt_id.map(str::to_owned),
+            event: if state == MergeRequestState::Merged {
                 "merge_request.merged"
             } else if ours {
                 "merge_request.closed"
             } else {
                 "merge_request.closed_by_someone"
-            },
-            serde_json::json!({"repository": mr.repository_id, "number": mr.number, "url": mr.url, "head": mr.head_commit}),
-        )?;
+            }
+            .into(),
+            payload: serde_json::json!({"repository": mr.repository_id, "number": mr.number, "url": mr.url, "head": mr.head_commit}),
+            row: finding_id.zip(row),
+            task_state: task_state.map(|(state, actor)| (state, actor.to_owned())),
+        })?;
         if ours {
-            self.cleanup_proposal_branch(task, attempt_id, policy, &mr, Timestamp::now());
+            let policy: ResolvedProjectPolicy =
+                serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
+            self.cleanup_proposal_branch(task, attempt_id, &policy, &mr, Timestamp::now());
         }
         Ok(())
     }
@@ -844,55 +876,36 @@ impl Orchestrator {
                     }
                 }
                 RemoteState::Merged => {
-                    self.record_fix_pr_state(task, None, &policy, &mr, &FixClose::Merged)?;
-                    self.fix_merged(task, &mr)?;
-                    self.db
-                        .set_task_state(&task.id, TaskState::Done, "orchestrator")?;
+                    let row = fix_merged(task, &mr);
+                    self.record_fix_pr_state(
+                        task,
+                        None,
+                        &mr,
+                        &FixClose::Merged,
+                        Some(row),
+                        Some((TaskState::Done, "orchestrator")),
+                    )?;
                     return Ok(TaskState::Done);
                 }
                 RemoteState::Closed => {
-                    let planned = self.fix_close_planned(task, &mr)?;
-                    self.record_fix_pr_state(task, None, &policy, &mr, &FixClose::Closed)?;
-                    if !planned {
-                        self.fix_declined(task, &mr)?;
-                    }
-                    self.db
-                        .set_task_state(&task.id, TaskState::Closed, "forge")?;
+                    let row = if self.fix_close_planned(task, &mr)? {
+                        None
+                    } else {
+                        Some(fix_declined(task, &mr))
+                    };
+                    self.record_fix_pr_state(
+                        task,
+                        None,
+                        &mr,
+                        &FixClose::Closed,
+                        row,
+                        Some((TaskState::Closed, "forge")),
+                    )?;
                     return Ok(TaskState::Closed);
                 }
             }
         }
         Ok(TaskState::AwaitingReview)
-    }
-
-    /// A merged fix PR: the row is fixed for good and its issue is closed unless it already is.
-    fn fix_merged(&mut self, task: &Task, mr: &PublishedMergeRequest) -> Result<()> {
-        let fix = fix_of(task)?.ok_or_else(|| invalid("not a fix task"))?;
-        self.request_issue_close(
-            task,
-            &fix,
-            format!("Fixed by {}.", mr.url),
-            "fix.merged",
-            true,
-        )
-    }
-
-    /// A fix PR someone closed unmerged: no new fix starts for the row until someone tries again.
-    fn fix_declined(&mut self, task: &Task, mr: &PublishedMergeRequest) -> Result<()> {
-        let fix = fix_of(task)?.ok_or_else(|| invalid("not a fix task"))?;
-        self.db.change_fix_row(
-            &fix.finding_id,
-            Some(&task.id),
-            &FixRowChange {
-                declined: Some(true),
-                ..FixRowChange::event(
-                    "fix.declined",
-                    serde_json::json!({"fix_task": task.id, "number": mr.number, "url": mr.url}),
-                )
-            },
-            Timestamp::now(),
-        )?;
-        Ok(())
     }
 
     /// Observes the open fix PRs of fix tasks that ended without them, such as a task a person
@@ -936,15 +949,16 @@ impl Orchestrator {
             match info.state {
                 RemoteState::Open => {}
                 RemoteState::Merged => {
-                    self.record_fix_pr_state(&task, None, &policy, &mr, &FixClose::Merged)?;
-                    self.fix_merged(&task, &mr)?;
+                    let row = fix_merged(&task, &mr);
+                    self.record_fix_pr_state(&task, None, &mr, &FixClose::Merged, Some(row), None)?;
                 }
                 RemoteState::Closed => {
-                    let planned = self.fix_close_planned(&task, &mr)?;
-                    self.record_fix_pr_state(&task, None, &policy, &mr, &FixClose::Closed)?;
-                    if !planned {
-                        self.fix_declined(&task, &mr)?;
-                    }
+                    let row = if self.fix_close_planned(&task, &mr)? {
+                        None
+                    } else {
+                        Some(fix_declined(&task, &mr))
+                    };
+                    self.record_fix_pr_state(&task, None, &mr, &FixClose::Closed, row, None)?;
                 }
             }
         }
