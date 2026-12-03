@@ -900,3 +900,31 @@ fn a_fix_pr_someone_else_pushed_to_is_not_revised() {
             .contains("someone else pushed")
     );
 }
+
+#[test]
+fn a_lost_fix_pr_creation_is_found_again_instead_of_opened_twice() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    pass(&mut w.orchestrator, later(10));
+    w.forge.lose_next_create_response("org/role");
+    let fix = {
+        let script = fix_agent(&w, "fix.sh");
+        work_fix(&mut w, &script)
+    };
+    assert_eq!(fix.state, TaskState::WaitingToRetry);
+    let report = pass(&mut w.orchestrator, later(60));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
+    let mrs = w.orchestrator.db.list_merge_requests(&fix.id).unwrap();
+    assert_eq!(mrs.len(), 1);
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    let pulls = w
+        .forge
+        .proposals_for_branch("org/role", &format!("artidezi/{}", fix.id))
+        .unwrap();
+    assert_eq!(pulls.len(), 1);
+    assert!(pulls[0].title.starts_with(&format!("Fix #{number}: ")));
+}
