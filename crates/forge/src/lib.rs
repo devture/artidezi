@@ -13,7 +13,7 @@ pub mod forgejo;
 pub mod github;
 
 use artidezi_contract::time::Timestamp;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use artidezi_contract::common::CommitSha;
 use artidezi_git::cache::HttpsCredentials;
@@ -295,6 +295,116 @@ pub struct ObservedComment {
     pub author: Actor,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+/// An issue as the forge reports it, for improvement reporting. Titles, bodies and labels are
+/// untrusted forge text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    pub number: u64,
+    /// The issue's web page.
+    pub url: String,
+    pub title: String,
+    pub body: String,
+    pub author: Actor,
+    pub labels: Vec<String>,
+    pub state: IssueState,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Issue {
+    /// Whether the issue carries `label`. Label names compare ignoring case, as GitHub matches
+    /// them.
+    pub fn has_label(&self, label: &str) -> bool {
+        self.labels
+            .iter()
+            .any(|name| name.to_lowercase() == label.to_lowercase())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueState {
+    Open,
+    /// `at` is the forge's closing time, or its last update time when it reports none.
+    Closed {
+        at: Timestamp,
+    },
+}
+
+/// One read of a single issue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssueLookup {
+    Found(Issue),
+    /// The repository is readable but the issue does not exist there any more: deleted, or moved
+    /// to another repository.
+    Gone,
+    /// The forge refuses to show the issue to ArtiDezi. Asking again later may succeed.
+    Inaccessible(String),
+}
+
+/// An issue ArtiDezi opens, with its one label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewIssue {
+    pub title: String,
+    pub body: String,
+    pub label: String,
+}
+
+/// A conversation comment on an issue, with its body. The body is untrusted forge text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueComment {
+    pub id: u64,
+    /// The issue it belongs to.
+    pub number: u64,
+    pub url: String,
+    pub author: Actor,
+    pub body: String,
+    pub created_at: Timestamp,
+}
+
+/// Lowercased repositories where an adapter may write issues: open them with their label, create
+/// that label, comment on and close ArtiDezi's own issues. Empty refuses every issue write.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IssueWriteRepositories(BTreeSet<String>);
+
+impl IssueWriteRepositories {
+    pub fn permits(&self, remote: &str) -> bool {
+        self.0.contains(&remote.to_lowercase())
+    }
+
+    pub fn remotes(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    /// Refuses a write to `remote` before anything is sent.
+    pub(crate) fn require(&self, remote: &str) -> Result<()> {
+        if self.permits(remote) {
+            Ok(())
+        } else {
+            Err(ForgeError::Other(format!(
+                "issue writes to {remote} are not granted by the current configuration"
+            )))
+        }
+    }
+}
+
+impl FromIterator<String> for IssueWriteRepositories {
+    fn from_iter<I: IntoIterator<Item = String>>(remotes: I) -> Self {
+        Self(remotes.into_iter().map(|r| r.to_lowercase()).collect())
+    }
+}
+
+/// Refuses to comment on or close an issue that ArtiDezi did not open.
+pub(crate) fn require_own_issue(issue: &Issue, bot_login: &str) -> Result<()> {
+    if issue.author.login.eq_ignore_ascii_case(bot_login) {
+        Ok(())
+    } else {
+        Err(ForgeError::Other(format!(
+            "issue #{} was not opened by ArtiDezi; refusing to write to it",
+            issue.number
+        )))
+    }
 }
 
 /// What an adapter can observe for attention. Providers differ, so each adapter declares it.
@@ -616,6 +726,72 @@ pub trait ForgeAdapter: Send + Sync {
     fn pull_request_target(&self, _remote: &str, _number: u64) -> Result<String> {
         Err(ForgeError::Unsupported(
             "this forge adapter does not observe pull requests".into(),
+        ))
+    }
+
+    /// Whether current configuration grants issue writes to `remote`. Every issue write checks
+    /// it again itself; this lets callers refuse before planning one.
+    fn issue_writes_allowed_for(&self, _remote: &str) -> bool {
+        false
+    }
+    /// Every open issue carrying `label`, without pull requests. The listing must be complete, or
+    /// the call fails; one too large for a single read is `TooLarge`.
+    fn list_open_issues_with_label(&self, _remote: &str, _label: &str) -> Result<Vec<Issue>> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not read issues".into(),
+        ))
+    }
+    /// One issue, in any state. A pull request with this number is an error.
+    fn get_issue(&self, _remote: &str, _number: u64) -> Result<IssueLookup> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not read issues".into(),
+        ))
+    }
+    /// For recovery after a lost response: issues opened by ArtiDezi, in any state, updated at or
+    /// after `since`, whose body contains `marker`. An issue created at or after `since` is
+    /// always among them. The listing must be complete, or the call fails.
+    fn find_own_issues_with_marker(
+        &self,
+        _remote: &str,
+        _marker: &str,
+        _since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not read issues".into(),
+        ))
+    }
+    /// Conversation comments of one issue updated at or after `since` (all with `None`), with
+    /// their bodies, oldest first. The listing must be complete, or the call fails.
+    fn list_issue_comments(
+        &self,
+        _remote: &str,
+        _number: u64,
+        _since: Option<Timestamp>,
+    ) -> Result<Vec<IssueComment>> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not read issues".into(),
+        ))
+    }
+    /// Opens an issue with its label, creating the label first where the forge needs that.
+    /// Refused unless `issue_writes_allowed_for(remote)`. Never retried: a lost response may
+    /// still have opened the issue.
+    fn create_issue(&self, _remote: &str, _issue: &NewIssue) -> Result<Issue> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not write issues".into(),
+        ))
+    }
+    /// Comments on an issue ArtiDezi opened, in any state. Refused unless
+    /// `issue_writes_allowed_for(remote)`.
+    fn comment_on_issue(&self, _remote: &str, _number: u64, _body: &str) -> Result<IssueComment> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not write issues".into(),
+        ))
+    }
+    /// Closes an issue ArtiDezi opened and returns it as closed. An already closed issue is
+    /// returned without a write. Refused unless `issue_writes_allowed_for(remote)`.
+    fn close_issue(&self, _remote: &str, _number: u64) -> Result<Issue> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not write issues".into(),
         ))
     }
 }

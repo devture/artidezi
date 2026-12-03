@@ -52,6 +52,16 @@ struct State {
     observed_targets: BTreeMap<(String, u64), String>,
     /// Threads whose comments, reviews and target cannot be read.
     unreadable: BTreeSet<(String, u64)>,
+    /// Issues for improvement reporting, keyed by (remote, number). Numbers are shared with merge
+    /// requests, as on real forges.
+    issues: BTreeMap<(String, u64), Issue>,
+    issue_comments: Vec<(String, IssueComment)>,
+    next_issue_comment: u64,
+    issue_writes: IssueWriteRepositories,
+    /// Issues whose reads the forge refuses.
+    inaccessible_issues: BTreeSet<(String, u64)>,
+    fail_next_issue_write: BTreeSet<String>,
+    lose_next_issue_response: BTreeSet<String>,
 }
 
 /// Clones share the same in-memory state, so a test can keep a handle after boxing one for the
@@ -77,6 +87,9 @@ fn check_results(checks: ChecksState) -> Option<Vec<CheckResult>> {
         conclusion: None,
     }])
 }
+
+/// The login of everything ArtiDezi writes through the fake forge.
+pub const BOT_LOGIN: &str = "artidezi[bot]";
 
 impl FakeForge {
     pub fn new(root: &Path) -> Self {
@@ -291,6 +304,99 @@ impl FakeForge {
         Ok(state)
     }
 
+    /// Grants issue writes in these repositories, as configuration does for real adapters.
+    /// Without it, every issue write is refused.
+    pub fn with_issue_writes(self, repositories: IssueWriteRepositories) -> Self {
+        self.state.lock().unwrap().issue_writes = repositories;
+        self
+    }
+
+    /// Puts an issue as it stands on the forge, replacing one with its number: one a person
+    /// opened, or one of ArtiDezi's after a person closed, relabelled or edited it.
+    pub fn put_issue(&self, remote: &str, issue: Issue) {
+        let mut state = self.state.lock().unwrap();
+        state.next_number = state.next_number.max(issue.number + 1);
+        state
+            .issues
+            .insert((remote.to_owned(), issue.number), issue);
+    }
+
+    /// The issue as it stands on the forge, without counting a read.
+    pub fn issue(&self, remote: &str, number: u64) -> Option<Issue> {
+        let state = self.state.lock().unwrap();
+        state.issues.get(&(remote.to_owned(), number)).cloned()
+    }
+
+    /// Deletes an issue, as an administrator can.
+    pub fn delete_issue(&self, remote: &str, number: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.issues.remove(&(remote.to_owned(), number));
+        state
+            .issue_comments
+            .retain(|(r, comment)| !(r == remote && comment.number == number));
+    }
+
+    /// Makes the forge refuse reads of one issue until further notice.
+    pub fn deny_issue_reads(&self, remote: &str, number: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .inaccessible_issues
+            .insert((remote.to_owned(), number));
+    }
+
+    /// Fails the next issue write to `remote` with a temporary error before it is applied.
+    pub fn fail_next_issue_write(&self, remote: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .fail_next_issue_write
+            .insert(remote.to_owned());
+    }
+
+    /// Applies the next issue write to `remote` but loses its response.
+    pub fn lose_next_issue_response(&self, remote: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .lose_next_issue_response
+            .insert(remote.to_owned());
+    }
+
+    /// Checks authority and injected failures before an issue write.
+    fn issue_write(&self, remote: &str) -> Result<std::sync::MutexGuard<'_, State>> {
+        let mut state = self.state.lock().unwrap();
+        state.issue_writes.require(remote)?;
+        if state.fail_next_issue_write.remove(remote) {
+            return Err(ForgeError::Temporary("fake issue write outage".into()));
+        }
+        Ok(state)
+    }
+
+    /// The response of an applied issue write, unless a test asked to lose it.
+    fn issue_response<T>(state: &mut State, remote: &str, value: T) -> Result<T> {
+        if state.lose_next_issue_response.remove(remote) {
+            return Err(ForgeError::Temporary(
+                "simulated lost issue response".into(),
+            ));
+        }
+        Ok(value)
+    }
+
+    /// ArtiDezi's own issue, for a write to it.
+    fn own_issue(state: &State, remote: &str, number: u64) -> Result<Issue> {
+        let issue = state
+            .issues
+            .get(&(remote.to_owned(), number))
+            .cloned()
+            .ok_or_else(|| ForgeError::NotFound {
+                entity: "issue",
+                id: number.to_string(),
+            })?;
+        crate::require_own_issue(&issue, BOT_LOGIN)?;
+        Ok(issue)
+    }
+
     /// Simulates a human or another bot opening a merge request (for example Renovate).
     pub fn open_merge_request_as(
         &self,
@@ -425,6 +531,150 @@ impl ForgeAdapter for FakeForge {
     }
     fn protected_paths(&self) -> &'static [&'static str] {
         &[".github/workflows"]
+    }
+    fn issue_writes_allowed_for(&self, remote: &str) -> bool {
+        self.state.lock().unwrap().issue_writes.permits(remote)
+    }
+    fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
+        let state = self.observe(remote)?;
+        let issues: Vec<Issue> = state
+            .issues
+            .iter()
+            .filter(|((r, _), issue)| {
+                r == remote && issue.state == IssueState::Open && issue.has_label(label)
+            })
+            .map(|(_, issue)| issue.clone())
+            .collect();
+        if issues.len() > OBSERVATION_LISTING_LIMIT {
+            return Err(ForgeError::TooLarge(format!(
+                "issues: more than {OBSERVATION_LISTING_LIMIT} entries; too large to read"
+            )));
+        }
+        Ok(issues)
+    }
+    fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
+        let state = self.observe(remote)?;
+        let key = (remote.to_owned(), number);
+        if state.inaccessible_issues.contains(&key) {
+            return Ok(IssueLookup::Inaccessible(
+                "fake forge refused the read".into(),
+            ));
+        }
+        if state.merge_requests.contains_key(&key) {
+            return Err(ForgeError::Other(format!("#{number} is a pull request")));
+        }
+        Ok(match state.issues.get(&key) {
+            Some(issue) => IssueLookup::Found(issue.clone()),
+            None => IssueLookup::Gone,
+        })
+    }
+    fn find_own_issues_with_marker(
+        &self,
+        remote: &str,
+        marker: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        let state = self.observe(remote)?;
+        Ok(state
+            .issues
+            .iter()
+            .filter(|((r, _), issue)| {
+                r == remote
+                    && issue.author.login == BOT_LOGIN
+                    && issue.updated_at >= since
+                    && issue.body.contains(marker)
+            })
+            .map(|(_, issue)| issue.clone())
+            .collect())
+    }
+    fn list_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<IssueComment>> {
+        let state = self.observe(remote)?;
+        if !state.issues.contains_key(&(remote.to_owned(), number)) {
+            return Err(ForgeError::NotFound {
+                entity: "issue",
+                id: number.to_string(),
+            });
+        }
+        Ok(state
+            .issue_comments
+            .iter()
+            .filter(|(r, comment)| {
+                r == remote
+                    && comment.number == number
+                    && since.is_none_or(|since| comment.created_at >= since)
+            })
+            .map(|(_, comment)| comment.clone())
+            .collect())
+    }
+    fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
+        let mut state = self.issue_write(remote)?;
+        let number = state.next_number;
+        state.next_number += 1;
+        let now = Timestamp::now();
+        let created = Issue {
+            number,
+            url: format!("fake://{remote}/issues/{number}"),
+            title: issue.title.clone(),
+            body: issue.body.clone(),
+            author: Actor {
+                login: BOT_LOGIN.into(),
+                bot: true,
+            },
+            labels: vec![issue.label.clone()],
+            state: IssueState::Open,
+            created_at: now,
+            updated_at: now,
+        };
+        state
+            .issues
+            .insert((remote.to_owned(), number), created.clone());
+        Self::issue_response(&mut state, remote, created)
+    }
+    fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment> {
+        let mut state = self.issue_write(remote)?;
+        Self::own_issue(&state, remote, number)?;
+        state.next_issue_comment += 1;
+        let id = state.next_issue_comment;
+        let now = Timestamp::now();
+        let comment = IssueComment {
+            id,
+            number,
+            url: format!("fake://{remote}/issues/{number}#comment-{id}"),
+            author: Actor {
+                login: BOT_LOGIN.into(),
+                bot: true,
+            },
+            body: body.to_owned(),
+            created_at: now,
+        };
+        state
+            .issue_comments
+            .push((remote.to_owned(), comment.clone()));
+        if let Some(issue) = state.issues.get_mut(&(remote.to_owned(), number)) {
+            issue.updated_at = issue.updated_at.max(now);
+        }
+        Self::issue_response(&mut state, remote, comment)
+    }
+    fn close_issue(&self, remote: &str, number: u64) -> Result<Issue> {
+        let mut state = self.issue_write(remote)?;
+        let issue = Self::own_issue(&state, remote, number)?;
+        if issue.state != IssueState::Open {
+            return Ok(issue);
+        }
+        let now = Timestamp::now();
+        let stored = state
+            .issues
+            .get_mut(&(remote.to_owned(), number))
+            .expect("read above");
+        stored.state = IssueState::Closed { at: now };
+        stored.updated_at = stored.updated_at.max(now);
+        let closed = stored.clone();
+        Self::issue_response(&mut state, remote, closed)
     }
     fn git_push_workflow_credentials(&self, remote: &str) -> Result<Option<HttpsCredentials>> {
         self.git_push_credentials(remote)
@@ -843,5 +1093,142 @@ mod tests {
 
         forge.create_tag("org/role", "v1", &merged).unwrap();
         assert!(forge.create_tag("org/role", "v1", &merged).is_err());
+    }
+
+    fn new_issue(title: &str) -> NewIssue {
+        NewIssue {
+            title: title.into(),
+            body: format!("{title}\n<!-- artidezi:improvement:{title} -->"),
+            label: "artidezi-improvement".into(),
+        }
+    }
+
+    #[test]
+    fn issue_writes_need_a_grant_and_only_touch_own_issues() {
+        let dir = tempfile::tempdir().unwrap();
+        let ungranted = FakeForge::new(dir.path());
+        assert!(!ungranted.issue_writes_allowed_for("org/app"));
+        assert!(ungranted.create_issue("org/app", &new_issue("a")).is_err());
+
+        let forge = FakeForge::new(dir.path())
+            .with_issue_writes(["Org/App".to_owned()].into_iter().collect());
+        assert!(forge.issue_writes_allowed_for("org/app"));
+        assert!(!forge.issue_writes_allowed_for("org/other"));
+        assert!(forge.create_issue("org/other", &new_issue("a")).is_err());
+
+        let opened = forge.create_issue("org/app", &new_issue("a")).unwrap();
+        assert_eq!(opened.author.login, BOT_LOGIN);
+        assert!(opened.has_label("ArtiDezi-Improvement"));
+        assert_eq!(opened.state, IssueState::Open);
+
+        // A person's issue with the same label is listed, but never written to.
+        let mut theirs = opened.clone();
+        theirs.number = 40;
+        theirs.author = Actor {
+            login: "ann".into(),
+            bot: false,
+        };
+        forge.put_issue("org/app", theirs);
+        assert!(forge.comment_on_issue("org/app", 40, "Hi").is_err());
+        assert!(forge.close_issue("org/app", 40).is_err());
+        let listed = forge
+            .list_open_issues_with_label("org/app", "artidezi-improvement")
+            .unwrap();
+        assert_eq!(
+            listed.iter().map(|i| i.number).collect::<Vec<_>>(),
+            vec![opened.number, 40]
+        );
+        assert!(
+            forge
+                .list_open_issues_with_label("org/app", "other")
+                .unwrap()
+                .is_empty()
+        );
+
+        let comment = forge
+            .comment_on_issue("org/app", opened.number, "More evidence")
+            .unwrap();
+        assert_eq!(
+            forge
+                .list_issue_comments("org/app", opened.number, None)
+                .unwrap(),
+            vec![comment]
+        );
+        let closed = forge.close_issue("org/app", opened.number).unwrap();
+        assert!(matches!(closed.state, IssueState::Closed { .. }));
+        // Closing again writes nothing and reports it closed.
+        assert_eq!(forge.close_issue("org/app", opened.number).unwrap(), closed);
+        assert_eq!(
+            forge
+                .list_open_issues_with_label("org/app", "artidezi-improvement")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn issue_reads_tell_closed_gone_and_inaccessible_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let forge = FakeForge::new(dir.path())
+            .with_issue_writes(["org/app".to_owned()].into_iter().collect());
+        let a = forge.create_issue("org/app", &new_issue("a")).unwrap();
+        let b = forge.create_issue("org/app", &new_issue("b")).unwrap();
+        let c = forge.create_issue("org/app", &new_issue("c")).unwrap();
+        forge.close_issue("org/app", a.number).unwrap();
+        forge.delete_issue("org/app", b.number);
+        forge.deny_issue_reads("org/app", c.number);
+        assert!(matches!(
+            forge.get_issue("org/app", a.number).unwrap(),
+            IssueLookup::Found(Issue {
+                state: IssueState::Closed { .. },
+                ..
+            })
+        ));
+        assert_eq!(
+            forge.get_issue("org/app", b.number).unwrap(),
+            IssueLookup::Gone
+        );
+        assert!(matches!(
+            forge.get_issue("org/app", c.number).unwrap(),
+            IssueLookup::Inaccessible(_)
+        ));
+    }
+
+    #[test]
+    fn a_lost_issue_response_is_recovered_by_its_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let forge = FakeForge::new(dir.path())
+            .with_issue_writes(["org/app".to_owned()].into_iter().collect());
+        let planned = Timestamp::now();
+        forge.fail_next_issue_write("org/app");
+        assert!(
+            forge
+                .create_issue("org/app", &new_issue("a"))
+                .unwrap_err()
+                .is_temporary()
+        );
+        let marker = "<!-- artidezi:improvement:a -->";
+        assert!(
+            forge
+                .find_own_issues_with_marker("org/app", marker, planned)
+                .unwrap()
+                .is_empty()
+        );
+        forge.lose_next_issue_response("org/app");
+        assert!(forge.create_issue("org/app", &new_issue("a")).is_err());
+        let found = forge
+            .find_own_issues_with_marker("org/app", marker, planned)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "a");
+        // Issues last updated before the plan are not searched.
+        let later = Timestamp::now() + artidezi_contract::time::SignedDuration::from_secs(60);
+        assert!(
+            forge
+                .find_own_issues_with_marker("org/app", marker, later)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
