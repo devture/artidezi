@@ -376,7 +376,11 @@ pub async fn improvements(
                 "improvements.json is above the {IMPROVEMENTS_MAX_BYTES} byte limit"
             ))
         })?;
+    let offers = state.improvement_offers.clone();
     with_state(&state, move |o| {
+        // Held from the check through the insert: otherwise concurrent offers with different
+        // bodies would each store a document although only the first row is kept.
+        let _offer = offers.lock().unwrap_or_else(|p| p.into_inner());
         let _guard = o.artifacts.upload_guard();
         let (attempt, _) = authorize_attempt(o, &attempt_id, &worker)?;
         if o.load_job(&attempt)?.improvements.is_none() {

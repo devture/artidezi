@@ -5236,3 +5236,89 @@ async fn improvement_offers_are_authorized_limited_and_need_an_offering_job() {
     let o = w.state.orchestrator.lock().unwrap();
     assert!(o.db.improvement_findings(&attempt.id).unwrap().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_improvement_offers_store_only_the_kept_document() {
+    use sha2::Digest;
+    let w = world_with_setup(None, enable_improvements).await;
+    open_update(&w);
+    let attempt = {
+        let mut o = w.state.orchestrator.lock().unwrap();
+        o.scan_pull_requests(Some("roles"), true).unwrap();
+        o.db.lease_next_attempt(
+            "personal",
+            "w1",
+            SignedDuration::from_hours(1),
+            Timestamp::now(),
+        )
+        .unwrap()
+        .unwrap()
+        .0
+    };
+    // Large bodies widen the window between the existing-document check and the stored row.
+    let bodies: Vec<Vec<u8>> = (0..64)
+        .map(|n| format!("{FINDINGS}{}{n}", " ".repeat(200 * 1024)).into_bytes())
+        .collect();
+    let url = format!(
+        "{}/worker/v1/attempts/{}/improvements",
+        w.base_url, attempt.id
+    );
+    let post = |bytes: &[u8]| {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+            .post(&url)
+            .header("Authorization", "Bearer worker-secret")
+            .send(bytes)
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let start = std::sync::Barrier::new(bodies.len());
+    let statuses: Vec<u16> = std::thread::scope(|scope| {
+        let handles: Vec<_> = bodies
+            .iter()
+            .map(|body| {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    post(body)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let accepted: Vec<usize> = (0..bodies.len()).filter(|&i| statuses[i] == 204).collect();
+    assert_eq!(accepted.len(), 1, "{statuses:?}");
+    assert!(
+        statuses.iter().all(|&s| s == 204 || s == 409),
+        "{statuses:?}"
+    );
+    let winner = accepted[0];
+    let o = w.state.orchestrator.lock().unwrap();
+    let stored: Vec<usize> = (0..bodies.len())
+        .filter(|&i| {
+            o.artifacts
+                .contains(&artidezi_contract::common::ArtifactRef {
+                    sha256: hex::encode(sha2::Sha256::digest(&bodies[i])),
+                    size: bodies[i].len() as u64,
+                })
+        })
+        .collect();
+    assert_eq!(stored, vec![winner]);
+    let document =
+        o.db.improvement_findings(&attempt.id)
+            .unwrap()
+            .unwrap()
+            .document
+            .unwrap();
+    assert_eq!(
+        document.sha256,
+        hex::encode(sha2::Sha256::digest(&bodies[winner]))
+    );
+    drop(o);
+    // Retrying the kept document still succeeds; another one is still refused.
+    assert_eq!(post(&bodies[winner]), 204);
+    assert_eq!(post(&bodies[(winner + 1) % bodies.len()]), 409);
+}

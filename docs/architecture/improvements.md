@@ -120,7 +120,9 @@ see it. Before its ordinary uploads, the supervisor offers it in a separate best
 overall timeout (the document is at most 256 KiB); whatever happens, it then uploads the artifacts
 and submits the record as without the feature, so the verdict waits at most those 30 seconds. The
 controller stores the document under its hash, bound to the attempt (`improvement_findings`, state
-`received`), and ingestion ignores it.
+`received`), and ingestion ignores it. Only the first offer is kept: offers are handled one at a
+time from the check for an existing document through the stored row, so concurrent offers with
+different bodies cannot each store a document; repeating the kept document succeeds again.
 
 The transaction that accepts the attempt's result marks that row `pending`, or records a row
 `missing` when nothing arrived. A separate maintenance step, which survives restarts because it works

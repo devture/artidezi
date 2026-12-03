@@ -93,6 +93,9 @@ pub struct AppState {
     access: artidezi_orchestrator::state::StateAccess,
     operation_gate: Arc<tokio::sync::Semaphore>,
     upload_slots: Arc<tokio::sync::Semaphore>,
+    /// Serializes findings offers from the existing-document check through the stored row, so
+    /// concurrent offers cannot each store a document while only one of them is kept.
+    improvement_offers: Arc<Mutex<()>>,
     /// Per pool, so that one pool's hostile bundles can't delay another's results.
     inspection_slots: BTreeMap<String, Arc<tokio::sync::Semaphore>>,
     limits: artidezi_config::model::InstanceLimits,
@@ -117,6 +120,7 @@ impl AppState {
             upload_slots: Arc::new(tokio::sync::Semaphore::new(
                 limits.max_concurrent_uploads as usize,
             )),
+            improvement_offers: Arc::new(Mutex::new(())),
             inspection_slots,
             limits,
             orchestrator: Mutex::new(orchestrator),
