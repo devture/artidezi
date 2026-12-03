@@ -397,7 +397,7 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
     for project in names {
         write!(
             projects,
-            r#"<label class="choice"><input type="checkbox" name="project" value="{}"{}> <code>{}</code></label>"#,
+            r#"<label class="choice"><input type="checkbox" name="project" value="{}"{}><span>{}</span></label>"#,
             e(project),
             if form.projects.contains(project) {
                 " checked"
