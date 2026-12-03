@@ -200,6 +200,14 @@ impl Orchestrator {
         if task.kind == TaskKind::PullRequest && !task.state.is_terminal() {
             return self.run_failed(task, attempt, message);
         }
+        // A fix whose forge is another instance waits for it like an accepted result, and goes to
+        // a person once it points back.
+        if task.state != TaskState::NeedsHuman
+            && !task.state.is_terminal()
+            && self.hold_fix_for_instance(task, attempt)?
+        {
+            return Ok(());
+        }
         self.pause_task_source(task, HoldReason::FailedRun, message)?;
         if task.state != TaskState::NeedsHuman && !task.state.is_terminal() {
             self.db

@@ -583,12 +583,14 @@ impl Orchestrator {
         let Some(attempt) = self.db.latest_attempt(&task.id)? else {
             return Ok(true);
         };
-        // Other outcomes act on nothing on the issue's behalf: they waited only for the fix's
-        // instance.
-        if !matches!(
-            attempt.outcome,
-            Some(Outcome::Proposal | Outcome::ApproveUntouched)
-        ) {
+        // Rejected results and other outcomes act on nothing on the issue's behalf: they waited
+        // only for the fix's instance.
+        if attempt.state != AttemptState::Valid
+            || !matches!(
+                attempt.outcome,
+                Some(Outcome::Proposal | Outcome::ApproveUntouched)
+            )
+        {
             return Ok(true);
         }
         Ok(self

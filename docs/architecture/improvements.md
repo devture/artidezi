@@ -352,7 +352,8 @@ While the forge is configured with another instance:
   confirmation of its issue (`fix.confirmation_awaited`), and maintenance neither resumes nor
   escalates it there. Once the forge points back, a proposal or "no longer applies" waits for the
   reporter's confirmation, which it gives only on the fix's instance; any other outcome goes on
-  at once. So does a result whose delivery a restart
+  at once. A rejected result, also one whose validation did not finish, waits likewise and then
+  goes to a person. So does a result whose delivery a restart
   interrupted: startup neither schedules a delivery retry nor asks a person.
 - Local recovery leaves a fix's lost or transiently failed attempt as it is: its lease ends, but
   no replacement is queued, no retry is used and the task is not handed to a person until the

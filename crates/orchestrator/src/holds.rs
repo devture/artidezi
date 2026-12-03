@@ -431,6 +431,12 @@ impl Orchestrator {
             // A crash while queuing a revision left its state behind; the revision replaces the retry.
             return self.clear_delivery_hold(task);
         }
+        // A fix's rejected result waited only for the fix's forge instance.
+        if task.kind == TaskKind::Improvement && attempt.state != AttemptState::Valid {
+            let task = self.db.get_task(&task.id)?;
+            self.reject_run(&task, &attempt, "The worker result was rejected")?;
+            return self.clear_delivery_hold(&task);
+        }
         let used = self.delivery_retries_used(task, &attempt)?;
         let max = self.delivery_retries(task).max;
         if !awaited_confirmation && (max == 0 || used > max) {
