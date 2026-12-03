@@ -33,8 +33,8 @@ pub const SNAPSHOT_MAX_BODY_BYTES: usize = 2 * 1024;
 pub const SNAPSHOT_MAX_TOTAL_BYTES: usize = 64 * 1024;
 const PATH_MAX_BYTES: usize = 1024;
 const ANCHOR_MAX_BYTES: usize = 512;
-const SNAPSHOT_TITLE_MAX_BYTES: usize = 1024;
-const SNAPSHOT_AUTHOR_MAX_BYTES: usize = 256;
+pub const SNAPSHOT_TITLE_MAX_BYTES: usize = 1024;
+pub const SNAPSHOT_AUTHOR_MAX_BYTES: usize = 256;
 
 /// How much debt the agent is asked to report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

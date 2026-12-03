@@ -1104,7 +1104,8 @@ impl Orchestrator {
             state: TaskState::Working,
             repositories: bases,
         };
-        let mut attempt = self.build_attempt(&task, &policy, 1, None)?;
+        let (mut attempt, improvements_not_offered) =
+            self.build_attempt(&task, &policy, 1, None)?;
         attempt.human_feedback = feedback.map(|(feedback, _)| feedback.to_owned());
         let mut updated = source.clone();
         updated.last_task_id = Some(task.id.clone());
@@ -1127,6 +1128,7 @@ impl Orchestrator {
         }
         .into();
         self.db.insert_discovery_task(&task, &attempt, &updated)?;
+        self.record_improvements_not_offered(&task, &attempt, improvements_not_offered)?;
         if let Some(source_policy) = &policy.source_pull_request {
             let remote = &policy.repositories[&source_policy.repository_id].remote;
             for (index, log) in source_policy.ci_logs.iter().enumerate() {

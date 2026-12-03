@@ -9,7 +9,7 @@ use artidezi_config::model::{
     Improvements, PullRequestAction, PullRequestDiscovery, PullRequestHandler, PullRequestMode,
 };
 use artidezi_contract::improvements::ImprovementLevel;
-use artidezi_forge::NewMergeRequest;
+use artidezi_forge::{Actor, Issue, IssueState, NewMergeRequest};
 
 fn enable(w: &mut World, mode: PullRequestMode) {
     let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
@@ -87,6 +87,24 @@ fn assess(w: &mut World) -> Task {
     w.orchestrator.db.get_task(&report.queued[0]).unwrap()
 }
 
+/// An issue as it stands on the forge.
+fn forge_issue(number: u64, title: &str, author: &str, label: &str, body: &str) -> Issue {
+    Issue {
+        number,
+        url: format!("fake://org/role/issues/{number}"),
+        title: title.into(),
+        body: body.into(),
+        author: Actor {
+            login: author.into(),
+            bot: author.ends_with("[bot]"),
+        },
+        labels: vec![label.into()],
+        state: IssueState::Open,
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
+    }
+}
+
 const FINDINGS: &str = r#"{"schema_version": 1, "improvements": [
  {"kind": "new", "repository": "role", "title": "Drop the ignored legacy option",
   "what": "The option has no effect since 2.0.", "why": "It misleads readers.",
@@ -151,7 +169,9 @@ fn findings_are_recorded_once_each_after_the_verdict() {
     assert_eq!(section.max_issues, 3);
     assert_eq!(section.instructions, "Skip vendored files.");
     assert_eq!(section.repositories, vec!["playbook".into(), "role".into()]);
-    assert!(section.snapshot.is_none());
+    let snapshot = section.snapshot.expect("snapshot");
+    assert_eq!(snapshot.repositories.len(), 2);
+    assert!(snapshot.repositories.iter().all(|r| r.issues.is_empty()));
 
     let script = agent(&w, "approve_untouched", Some(FINDINGS));
     assert_eq!(w.work(&script), AttemptState::Valid);
@@ -308,6 +328,112 @@ fn outcomes_without_a_verdict_ignore_findings_and_manual_tasks_offer_none() {
             .load_job(&attempt)
             .unwrap()
             .improvements
+            .is_none()
+    );
+}
+
+#[test]
+fn assessments_freeze_the_labels_open_issues_and_go_on_without_them() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    let own = "What.\n\n<!-- artidezi:improvement:att_old:0 -->";
+    w.forge.put_issue(
+        "org/role",
+        forge_issue(
+            40,
+            "Older debt",
+            "artidezi[bot]",
+            "artidezi-improvement",
+            own,
+        ),
+    );
+    w.forge.put_issue(
+        "org/role",
+        forge_issue(41, "A person's report", "ann", "ArtiDezi-Improvement", own),
+    );
+    w.forge.put_issue(
+        "org/role",
+        forge_issue(42, "Unrelated", "ann", "bug", "Not debt."),
+    );
+    let mut closed = forge_issue(43, "Fixed", "artidezi[bot]", "artidezi-improvement", own);
+    closed.state = IssueState::Closed {
+        at: Timestamp::now(),
+    };
+    w.forge.put_issue("org/role", closed);
+    let task = assess(&mut w);
+    let attempt = w.orchestrator.db.latest_attempt(&task.id).unwrap().unwrap();
+    let snapshot = w
+        .orchestrator
+        .load_job(&attempt)
+        .unwrap()
+        .improvements
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let role = snapshot
+        .repositories
+        .iter()
+        .find(|r| r.id.as_str() == "role")
+        .unwrap();
+    // Open issues with the label only, newest first; only ArtiDezi's marked issue is its own.
+    assert_eq!(
+        role.issues
+            .iter()
+            .map(|i| (i.number, i.author.as_str(), i.opened_by_artidezi))
+            .collect::<Vec<_>>(),
+        vec![(41, "ann", false), (40, "artidezi[bot]", true)]
+    );
+    assert_eq!(role.omitted, 0);
+
+    // A failed listing prepares the assessment without the offer and says why.
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    w.forge.fail_next_observation("org/playbook");
+    let task = assess(&mut w);
+    assert_eq!(task.state, TaskState::Working);
+    let attempt = w.orchestrator.db.latest_attempt(&task.id).unwrap().unwrap();
+    assert!(
+        w.orchestrator
+            .load_job(&attempt)
+            .unwrap()
+            .improvements
+            .is_none()
+    );
+    let event = w
+        .orchestrator
+        .db
+        .list_events(&task.id)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "improvement.not_offered")
+        .expect("reason recorded");
+    assert_eq!(event.attempt_id.as_deref(), Some(attempt.id.as_str()));
+    assert!(
+        event.payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("issue listing of playbook failed"),
+        "{}",
+        event.payload
+    );
+    // The agent is not offered findings, and the verdict is delivered as without the feature.
+    let script = w.script(
+        "plain.sh",
+        "test -z \"${ARTIDEZI_IMPROVEMENTS_PATH:-}\"\n\
+         cat > \"$ARTIDEZI_RESULT_PATH\" <<'JSON'\n\
+         {\"schema_version\":1,\"outcome\":\"approve_untouched\",\"summary\":\"Assessed.\",\"repositories\":[{\"id\":\"role\",\"changed\":false}]}\n\
+         JSON\n",
+    );
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    assert_eq!(
+        w.orchestrator.db.get_task(&task.id).unwrap().state,
+        TaskState::Done
+    );
+    assert!(
+        w.orchestrator
+            .db
+            .improvement_findings(&attempt.id)
+            .unwrap()
             .is_none()
     );
 }

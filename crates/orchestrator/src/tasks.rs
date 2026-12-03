@@ -272,18 +272,21 @@ impl Orchestrator {
         number: u32,
         revision: Option<(&str, &str)>,
     ) -> Result<Attempt> {
-        let attempt = self.build_attempt(task, policy, number, revision)?;
+        let (attempt, not_offered) = self.build_attempt(task, policy, number, revision)?;
         self.db.insert_attempt(&attempt)?;
+        self.record_improvements_not_offered(task, &attempt, not_offered)?;
         Ok(attempt)
     }
 
+    /// Builds an attempt and its job. Also returns why improvements were not offered when the
+    /// job would have offered them, for the caller to record once the attempt is stored.
     pub(crate) fn build_attempt(
         &mut self,
         task: &Task,
         policy: &ResolvedProjectPolicy,
         number: u32,
         revision: Option<(&str, &str)>,
-    ) -> Result<Attempt> {
+    ) -> Result<(Attempt, Option<String>)> {
         let attempt_id = new_id("att");
 
         // Previous attempt context for revisions.
@@ -361,8 +364,19 @@ impl Orchestrator {
                 size: 0,
             },
             previous_attempt: previous_input,
-            improvements: job_improvements(task, policy),
+            improvements: None,
         };
+        let mut improvements_not_offered = None;
+        if let Some(mut section) = job_improvements(task, policy) {
+            // The assessment never waits for the listing: without it, no findings are offered.
+            match self.issue_snapshot(policy, &section.repositories) {
+                Ok(snapshot) => {
+                    section.snapshot = Some(snapshot);
+                    job.improvements = Some(section);
+                }
+                Err(reason) => improvements_not_offered = Some(reason),
+            }
+        }
 
         let previous_summary = previous_summary_storage
             .as_ref()
@@ -480,7 +494,7 @@ impl Orchestrator {
             outcome: None,
             validation_problems: vec![],
         };
-        Ok(attempt)
+        Ok((attempt, improvements_not_offered))
     }
 
     pub fn load_job(&self, attempt: &Attempt) -> Result<Job> {
@@ -497,7 +511,7 @@ fn record_number(_record: &AttemptRecord, job: &Job) -> u32 {
 
 /// The improvements a job offers: only assessments of incoming changes whose frozen policy
 /// carries the block. Issues may go to the read_write repositories and the listed report-only
-/// ones. The snapshot of existing issues is not taken yet.
+/// ones. The snapshot of existing issues is added by the caller.
 fn job_improvements(
     task: &Task,
     policy: &ResolvedProjectPolicy,

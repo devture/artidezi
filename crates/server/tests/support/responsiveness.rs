@@ -69,6 +69,50 @@ impl ForgeAdapter for GatedForge {
     fn protected_paths(&self) -> &'static [&'static str] {
         self.inner.protected_paths()
     }
+    fn issue_writes_allowed_for(&self, remote: &str) -> bool {
+        self.inner.issue_writes_allowed_for(remote)
+    }
+    fn list_open_issues_with_label(
+        &self,
+        remote: &str,
+        label: &str,
+    ) -> artidezi_forge::Result<Vec<Issue>> {
+        self.inner.list_open_issues_with_label(remote, label)
+    }
+    fn get_issue(&self, remote: &str, number: u64) -> artidezi_forge::Result<IssueLookup> {
+        self.inner.get_issue(remote, number)
+    }
+    fn find_own_issues_with_marker(
+        &self,
+        remote: &str,
+        marker: &str,
+        since: Timestamp,
+    ) -> artidezi_forge::Result<Vec<Issue>> {
+        self.inner
+            .find_own_issues_with_marker(remote, marker, since)
+    }
+    fn list_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        since: Option<Timestamp>,
+    ) -> artidezi_forge::Result<Vec<IssueComment>> {
+        self.inner.list_issue_comments(remote, number, since)
+    }
+    fn create_issue(&self, remote: &str, issue: &NewIssue) -> artidezi_forge::Result<Issue> {
+        self.inner.create_issue(remote, issue)
+    }
+    fn comment_on_issue(
+        &self,
+        remote: &str,
+        number: u64,
+        body: &str,
+    ) -> artidezi_forge::Result<IssueComment> {
+        self.inner.comment_on_issue(remote, number, body)
+    }
+    fn close_issue(&self, remote: &str, number: u64) -> artidezi_forge::Result<Issue> {
+        self.inner.close_issue(remote, number)
+    }
     fn proposals_for_branch(
         &self,
         remote: &str,
