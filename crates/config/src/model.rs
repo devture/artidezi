@@ -500,7 +500,8 @@ pub struct Forge {
 }
 
 /// An API base URL in the form that identifies its forge instance: scheme and host lowercased,
-/// the scheme's default port (443 for `https`, 80 for `http`) dropped and no trailing slash. The
+/// the port as a number without leading zeros, the scheme's default port (443 for `https`, 80 for
+/// `http`) dropped and no trailing slash. The
 /// path keeps its case, since forges may tell paths apart by it. Equivalent spellings of one URL
 /// give the same form; compare instances with [`same_api_base_url`].
 pub fn canonical_api_base_url(url: &str) -> String {
@@ -524,19 +525,25 @@ pub fn canonical_api_base_url(url: &str) -> String {
         _ => (host_port, None),
     };
     let default_port = match scheme.as_str() {
-        "https" => Some("443"),
-        "http" => Some("80"),
+        "https" => Some(443),
+        "http" => Some(80),
         _ => None,
     };
+    // A port is a number: `0443` is port 443. One that is not a number is kept as written.
+    let port = port.filter(|port| !port.is_empty()).map(|port| {
+        port.parse::<u16>()
+            .map_or_else(|_| (None, port.to_owned()), |n| (Some(n), n.to_string()))
+    });
     let mut canonical = format!("{scheme}://");
     if let Some(userinfo) = userinfo {
         canonical.push_str(userinfo);
         canonical.push('@');
     }
     canonical.push_str(&host.to_ascii_lowercase());
-    if let Some(port) = port.filter(|port| !port.is_empty() && Some(*port) != default_port) {
+    if let Some((_, port)) = port.filter(|(number, _)| number.is_none() || *number != default_port)
+    {
         canonical.push(':');
-        canonical.push_str(port);
+        canonical.push_str(&port);
     }
     canonical.push_str(path.trim_end_matches('/'));
     canonical
@@ -1244,6 +1251,30 @@ mod tests {
             ("https://[2001:DB8::1]:443/api", "https://[2001:db8::1]/api"),
             ("https://[2001:db8::1]/api", "https://[2001:db8::1]/api"),
             ("https://api.github.com", "https://api.github.com"),
+            (
+                "https://forge.example.org:0443/api",
+                "https://forge.example.org/api",
+            ),
+            (
+                "https://forge.example.org:00443",
+                "https://forge.example.org",
+            ),
+            (
+                "http://forge.example.org:080/api",
+                "http://forge.example.org/api",
+            ),
+            (
+                "http://forge.example.org:0443",
+                "http://forge.example.org:443",
+            ),
+            (
+                "https://forge.example.org:08443/api",
+                "https://forge.example.org:8443/api",
+            ),
+            (
+                "https://[2001:db8::1]:0443/api",
+                "https://[2001:db8::1]/api",
+            ),
         ] {
             assert_eq!(canonical_api_base_url(url), canonical, "{url}");
         }
@@ -1251,6 +1282,16 @@ mod tests {
             "https://forge.example.org/api/v1",
             "HTTPS://FORGE.example.org:443/api/v1/"
         ));
+        for spelling in ["https://h/api", "https://h:443/api", "https://h:0443/api"] {
+            for other in ["https://h/api", "https://h:443/api", "https://h:0443/api"] {
+                assert!(same_api_base_url(spelling, other), "{spelling} {other}");
+            }
+        }
+        for spelling in ["http://h/api", "http://h:80/api", "http://h:080/api"] {
+            for other in ["http://h/api", "http://h:80/api", "http://h:0080/api"] {
+                assert!(same_api_base_url(spelling, other), "{spelling} {other}");
+            }
+        }
         for (a, b) in [
             (
                 "https://forge.example.org/api/v1",
@@ -1262,6 +1303,14 @@ mod tests {
                 "https://forge.example.org:8443",
             ),
             ("https://forge.example.org", "https://other.example.org"),
+            (
+                "https://forge.example.org",
+                "https://forge.example.org:0080",
+            ),
+            (
+                "https://forge.example.org:8443",
+                "https://forge.example.org:0844",
+            ),
             (
                 "https://forge.example.org/api/v1",
                 "https://forge.example.org/api",
