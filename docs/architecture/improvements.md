@@ -184,7 +184,9 @@ task produce new attempts and therefore new IDs, so a marker never names two dif
 The controller renders every issue body itself from the structured fields, with the same
 sanitizing as reviews (mentions neutralized, raw HTML escaped, links limited to HTTP(S) whether
 inline or by reference definition, with angle-delimited destinations unwrapped before escaping so
-the check sees what Markdown links to, and every
+the check sees what Markdown links to; a Markdown parser then reads each sanitized field, and if it
+finds a link, image or reference definition whose destination is not HTTP(S), every link of that
+field is broken, falling back to code should one still form; and every
 HTML comment starting like `<!-- artidezi:` in a field broken with a zero-width space, so no field
 can carry a marker):
 

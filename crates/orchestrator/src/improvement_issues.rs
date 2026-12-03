@@ -1087,6 +1087,7 @@ mod tests {
         let title = issue_title(&finding());
         assert_eq!(title, "Drop the ignored @\u{200b}legacy option");
         let body = issue_body(&finding(), &found, &repository, &forge, false, "att_1:0");
+        assert!(!crate::source_publish::tests::assert_http_only(&body).is_empty());
         assert!(body.starts_with(
             "Found while assessing https://github.com/org/app/pull/12 at `0123456789ab`. The change was not held back for it.\n\n### What\n\n"
         ));
@@ -1140,6 +1141,8 @@ mod tests {
         assert_eq!(lowercase.matches("<!-- artidezi").count(), 1, "{body}");
         // A reference-style link to a relative path links nowhere.
         assert!(body.contains("[g]\u{200b}: ../../settings"), "{body}");
+        // As a Markdown parser reads the whole body, it links only to HTTP(S).
+        crate::source_publish::tests::assert_http_only(&body);
         assert_eq!(
             standalone_marker(&body),
             Some("<!-- artidezi:improvement:att_1:0 -->")

@@ -138,10 +138,11 @@ fn evidence_kind(kind: artidezi_contract::result::EvidenceKind) -> &'static str 
 }
 
 pub(crate) fn plain_note(value: &str) -> String {
-    restrict_links(&escape_html(&unwrap_angle_destinations(&limited(
+    let sanitized = restrict_links(&escape_html(&unwrap_angle_destinations(&limited(
         &value.replace(['\n', '\r'], " "),
         600,
-    ))))
+    ))));
+    checked_links(sanitized, |text| inline_code(text, usize::MAX))
 }
 
 fn escape_html(value: &str) -> String {
@@ -152,10 +153,11 @@ fn escape_html(value: &str) -> String {
 }
 
 /// Where a link destination starts after `]` at `rest[0]`: after `](` for inline links and
-/// images, after `]:` for reference definitions, past the whitespace Markdown allows there.
+/// images, after `]:` for reference definitions, past the whitespace Markdown allows there (ASCII
+/// only: other Unicode whitespace belongs to the destination).
 fn destination_start(rest: &str) -> usize {
     match rest[1..].strip_prefix('(') {
-        Some(inline) => rest.len() - inline.trim_start().len(),
+        Some(inline) => rest.len() - inline.trim_start_matches([' ', '\t', '\n', '\r']).len(),
         // A definition's destination follows on the same line, or it is not checked.
         None => rest.len() - rest[2..].trim_start_matches([' ', '\t']).len(),
     }
@@ -210,12 +212,70 @@ fn restrict_links(escaped: &str) -> String {
     out
 }
 
+/// Whether a CommonMark parser reads any link, image or reference definition (used or not) in
+/// `markdown` with a destination other than HTTP(S).
+fn links_elsewhere(markdown: &str) -> bool {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let http = |destination: &str| {
+        let scheme = destination
+            .get(..8)
+            .unwrap_or(destination)
+            .to_ascii_lowercase();
+        scheme.starts_with("https://") || scheme.starts_with("http://")
+    };
+    // The extensions forges commonly render, which change what counts as a link.
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS;
+    let mut parser = Parser::new_ext(markdown, options);
+    let mut elsewhere = false;
+    for event in parser.by_ref() {
+        if let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event {
+            elsewhere |= !http(&dest_url);
+        }
+    }
+    elsewhere
+        || parser
+            .reference_definitions()
+            .iter()
+            .any(|(_, definition)| !http(&definition.dest))
+}
+
+/// The string-level sanitizing is the first layer; this is the second. It parses the sanitized
+/// text as Markdown and, when the parser finds a destination other than HTTP(S) that the string
+/// checks missed, breaks every link in it: its brackets become character references, which
+/// render the same but form no link syntax. Should a link still form, the text is shown as code
+/// (`literal`), which forms none.
+fn checked_links(sanitized: String, literal: impl Fn(&str) -> String) -> String {
+    if !links_elsewhere(&sanitized) {
+        return sanitized;
+    }
+    let broken = sanitized.replace('[', "&#91;").replace(']', "&#93;");
+    if !links_elsewhere(&broken) {
+        return broken;
+    }
+    literal(&sanitized)
+}
+
+/// A fenced code block of `text`, with a fence longer than any backtick run in it.
+fn code_block(text: &str) -> String {
+    let longest = text
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}text\n{text}\n{fence}")
+}
+
 /// Agent-written Markdown for a forge page: mentions neutralized, raw HTML escaped and links
-/// limited to HTTP(S).
+/// limited to HTTP(S), as a Markdown parser reads the result.
 pub(crate) fn markdown_prose(value: &str, limit: usize) -> String {
-    restrict_links(&escape_html(&unwrap_angle_destinations(&limited(
+    let sanitized = restrict_links(&escape_html(&unwrap_angle_destinations(&limited(
         value, limit,
-    ))))
+    ))));
+    checked_links(sanitized, code_block)
 }
 
 pub(crate) fn markdown_label(value: &str, limit: usize) -> String {
@@ -1731,7 +1791,7 @@ pub(crate) fn observe_unreceipted_delivery<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use artidezi_config::model::ForgeProvider;
     use artidezi_contract::result::{
@@ -1869,6 +1929,98 @@ mod tests {
         assert!(
             body.contains("### Maintainer question\n\n- Should `legacy_option` remain supported?")
         );
+    }
+
+    /// Every destination a Markdown parser reads in `markdown`: of links, images and reference
+    /// definitions.
+    pub(crate) fn parsed_destinations(markdown: &str) -> Vec<String> {
+        use pulldown_cmark::{Event, Options, Parser, Tag};
+        let mut parser = Parser::new_ext(markdown, Options::all());
+        let mut destinations = Vec::new();
+        for event in parser.by_ref() {
+            if let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event {
+                destinations.push(dest_url.to_string());
+            }
+        }
+        destinations.extend(
+            parser
+                .reference_definitions()
+                .iter()
+                .map(|(_, definition)| definition.dest.to_string()),
+        );
+        destinations
+    }
+
+    /// Asserts that a parser reads only HTTP(S) destinations in `markdown`, and returns them.
+    pub(crate) fn assert_http_only(markdown: &str) -> Vec<String> {
+        let destinations = parsed_destinations(markdown);
+        for destination in &destinations {
+            let lower = destination.to_ascii_lowercase();
+            assert!(
+                lower.starts_with("https://") || lower.starts_with("http://"),
+                "{destination:?} in {markdown:?}"
+            );
+        }
+        destinations
+    }
+
+    #[test]
+    fn prose_links_only_to_http_as_a_parser_reads_it() {
+        // Markdown allows only spaces, tabs and a line ending around a destination: any other
+        // Unicode whitespace belongs to it and makes it relative.
+        for space in [
+            '\u{00a0}', '\u{1680}', '\u{2000}', '\u{2003}', '\u{2009}', '\u{200a}', '\u{2028}',
+            '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}', '\u{0085}', '\u{000b}', '\u{000c}',
+        ] {
+            for input in [
+                format!("[x]({space}<https://example.org/a>)"),
+                format!("[x]({space}https://example.org/a)"),
+                format!("[x](<{space}https://example.org/a>)"),
+                format!("![x]({space}<https://example.org/a>)"),
+                format!("[x]\n\n[x]:{space}<https://example.org/a>"),
+                format!("[x]\n\n[x]: {space}https://example.org/a"),
+            ] {
+                assert_http_only(&markdown_prose(&input, 4096));
+                assert_http_only(&plain_note(&input));
+            }
+        }
+        // The links the string checks keep still link, as the parser reads them.
+        assert_eq!(
+            assert_http_only(&markdown_prose(
+                "[a](<https://example.org/a>) [b]( <https://example.org/b> \"t\")\n\n\
+                 [c]: <https://example.org/c>",
+                4096
+            )),
+            [
+                "https://example.org/a",
+                "https://example.org/b",
+                "https://example.org/c"
+            ]
+        );
+        // The earlier reference-definition and angle-bracket cases.
+        for input in [
+            "Read the [guide][g], [g] or [g][].\n\n[g]: ../../settings\n    [h]: /settings \"t\"\n> [i]:\n> ../x\n- [j]:\t<../y>\n[k]: <https://example.org/k>\n[l]: HTTPS://example.org/l",
+            "[a](<https://example.org/a>) [b]( <https://example.org/b> \"t\") [c](<../c>) \
+             [d](<https://example.org/d d>) [e](<javascript:alert(1)>)\n\
+             [f]: <https://example.org/f>\n[g]:\t<https://example.org/g g>\n[h]: <../h>",
+            "<../../settings> [a]\n(../b) [c](\n../d) [e](\n\n../f)\n[g]:\n\n../h\n[i]:\n  ../j\n\n[i] [g]",
+            "[a [b]](../x) [c\\](../y) [d](https://example.org/(../z)) ![e](data:image/png;base64,AA)",
+        ] {
+            assert_http_only(&markdown_prose(input, 4096));
+            assert_http_only(&plain_note(input));
+        }
+
+        // When the parser finds a destination the string checks let through, every link of the
+        // text is broken, keeping its text.
+        let checked = checked_links(
+            "See [a](../x), [b](https://example.org/b) and\n\n[c]: /y".into(),
+            code_block,
+        );
+        assert!(parsed_destinations(&checked).is_empty(), "{checked}");
+        assert!(checked.contains("&#91;a&#93;(../x)"), "{checked}");
+        // Code is the last resort, and forms no link either.
+        assert!(parsed_destinations(&code_block("[a](../x)\n```\n[b]: /y")).is_empty());
+        assert!(parsed_destinations(&inline_code("[a](../x) `` [b]", usize::MAX)).is_empty());
     }
 
     #[test]
