@@ -24,7 +24,176 @@ fn findings_from_row(row: &Row<'_>) -> rusqlite::Result<ImprovementFindings> {
     })
 }
 
+const ISSUE_COLUMNS: &str = "finding_id, task_id, attempt_id, entry_index, project, repository_id,
+    forge, forge_api_base_url, forge_bot_login, remote, kind, entry, covered_issue, title, state,
+    issue_number, issue_url, retry_count, declined, fix_task_id, created_at, updated_at";
+
+fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<ImprovementIssue> {
+    Ok(ImprovementIssue {
+        finding_id: row.get(0)?,
+        task_id: row.get(1)?,
+        attempt_id: row.get(2)?,
+        entry_index: row.get(3)?,
+        project: row.get(4)?,
+        repository_id: row.get(5)?,
+        forge: row.get(6)?,
+        forge_api_base_url: row.get(7)?,
+        forge_bot_login: row.get(8)?,
+        remote: row.get(9)?,
+        kind: enum_from_str(&row.get::<_, String>(10)?)?,
+        entry: enum_from_str(&row.get::<_, String>(11)?)?,
+        covered_issue: row.get::<_, Option<i64>>(12)?.map(|n| n as u64),
+        title: row.get(13)?,
+        state: enum_from_str(&row.get::<_, String>(14)?)?,
+        issue_number: row.get::<_, Option<i64>>(15)?.map(|n| n as u64),
+        issue_url: row.get(16)?,
+        retry_count: row.get(17)?,
+        declined: row.get(18)?,
+        fix_task_id: row.get(19)?,
+        created_at: parse_ts(&row.get::<_, String>(20)?)?,
+        updated_at: parse_ts(&row.get::<_, String>(21)?)?,
+    })
+}
+
 impl ConnectionDb {
+    /// Part of the transaction that accepts an attempt's result, for jobs that offered
+    /// improvements: a received document becomes `pending`, otherwise the findings are `missing`.
+    pub(super) fn settle_findings_on_acceptance(
+        tx: &rusqlite::Transaction<'_>,
+        attempt: &Attempt,
+    ) -> Result<()> {
+        let now = ts(Timestamp::now());
+        let pending = tx.execute(
+            "UPDATE improvement_findings SET state = 'pending', updated_at = ?2
+             WHERE attempt_id = ?1 AND state = 'received'",
+            params![attempt.id, now],
+        )?;
+        if pending == 0 {
+            let reason = "the agent's findings did not arrive";
+            let missing = tx.execute(
+                "INSERT OR IGNORE INTO improvement_findings
+                     (attempt_id, task_id, state, reason, updated_at)
+                 VALUES (?1, ?2, 'missing', ?3, ?4)",
+                params![attempt.id, attempt.task_id, reason, now],
+            )?;
+            if missing == 1 {
+                Self::insert_event(
+                    tx,
+                    Some(&attempt.task_id),
+                    Some(&attempt.id),
+                    "orchestrator",
+                    "improvement.findings_missing",
+                    serde_json::json!({"reason": reason}),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pending documents, oldest first.
+    pub fn pending_improvement_findings(&self, limit: u32) -> Result<Vec<ImprovementFindings>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {FINDINGS_COLUMNS} FROM improvement_findings WHERE state = 'pending'
+             ORDER BY updated_at, attempt_id LIMIT ?1"
+        ))?;
+        Ok(stmt
+            .query_map([limit], findings_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Settles a pending document in one transaction: inserts its finding rows (each once, by
+    /// finding ID), marks the document and records the event. Returns false when it was no
+    /// longer pending.
+    pub fn settle_improvement_findings(
+        &mut self,
+        attempt_id: &str,
+        settlement: &FindingsSettlement,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let (state, reason) = match settlement {
+            FindingsSettlement::Processed(_) => (FindingsState::Processed, None),
+            FindingsSettlement::Rejected(reason) => (FindingsState::Rejected, Some(reason)),
+            FindingsSettlement::Ignored(reason) => (FindingsState::Ignored, Some(reason)),
+        };
+        let task_id: Option<String> = tx
+            .query_row(
+                "UPDATE improvement_findings SET state = ?2, reason = ?3, updated_at = ?4
+                 WHERE attempt_id = ?1 AND state = 'pending' RETURNING task_id",
+                params![attempt_id, state.as_str(), reason, ts(now)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(task_id) = task_id else {
+            return Ok(false);
+        };
+        let (kind, payload) = match settlement {
+            FindingsSettlement::Processed(issues) => {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO improvement_issues
+                         (finding_id, task_id, attempt_id, entry_index, project, repository_id,
+                          forge, forge_api_base_url, forge_bot_login, remote, kind, entry,
+                          covered_issue, title, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                             ?16, ?16)",
+                )?;
+                let mut inserted = 0;
+                for issue in issues {
+                    inserted += stmt.execute(params![
+                        issue.finding_id,
+                        issue.task_id,
+                        issue.attempt_id,
+                        issue.entry_index,
+                        issue.project,
+                        issue.repository_id,
+                        issue.forge,
+                        issue.forge_api_base_url,
+                        issue.forge_bot_login,
+                        issue.remote,
+                        enum_to_str(&issue.kind),
+                        enum_to_str(&issue.entry),
+                        issue.covered_issue.map(|n| n as i64),
+                        issue.title,
+                        enum_to_str(&issue.state),
+                        ts(now),
+                    ])?;
+                }
+                (
+                    "improvement.findings_processed",
+                    serde_json::json!({"findings": issues.len(), "inserted": inserted}),
+                )
+            }
+            FindingsSettlement::Rejected(reason) => (
+                "improvement.findings_rejected",
+                serde_json::json!({"reason": reason}),
+            ),
+            FindingsSettlement::Ignored(reason) => (
+                "improvement.findings_ignored",
+                serde_json::json!({"reason": reason}),
+            ),
+        };
+        Self::insert_event(
+            &tx,
+            Some(&task_id),
+            Some(attempt_id),
+            "orchestrator",
+            kind,
+            payload,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn list_improvement_issues(&self, task_id: &str) -> Result<Vec<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues WHERE task_id = ?1
+             ORDER BY attempt_id, entry_index"
+        ))?;
+        Ok(stmt
+            .query_map([task_id], issue_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Stores a worker's findings document for an attempt whose result is not accepted yet. A
     /// repeated offer replaces it until then. Returns whether it was stored.
     pub fn receive_improvement_document(

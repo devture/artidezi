@@ -5172,6 +5172,10 @@ async fn improvement_findings_are_offered_separately_and_stored_by_hash() {
     let job = o.load_job(&attempt).unwrap();
     assert_eq!(job.improvements.unwrap().repositories, vec!["role".into()]);
     let findings = o.db.improvement_findings(&attempt.id).unwrap().unwrap();
+    assert_eq!(
+        findings.state,
+        artidezi_store::model::FindingsState::Pending
+    );
     let document = findings.document.unwrap();
     assert_eq!(
         document.sha256,

@@ -126,6 +126,24 @@ impl Db {
         self.connection().improvement_findings(attempt_id)
     }
 
+    pub fn pending_improvement_findings(&self, limit: u32) -> Result<Vec<ImprovementFindings>> {
+        self.connection().pending_improvement_findings(limit)
+    }
+
+    pub fn settle_improvement_findings(
+        &self,
+        attempt_id: &str,
+        settlement: &FindingsSettlement,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .settle_improvement_findings(attempt_id, settlement, now)
+    }
+
+    pub fn list_improvement_issues(&self, task_id: &str) -> Result<Vec<ImprovementIssue>> {
+        self.connection().list_improvement_issues(task_id)
+    }
+
     pub fn retention_metadata(&self) -> Result<Vec<serde_json::Value>> {
         self.connection().retention_metadata()
     }
@@ -391,8 +409,10 @@ impl Db {
         &mut self,
         attempt_id: &str,
         problems: Vec<String>,
+        offers_improvements: bool,
     ) -> Result<AttemptState> {
-        self.connection().judge_attempt(attempt_id, problems)
+        self.connection()
+            .judge_attempt(attempt_id, problems, offers_improvements)
     }
 
     /// Atomically cancel only queued work. A worker which leased it first may finish.

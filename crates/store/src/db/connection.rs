@@ -1167,10 +1167,13 @@ impl ConnectionDb {
         Ok(())
     }
 
+    /// Judges an uploaded attempt. Accepting the result of a job that offered improvements also
+    /// settles whether its findings arrived, in the same transaction.
     pub fn judge_attempt(
         &mut self,
         attempt_id: &str,
         problems: Vec<String>,
+        offers_improvements: bool,
     ) -> Result<AttemptState> {
         let attempt = self.get_attempt(attempt_id)?;
         let next = if problems.is_empty() {
@@ -1190,6 +1193,9 @@ impl ConnectionDb {
             "orchestrator",
             serde_json::json!({"problems": problems}),
         )?;
+        if next == AttemptState::Valid && offers_improvements {
+            Self::settle_findings_on_acceptance(&tx, &attempt)?;
+        }
         tx.commit()?;
         Ok(next)
     }

@@ -6,7 +6,9 @@ SPDX-License-Identifier: Apache-2.0
 
 # Improvement issues and fix PRs
 
-Status: design proposal, not implemented.
+Status: in progress. Implemented: configuration, the job and findings contract, the findings
+transport and their processing into rows. Not yet: the issue snapshot, the prompt, forge issue
+writes, fix tasks and the UI.
 
 ## Goal
 
@@ -120,7 +122,9 @@ The transaction that accepts the attempt's result marks that row `pending`, or r
 only from these rows, decodes and validates each `pending` document and then, in one transaction,
 inserts its finding rows (unique per finding ID, so a repeated run inserts nothing twice) and marks
 the document `processed` or `rejected` with the reason. `missing` and `rejected` record a findings
-diagnostic on the task (**Fix needs attention**); the verdict is never affected. The document holds an `improvements` list; each entry is one of:
+diagnostic on the task (**Fix needs attention**); the verdict is never affected. A document whose attempt's result
+was rejected stays `received` and is never processed. The document holds a `schema_version` (1)
+and an `improvements` list; each entry is one of:
 
 ```json
 {"kind": "new", "repository": "app", "title": "…", "what": "…", "why": "…",
@@ -131,13 +135,13 @@ diagnostic on the task (**Fix needs attention**); the verdict is never affected.
 
 `line` is optional and refers to the assessed commit. `evidence` uses the existing evidence type,
 at most five entries. Field lengths are capped (title 120 characters, `what`/`why`/`suggested_fix`
-4 KiB each, at most 20 anchors).
+4 KiB each, 1 to 20 anchors with relative paths); `new_evidence` is optional.
 
 The findings are checked on their own, after the verdict was accepted: valid JSON within the
 limit and schema, at most
 the runaway limit, only repositories that may receive issues, `covered` only for issues in the
 snapshot, and only with the outcomes `approve_untouched` and `proposal` (findings with other
-outcomes are ignored and noted). A document that fails is
+outcomes are ignored and noted: the document becomes `ignored`). A document that fails is
 dropped as a whole and recorded as `improvement.findings_rejected` with the reason, shown on the
 task page and as a **Fix needs attention** item; the verdict is unaffected. A `covered` entry may
 name any snapshot issue, also one a person opened, but ArtiDezi comments only on its own issues; a
@@ -357,8 +361,9 @@ observed only when a project watches them.
 
 Migration `0025_improvements.sql` adds `improvement_findings` (attempt, document hash, state and
 reason) and `improvement_issues`: finding ID, task, attempt, entry index,
-repository and frozen forge identity, kind (fix or report-only), title, state, issue number and URL,
-retry count, declined flag, current fix task, last observation and its result. Events remain the
+repository and frozen forge identity, kind (fix or report-only), entry (`new`, or `covered` with
+the issue it names), title, state, issue number and URL, retry count and next retry time, declined
+flag, current fix task, last observation and its result. Events remain the
 audit trail; the table is the index the reporting step, scheduler, page and attention projection
 read. Every state change and its event are written in one transaction.
 

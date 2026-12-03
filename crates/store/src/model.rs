@@ -1338,3 +1338,73 @@ pub struct ImprovementFindings {
     pub received_at: Option<Timestamp>,
     pub updated_at: Timestamp,
 }
+
+/// Whether ArtiDezi may fix an improvement issue or only reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImprovementIssueKind {
+    /// In a read_write repository of the project.
+    Fix,
+    /// In a read_only repository listed in `report_repositories`.
+    ReportOnly,
+}
+
+/// The kind of finding a row was made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImprovementEntry {
+    New,
+    /// Names an issue of the job's snapshot.
+    Covered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImprovementIssueState {
+    /// Waiting for its assessment's verdict to be delivered.
+    Pending,
+    /// Found by a dry-run assessment; recorded on the task only.
+    WouldOpen,
+}
+
+/// One accepted finding, keyed by its immutable finding ID `<attempt id>:<index>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImprovementIssue {
+    pub finding_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub entry_index: u32,
+    pub project: String,
+    pub repository_id: String,
+    pub forge: String,
+    pub forge_api_base_url: Option<String>,
+    pub forge_bot_login: Option<String>,
+    pub remote: String,
+    pub kind: ImprovementIssueKind,
+    pub entry: ImprovementEntry,
+    pub covered_issue: Option<u64>,
+    pub title: Option<String>,
+    pub state: ImprovementIssueState,
+    pub issue_number: Option<u64>,
+    pub issue_url: Option<String>,
+    pub retry_count: u32,
+    pub declined: bool,
+    pub fix_task_id: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl ImprovementIssue {
+    pub fn finding_id(attempt_id: &str, index: u32) -> String {
+        format!("{attempt_id}:{index}")
+    }
+}
+
+/// How processing settles a pending findings document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindingsSettlement {
+    /// Accepted; one row per finding.
+    Processed(Vec<ImprovementIssue>),
+    Rejected(String),
+    Ignored(String),
+}

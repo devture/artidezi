@@ -208,6 +208,11 @@ validates every declared repository and artifact. It inspects imported Git objec
 base ancestry, linear series, paths, limits and commit metadata. Verification records must match the
 configured steps and candidate head; failure in one required repository blocks the proposed delivery.
 
+Improvement findings are checked apart from this, after the result was accepted: a maintenance
+step decodes each pending `improvements.json`, validates it against the job's `improvements`
+section and either records one row per finding (ID `<attempt id>:<index>`) or drops the document
+as a whole with a reason. See [improvements](improvements.md#findings-document).
+
 The controller reconstructs publishable commits itself; agent author identity and result text do not
 grant permissions. A well-formed result is still untrusted evidence. A compromised worker can forge
 its execution records and model output, so this is not an independent test runner or a proof that

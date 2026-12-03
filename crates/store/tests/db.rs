@@ -278,7 +278,7 @@ fn a_prior_accepted_record_blocks_automatic_reexecution_of_a_lost_revision() {
         .unwrap();
     db.record_upload(&first.id, "worker-1", &artifact('b'), None, None)
         .unwrap();
-    db.judge_attempt(&first.id, vec![]).unwrap();
+    db.judge_attempt(&first.id, vec![], false).unwrap();
     let revision = attempt(&task.id, 2);
     db.insert_attempt(&revision).unwrap();
     db.lease_next_attempt("personal", "worker-2", SignedDuration::from_secs(120), now)
@@ -595,14 +595,14 @@ fn lease_lifecycle() {
     assert!(db.get_lease(&a.id).unwrap().is_none());
 
     assert_eq!(
-        db.judge_attempt(&a.id, vec!["bad".into()]).unwrap(),
+        db.judge_attempt(&a.id, vec!["bad".into()], false).unwrap(),
         AttemptState::Invalid
     );
     assert_eq!(
         db.get_attempt(&a.id).unwrap().validation_problems,
         vec!["bad".to_string()]
     );
-    assert!(db.judge_attempt(&a.id, vec![]).is_err());
+    assert!(db.judge_attempt(&a.id, vec![], false).is_err());
 }
 
 #[test]
@@ -923,7 +923,7 @@ fn transient_retry_backoff_budget_and_maintenance_survive_restart() {
             .unwrap();
         db.record_upload(&current.id, "worker", &artifact('b'), None, None)
             .unwrap();
-        db.judge_attempt(&current.id, vec!["no result document".into()])
+        db.judge_attempt(&current.id, vec!["no result document".into()], false)
             .unwrap();
         db.record_transient_failure(&current.id, "model_capacity")
             .unwrap();
@@ -1188,4 +1188,71 @@ fn received_findings_documents_are_replaced_until_settled_and_kept_by_retention(
             .iter()
             .any(|value| value == &serde_json::json!({"sha256": artifact('d').sha256, "size": 10}))
     );
+}
+
+#[test]
+fn accepted_findings_settle_once_with_each_finding_id_once() {
+    let mut db = Db::open_in_memory().unwrap();
+    let task = task();
+    db.insert_task(&task).unwrap();
+    let a = attempt(&task.id, 1);
+    db.insert_attempt(&a).unwrap();
+    let now = Timestamp::now();
+    db.lease_next_attempt("personal", "worker-1", SignedDuration::from_secs(120), now)
+        .unwrap();
+    db.receive_improvement_document(&a.id, &task.id, &artifact('c'), "worker-1", now)
+        .unwrap();
+    db.record_upload(&a.id, "worker-1", &artifact('b'), None, None)
+        .unwrap();
+    db.judge_attempt(&a.id, vec![], true).unwrap();
+    assert_eq!(
+        db.pending_improvement_findings(10).unwrap()[0].state,
+        FindingsState::Pending
+    );
+    // A late offer cannot replace an accepted document.
+    assert!(
+        !db.receive_improvement_document(&a.id, &task.id, &artifact('d'), "worker-1", now)
+            .unwrap()
+    );
+    let issue = ImprovementIssue {
+        finding_id: ImprovementIssue::finding_id(&a.id, 0),
+        task_id: task.id.clone(),
+        attempt_id: a.id.clone(),
+        entry_index: 0,
+        project: task.project.clone(),
+        repository_id: "role".into(),
+        forge: "local".into(),
+        forge_api_base_url: None,
+        forge_bot_login: Some("bot".into()),
+        remote: "org/role".into(),
+        kind: ImprovementIssueKind::Fix,
+        entry: ImprovementEntry::New,
+        covered_issue: None,
+        title: Some("Drop a setting".into()),
+        state: ImprovementIssueState::Pending,
+        issue_number: None,
+        issue_url: None,
+        retry_count: 0,
+        declined: false,
+        fix_task_id: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let settlement = FindingsSettlement::Processed(vec![issue.clone(), issue.clone()]);
+    assert!(
+        db.settle_improvement_findings(&a.id, &settlement, now)
+            .unwrap()
+    );
+    assert!(
+        !db.settle_improvement_findings(&a.id, &settlement, now)
+            .unwrap()
+    );
+    let issues = db.list_improvement_issues(&task.id).unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].finding_id, format!("{}:0", a.id));
+    assert_eq!(
+        db.improvement_findings(&a.id).unwrap().unwrap().state,
+        FindingsState::Processed
+    );
+    assert!(db.pending_improvement_findings(10).unwrap().is_empty());
 }

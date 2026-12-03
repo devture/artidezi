@@ -12,6 +12,7 @@ pub mod digests;
 pub mod discovery;
 pub mod forges;
 mod holds;
+pub mod improvements;
 pub mod ingest;
 pub mod maintenance;
 pub mod observation;

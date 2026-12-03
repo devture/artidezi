@@ -26,6 +26,8 @@ use git2::{Oid, Repository};
 mod discovery;
 #[path = "support/github.rs"]
 mod github;
+#[path = "support/improvements.rs"]
+mod improvements;
 #[path = "support/observation.rs"]
 mod observation;
 #[path = "support/proposal_branch_cleanup.rs"]
@@ -312,6 +314,24 @@ impl World {
             script: script.to_path_buf(),
         };
         let output = run_attempt(&config, &harness, &inputs).unwrap();
+        // What the daemon's separate offer of improvement findings stores.
+        if let Some(path) = output.improvements.as_ref().filter(|p| p.is_file()) {
+            let document = self
+                .orchestrator
+                .artifacts
+                .put(&fs::read(path).unwrap())
+                .unwrap();
+            self.orchestrator
+                .db
+                .receive_improvement_document(
+                    &leased.attempt.id,
+                    &leased.attempt.task_id,
+                    &document,
+                    "w1",
+                    Timestamp::now(),
+                )
+                .unwrap();
+        }
         let record_bytes = fs::read(output.workspace.join("out/attempt.json")).unwrap();
         let mut record = serde_json::from_slice(&record_bytes).unwrap();
         modify(&mut record);

@@ -142,7 +142,9 @@ impl Orchestrator {
             Err(e) => problems.push(format!("attempt record does not parse: {e}")),
         }
 
-        let state = self.db.judge_attempt(attempt_id, problems.clone())?;
+        let state =
+            self.db
+                .judge_attempt(attempt_id, problems.clone(), job.improvements.is_some())?;
         // Outcome handlers read the stored record and result (for example, a workflow grant is
         // bound to the record digest), so they must see the attempt as recorded and judged, not
         // the leased snapshot loaded before the upload.

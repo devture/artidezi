@@ -29,7 +29,8 @@ impl Orchestrator {
     fn reject_unfinished_validations(&mut self) -> Result<()> {
         for attempt in self.db.attempts_in_state(AttemptState::Uploaded)? {
             let problems = vec!["validation did not finish".to_owned()];
-            self.db.judge_attempt(&attempt.id, problems.clone())?;
+            self.db
+                .judge_attempt(&attempt.id, problems.clone(), false)?;
             let task = self.db.get_task(&attempt.task_id)?;
             self.db.record_event(
                 Some(&task.id),
@@ -58,6 +59,11 @@ impl Orchestrator {
         }
         report.lost_attempts = self.state_access().recover_expired_at(now)?;
         self.reject_unfinished_validations()?;
+        // Only records what assessments found, so neither the pause nor a forge backoff holds it.
+        match self.process_improvement_findings_at(now) {
+            Ok(errors) => report.errors.extend(errors),
+            Err(error) => report.errors.push(format!("improvement findings: {error}")),
+        }
         // Before the pause check: pausing automatic work does not silence attention. Observation
         // reads the forge first, so the projection sees what it found.
         match self.observe_repositories_at(now) {
