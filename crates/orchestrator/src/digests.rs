@@ -6,9 +6,10 @@
 //!
 //! A subscription's digest is sent only when at least one included item is new to it: never
 //! delivered to this subscription, or delivered at an older revision. It then lists everything
-//! still open in its scope. Daily and weekly digests are built at their scheduled time; immediate
-//! ones soon after something new appears. An optional reminder lists what stays open, without
-//! anything new, every few days. Content is rebuilt from current state before every attempt, so grants,
+//! still open in its scope, or, for a subscription that lists only what is new or changed, just
+//! the new items and how many more are open. Daily and weekly digests are built at their
+//! scheduled time; immediate ones soon after something new appears. An optional reminder lists
+//! what stays open, without anything new, every few days. Content is rebuilt from current state before every attempt, so grants,
 //! accounts, subscriptions, addresses, snoozes and resolutions are always checked again. Delivery
 //! reads only the database and the configuration, never the forge, and does not depend on the
 //! automatic-work pause. Callers run it outside the serialized controller operation; the mail
@@ -237,6 +238,10 @@ pub fn reminder_due(subscription: &AttentionSubscription, at: Timestamp) -> bool
     let (Some(days), Some(last)) = (subscription.reminder_days, subscription.last_sent_at) else {
         return false;
     };
+    // Saved without reminders; this guards a combination stored by other means.
+    if subscription.only_new {
+        return false;
+    }
     let slack = match subscription.cadence {
         DigestCadence::Immediate => 0,
         _ => REMINDER_SLACK_SECONDS,
@@ -257,9 +262,12 @@ pub fn visible(user: &UiUser, item: &AttentionItem) -> bool {
 pub struct Selection<'a> {
     /// Listed items with whether each is new, at most the message cap.
     pub listed: Vec<(&'a AttentionItem, bool)>,
-    /// Included items beyond the cap.
+    /// Included items not listed: beyond the cap and, when only new items are listed, the
+    /// unchanged ones.
     pub more: usize,
-    /// Included items per kind, listed or not.
+    /// Only new items are listed and counted; the rest stay on the Attention page.
+    pub only_new: bool,
+    /// Included items per kind, listed or not; only the new ones when only new items are listed.
     pub decisions: usize,
     pub people: usize,
     pub stuck: usize,
@@ -284,10 +292,26 @@ impl Selection<'_> {
     }
 }
 
+/// Whether a subscription with these kinds and scope includes an item for a user now: eligible,
+/// unresolved, visible to the user, of an included kind and in scope. Snoozes are not considered.
+fn includes(
+    user: &UiUser,
+    kinds: &[AttentionKind],
+    covers: impl Fn(Option<&str>) -> bool,
+    item: &AttentionItem,
+    now: Timestamp,
+) -> bool {
+    item.eligible(now)
+        && visible(user, item)
+        && kinds.contains(&item.kind)
+        && covers(item.project.as_deref())
+}
+
 /// Selects the items of one subscription: eligible, unresolved, visible to the user, in scope and
 /// kinds, and not snoozed by the user. Episodes never delivered come first, then items revised since
 /// they were delivered, then unchanged ones, each oldest first: items left out by the cap (never
 /// marked delivered) lead the next digest, and an often revised item cannot crowd out a new one.
+/// A subscription that lists only new items leaves the unchanged ones out and counts them as more.
 pub fn select<'a>(
     items: &'a [AttentionItem],
     snoozes: &[AttentionSnooze],
@@ -304,9 +328,15 @@ pub fn select<'a>(
     // Rank 0: never delivered to this subscription; 1: delivered at an older revision; 2: unchanged.
     let mut included: Vec<(&AttentionItem, u8)> = items
         .iter()
-        .filter(|item| item.eligible(now) && visible(user, item))
-        .filter(|item| subscription.kinds.contains(&item.kind))
-        .filter(|item| subscription.covers(item.project.as_deref()))
+        .filter(|item| {
+            includes(
+                user,
+                &subscription.kinds,
+                |project| subscription.covers(project),
+                item,
+                now,
+            )
+        })
         .filter(|item| !snoozes.iter().any(|snooze| snooze.hides(item, now)))
         .map(|item| {
             let rank = match delivered.get(&(item.subject.as_str(), item.episode)) {
@@ -327,7 +357,14 @@ pub fn select<'a>(
         .into_iter()
         .map(|(item, rank)| (item, rank < 2))
         .collect();
-    let mut selection = Selection::default();
+    let mut selection = Selection {
+        only_new: subscription.only_new,
+        ..Selection::default()
+    };
+    let open = included.len();
+    if selection.only_new {
+        included.retain(|(_, new)| *new);
+    }
     for (item, new) in &included {
         match item.kind {
             AttentionKind::Decision => selection.decisions += 1,
@@ -337,10 +374,77 @@ pub fn select<'a>(
         }
         selection.new += usize::from(*new);
     }
-    selection.more = included.len().saturating_sub(cap);
     included.truncate(cap);
+    selection.more = open - included.len();
     selection.listed = included;
     selection
+}
+
+/// What a subscription that lists only new items counts as already sent when it is saved, so that
+/// what is open then is not sent as new: every open item it includes, snoozed or not, that it did
+/// not include before. `previous` is the subscription as stored before, if it listed only new
+/// items already: what it included stays as it was, so a pending new item is still sent. Saving
+/// without the option, or a subscription that lists everything, needs no baseline.
+///
+/// Items already delivered at an older revision keep that record (see the store), so they still
+/// count as changed. Items in their grace period are left out: they become new when they appear.
+pub fn baseline(
+    items: &[AttentionItem],
+    user: &UiUser,
+    settings: &SubscriptionSettings,
+    previous: Option<&AttentionSubscription>,
+    now: Timestamp,
+) -> Vec<DeliveredItem> {
+    if !settings.only_new {
+        return Vec::new();
+    }
+    let previous = previous.filter(|previous| previous.only_new);
+    items
+        .iter()
+        .filter(|item| {
+            includes(
+                user,
+                &settings.kinds,
+                |project| settings.covers(project),
+                item,
+                now,
+            )
+        })
+        .filter(|item| {
+            !previous.is_some_and(|previous| {
+                includes(
+                    user,
+                    &previous.kinds,
+                    |project| previous.covers(project),
+                    item,
+                    now,
+                )
+            })
+        })
+        .map(|item| DeliveredItem {
+            subject: item.subject.clone(),
+            episode: item.episode,
+            revision: item.revision,
+        })
+        .collect()
+}
+
+/// [`baseline`] from the database: the account's grants and the open items now.
+pub fn baseline_now(
+    db: &Db,
+    user_id: &str,
+    settings: &SubscriptionSettings,
+    previous: Option<&AttentionSubscription>,
+    now: Timestamp,
+) -> Result<Vec<DeliveredItem>> {
+    if !settings.only_new {
+        return Ok(Vec::new());
+    }
+    let Some(user) = db.get_ui_user(user_id)? else {
+        return Ok(Vec::new());
+    };
+    let items = db.list_attention_items()?;
+    Ok(baseline(&items, &user, settings, previous, now))
 }
 
 /// The email address of an account, from configuration.

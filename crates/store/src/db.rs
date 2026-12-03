@@ -561,12 +561,14 @@ impl Db {
         settings: &SubscriptionSettings,
         next: NextRun<'_>,
         limit: usize,
+        baseline: &[DeliveredItem],
         now: Timestamp,
     ) -> Result<Option<String>> {
         self.connection()
-            .create_attention_subscription(user_id, settings, next, limit, now)
+            .create_attention_subscription(user_id, settings, next, limit, baseline, now)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_attention_subscription(
         &self,
         user_id: &str,
@@ -574,10 +576,11 @@ impl Db {
         version: i64,
         settings: &SubscriptionSettings,
         next: NextRun<'_>,
+        baseline: &[DeliveredItem],
         now: Timestamp,
     ) -> Result<bool> {
         self.connection()
-            .update_attention_subscription(user_id, id, version, settings, next, now)
+            .update_attention_subscription(user_id, id, version, settings, next, baseline, now)
     }
 
     pub fn set_attention_subscription_enabled(

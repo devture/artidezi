@@ -89,16 +89,25 @@ pub fn priority(selection: &Selection<'_>, shown: usize) -> u8 {
     }
 }
 
-/// Whether the title says how many items are new: some are, and not all, listed or not.
+/// Whether the title says how many items are new: some are, and not all, listed or not. A message
+/// that lists only new items says so instead.
 fn title_counts_new(selection: &Selection<'_>) -> bool {
-    !selection.reminder && selection.new < selection.listed.len() + selection.more
+    !selection.reminder
+        && !selection.only_new
+        && selection.new < selection.listed.len() + selection.more
 }
 
 /// `3 need attention (1 new) · ArtiDezi main`, like the email subject: the count first, and the
-/// new count only when some are not new. A reminder says what is still open.
+/// new count only when some are not new. A reminder says what is still open, and a message that
+/// lists only new items counts those: `New: 2 need attention · ArtiDezi main`.
 fn title(instance: &str, selection: &Selection<'_>) -> String {
     let total = selection.listed.len() + selection.more;
-    let verb = if total == 1 { "needs" } else { "need" };
+    let verb = |n: usize| if n == 1 { "needs" } else { "need" };
+    if selection.only_new && !selection.reminder {
+        let new = selection.new;
+        return format!("New: {new} {} attention · ArtiDezi {instance}", verb(new));
+    }
+    let verb = verb(total);
     if selection.reminder {
         format!("Reminder: {total} still {verb} attention · ArtiDezi {instance}")
     } else if title_counts_new(selection) {
@@ -167,7 +176,13 @@ pub fn render(
         });
     }
     lines.sort_by(|a, b| a.group.cmp(&b.group).then(a.index.cmp(&b.index)));
-    let more_line = |more: usize| format!("\n…and {more} more on the Attention page.");
+    let more_line = |more: usize| {
+        if selection.only_new {
+            format!("\n…and {more} more open on the Attention page.")
+        } else {
+            format!("\n…and {more} more on the Attention page.")
+        }
+    };
     // Markers go with the title's `(M new)`: they help only when some items are not new, even when
     // those are cut.
     let mark = title_counts_new(selection);

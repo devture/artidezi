@@ -846,6 +846,9 @@ pub struct AttentionSubscription {
     /// Remind about items that stay open every this many days, counted from the last accepted
     /// digest; none for no reminders.
     pub reminder_days: Option<u32>,
+    /// Digests list only items new to the subscription or changed since it listed them, and
+    /// point to the Attention page for the rest. Never with reminders.
+    pub only_new: bool,
     pub enabled: bool,
     /// Increases with every change, so a stale form or batch can tell.
     pub version: i64,
@@ -863,11 +866,19 @@ pub struct AttentionSubscription {
 impl AttentionSubscription {
     /// Whether the subscription covers a project, before grants are applied.
     pub fn covers(&self, project: Option<&str>) -> bool {
+        self.scope.covers(&self.projects, project)
+    }
+}
+
+impl SubscriptionScope {
+    /// Whether a scope with these listed projects includes items of `project` (none for instance
+    /// items, which every scope includes).
+    pub fn covers(self, projects: &[String], project: Option<&str>) -> bool {
         let Some(project) = project else {
             return true;
         };
-        let listed = self.projects.iter().any(|p| p == project);
-        match self.scope {
+        let listed = projects.iter().any(|p| p == project);
+        match self {
             SubscriptionScope::All => true,
             SubscriptionScope::Only => listed,
             SubscriptionScope::Except => !listed,
@@ -888,6 +899,14 @@ pub struct SubscriptionSettings {
     pub projects: Vec<String>,
     pub kinds: Vec<AttentionKind>,
     pub reminder_days: Option<u32>,
+    pub only_new: bool,
+}
+
+impl SubscriptionSettings {
+    /// Whether items of `project` (none for instance items) are in scope.
+    pub fn covers(&self, project: Option<&str>) -> bool {
+        self.scope.covers(&self.projects, project)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

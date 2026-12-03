@@ -4218,6 +4218,7 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
             projects: vec![],
             kinds: vec![AttentionKind::Decision],
             reminder_days: None,
+            only_new: false,
         };
         let next =
             Some(Timestamp::now() + artidezi_contract::time::SignedDuration::from_secs(3_600));
@@ -4226,6 +4227,7 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
             &settings,
             (next, Some("UTC")),
             20,
+            &[],
             Timestamp::now(),
         )
         .unwrap();
@@ -4235,6 +4237,7 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
             &settings,
             (next, Some("UTC")),
             20,
+            &[],
             Timestamp::now(),
         )
         .unwrap();
@@ -4255,6 +4258,123 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
     assert!(!page.contains("Next <time"));
     let (_, _, page) = browser_request(&off, "/attention", Some(&reader), None, None);
     assert!(page.contains("Digests are not sent: email is not set up on this instance."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_digest_of_only_new_items_has_no_reminders_and_starts_from_what_is_open() {
+    use artidezi_store::model::{
+        AttentionDetails, AttentionKind, AttentionObservation, AttentionSeverity,
+    };
+    let w = world_configured_with(
+        Some(UiConfig::new(false)),
+        Duration::from_secs(60),
+        notifications_config(true),
+        |_| {},
+    )
+    .await;
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.create_ui_user(&test_ui_user(
+            "reader",
+            "Reader",
+            false,
+            BTreeMap::from([("roles".into(), UiGrant::Read)]),
+        ))
+        .unwrap();
+        o.db.apply_attention(
+            &[AttentionObservation {
+                subject: "people:roles/role#7".into(),
+                project: Some("roles".into()),
+                kind: AttentionKind::People,
+                severity: AttentionSeverity::Action,
+                reason: "backlog".into(),
+                since: Timestamp::now() - SignedDuration::from_secs(7_200),
+                grace_seconds: 0,
+                details: AttentionDetails {
+                    label: "org/role #7".into(),
+                    ..Default::default()
+                },
+            }],
+            Timestamp::now(),
+        )
+        .unwrap();
+    }
+    let base = &w.base_url;
+    let reader = login_named_browser(base, "reader", UI_PASSWORD);
+    let (_, _, page) =
+        browser_request(base, "/account?subscription=new", Some(&reader), None, None);
+    assert!(page.contains(
+        r#"<input type="checkbox" name="only_new" value="on"> List only what’s new or changed"#
+    ));
+    assert!(page.contains("Leave out items already sent that haven’t changed. Items already open when you turn this on or add projects or kinds aren’t sent; the Attention page lists everything open."));
+    assert!(page.contains(r#"class="field-help reminder-off""#));
+    let csrf = page_csrf(&page);
+    let mut fields = vec![
+        ("csrf", csrf.as_str()),
+        ("id", ""),
+        ("version", "0"),
+        ("name", "People"),
+        ("destination", "email"),
+        ("cadence", "daily"),
+        ("time", "09:00"),
+        ("scope", "all"),
+        ("kind", "people"),
+        ("only_new", "on"),
+        // Hidden by the form, and dropped if posted anyway.
+        ("reminder", "7"),
+    ];
+    let (code, _, _) = browser_request(
+        base,
+        "/account/notifications",
+        Some(&reader),
+        Some(base),
+        Some(&fields),
+    );
+    assert_eq!(code, 303);
+    let subscription = {
+        let o = w.state.orchestrator.lock().unwrap();
+        let subscription = o.db.list_attention_subscriptions(Some("reader")).unwrap()[0].clone();
+        // What was open when it was saved counts as sent.
+        let recorded = o.db.attention_deliveries(&subscription.id).unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].subject, "people:roles/role#7");
+        subscription
+    };
+    assert!(subscription.only_new);
+    assert_eq!(subscription.reminder_days, None);
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(page.contains("Only new or changed</span>"), "{page}");
+    let (_, _, page) = browser_request(
+        base,
+        &format!("/account?subscription={}", subscription.id),
+        Some(&reader),
+        None,
+        None,
+    );
+    assert!(page.contains(r#"name="only_new" value="on" checked>"#));
+    assert!(page.contains(r#"<option value="off" selected>Off</option>"#));
+
+    // Turned off, the subscription lists everything again and may remind.
+    let version = subscription.version.to_string();
+    fields.retain(|(key, _)| !matches!(*key, "only_new" | "id" | "version"));
+    fields.push(("id", &subscription.id));
+    fields.push(("version", &version));
+    let (code, _, _) = browser_request(
+        base,
+        "/account/notifications",
+        Some(&reader),
+        Some(base),
+        Some(&fields),
+    );
+    assert_eq!(code, 303);
+    let edited = {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.get_attention_subscription(&subscription.id)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(!edited.only_new);
+    assert_eq!(edited.reminder_days, Some(7));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4347,9 +4467,11 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
                 projects: vec![],
                 kinds: vec![AttentionKind::Decision, AttentionKind::Stuck],
                 reminder_days: None,
+                only_new: false,
             },
             (None, None),
             10,
+            &[],
             Timestamp::now(),
         )
         .unwrap();
@@ -4468,6 +4590,7 @@ async fn coverage_preview_reports_what_each_user_can_stop_watching() {
         projects,
         kinds,
         reminder_days: None,
+        only_new: false,
     };
     {
         let o = w.state.orchestrator.lock().unwrap();
@@ -4521,6 +4644,7 @@ async fn coverage_preview_reports_what_each_user_can_stop_watching() {
                 ),
                 (None, None),
                 10,
+                &[],
                 now,
             )
             .unwrap();
@@ -4628,6 +4752,7 @@ async fn coverage_preview_reports_what_each_user_can_stop_watching() {
                 vec![],
             ),
             (None, None),
+            &[],
             Timestamp::now(),
         )
         .unwrap();
@@ -4736,6 +4861,7 @@ async fn coverage_preview_reports_what_each_user_can_stop_watching() {
                 vec!["roles".into()],
             ),
             (None, None),
+            &[],
             Timestamp::now(),
         )
         .unwrap();

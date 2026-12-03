@@ -132,6 +132,7 @@ fn settings(kinds: &[AttentionKind]) -> SubscriptionSettings {
         projects: vec![],
         kinds: kinds.to_vec(),
         reminder_days: None,
+        only_new: false,
     }
 }
 
@@ -194,7 +195,7 @@ impl Fixture {
         db.create_ui_user(&user("ann", false, &["app"])).unwrap();
         db.create_ui_user(&user("root", true, &[])).unwrap();
         let subscription = db
-            .create_attention_subscription("ann", settings, (None, None), 20, at(0))
+            .create_attention_subscription("ann", settings, (None, None), 20, &[], at(0))
             .unwrap()
             .unwrap();
         Self {
@@ -395,6 +396,7 @@ fn scope_kinds_and_grants_decide_what_is_included() {
             sub.version,
             &narrow,
             (None, None),
+            &[],
             at(DAY)
         )
         .unwrap()
@@ -409,7 +411,7 @@ fn scope_kinds_and_grants_decide_what_is_included() {
     // An administrator gets instance items and every project.
     let kinds = settings(&[AttentionKind::System, AttentionKind::Decision]);
     let root =
-        f.db.create_attention_subscription("root", &kinds, (None, None), 20, at(0))
+        f.db.create_attention_subscription("root", &kinds, (None, None), 20, &[], at(0))
             .unwrap()
             .unwrap();
     let root = f.db.get_attention_subscription(&root).unwrap().unwrap();
@@ -513,6 +515,7 @@ fn batches_are_checked_again_before_every_attempt() {
         sub.version,
         &renamed,
         (None, None),
+        &[],
         at(5 * DAY),
     )
     .unwrap();
@@ -619,6 +622,7 @@ fn a_subscription_edited_while_a_digest_is_prepared_is_built_again() {
                 sub.version,
                 &renamed,
                 (None, None),
+                &[],
                 at(DAY),
             )
             .unwrap()
@@ -650,6 +654,7 @@ fn a_subscription_edited_while_a_digest_is_prepared_is_built_again() {
                 sub.version,
                 &narrowed,
                 (None, None),
+                &[],
                 at(2 * DAY),
             )
             .unwrap()
@@ -1098,6 +1103,7 @@ impl Fixture {
             projects: sub.projects.clone(),
             kinds: sub.kinds.clone(),
             reminder_days: sub.reminder_days,
+            only_new: sub.only_new,
         };
         change(&mut edited);
         let next = next_run((&edited).into(), sub.enabled, "UTC", now);
@@ -1109,6 +1115,7 @@ impl Fixture {
                     sub.version,
                     &edited,
                     (next, Some("UTC")),
+                    &[],
                     now
                 )
                 .unwrap()
@@ -1592,6 +1599,7 @@ fn people_items_reach_only_subscriptions_that_include_them_and_link_to_the_forge
             sub.version,
             &with_people,
             (None, None),
+            &[],
             at(DAY)
         )
         .unwrap()
@@ -2286,5 +2294,312 @@ fn immediate_push_subscriptions_keep_the_rate_limit() {
     assert_eq!(
         f.subscription().next_run_at,
         Some(sent + SignedDuration::from_secs(IMMEDIATE_INTERVAL_SECONDS))
+    );
+}
+
+fn only_new(settings: SubscriptionSettings) -> SubscriptionSettings {
+    SubscriptionSettings {
+        only_new: true,
+        ..settings
+    }
+}
+
+impl Fixture {
+    /// Changes the subscription as the form does: with the baseline of what it now includes.
+    fn save(&self, change: impl FnOnce(&mut SubscriptionSettings), now: Timestamp) {
+        let sub = self.subscription();
+        let mut edited = SubscriptionSettings {
+            name: sub.name.clone(),
+            destination: sub.destination,
+            cadence: sub.cadence,
+            time: sub.time.clone(),
+            weekday: sub.weekday,
+            scope: sub.scope,
+            projects: sub.projects.clone(),
+            kinds: sub.kinds.clone(),
+            reminder_days: sub.reminder_days,
+            only_new: sub.only_new,
+        };
+        change(&mut edited);
+        let baseline = baseline_now(&self.db, "ann", &edited, Some(&sub), now).unwrap();
+        assert!(
+            self.db
+                .update_attention_subscription(
+                    "ann",
+                    &sub.id,
+                    sub.version,
+                    &edited,
+                    (None, None),
+                    &baseline,
+                    now
+                )
+                .unwrap()
+        );
+    }
+
+    /// Creates the fixture's subscription as the form does, after `items` are open.
+    fn created_after(settings: &SubscriptionSettings, items: &[AttentionObservation]) -> Self {
+        let db = Db::open_in_memory().unwrap();
+        db.create_ui_user(&user("ann", false, &["app"])).unwrap();
+        db.apply_attention(items, at(10)).unwrap();
+        let baseline = baseline_now(&db, "ann", settings, None, at(20)).unwrap();
+        let subscription = db
+            .create_attention_subscription("ann", settings, (None, None), 20, &baseline, at(20))
+            .unwrap()
+            .unwrap();
+        Self {
+            db,
+            config: config(50),
+            mailer: Recorder::default(),
+            subscription,
+        }
+    }
+}
+
+#[test]
+fn only_new_digests_list_new_and_changed_items_and_point_to_the_rest() {
+    let f = Fixture::with(&only_new(settings(&[AttentionKind::Decision])));
+    f.db.apply_attention(&[decision("source:a", 0), decision("source:b", 0)], at(10))
+        .unwrap();
+    let sent = f.run(at(DAY));
+    assert!(
+        sent[0]
+            .subject
+            .starts_with("New: 2 decisions needed · ArtiDezi"),
+        "{}",
+        sent[0].subject
+    );
+    // Everything listed is new: no markers, and nothing else is open.
+    assert!(sent[0].text.contains("- Review needed: source:a label"));
+    assert!(!sent[0].text.contains("[New]") && !sent[0].html.contains(">New</span>"));
+    assert!(!sent[0].text.contains("more open"));
+
+    // Only the new item is listed; the rest is counted and left to the Attention page.
+    let open = [
+        decision("source:a", 0),
+        decision("source:b", 0),
+        decision("source:c", 0),
+    ];
+    f.db.apply_attention(&open, at(DAY + 10)).unwrap();
+    let sent = f.run(at(2 * DAY));
+    assert!(sent[0].subject.starts_with("New: 1 decision needed"));
+    assert!(sent[0].text.contains("- Review needed: source:c label"));
+    assert!(!sent[0].text.contains("source:a label") && !sent[0].text.contains("source:b label"));
+    assert!(
+        sent[0]
+            .text
+            .contains("…and 2 more open on the Attention page.")
+    );
+    assert!(
+        sent[0]
+            .html
+            .contains("…and 2 more open on the Attention page.")
+    );
+    let batch = &f.batches()[0];
+    assert_eq!((batch.items, batch.new_items), (1, 1));
+
+    // A changed item is listed again.
+    let mut changed = decision("source:a", 0);
+    changed.reason = "question".into();
+    f.db.apply_attention(
+        &[changed, open[1].clone(), open[2].clone()],
+        at(2 * DAY + 10),
+    )
+    .unwrap();
+    let sent = f.run(at(3 * DAY));
+    assert!(sent[0].text.contains("- Answer needed: source:a label"));
+    assert!(sent[0].text.contains("…and 2 more open"));
+
+    // Nothing new: nothing is sent, whatever is open.
+    assert!(f.run(at(4 * DAY)).is_empty());
+    assert_eq!(f.batches()[0].note.as_deref(), Some("Nothing new."));
+}
+
+#[test]
+fn a_new_subscription_listing_only_new_items_starts_from_what_is_open() {
+    let mut waiting = decision("source:later", 0);
+    waiting.grace_seconds = 2 * DAY as u32;
+    let f = Fixture::created_after(
+        &only_new(settings(&[AttentionKind::Decision])),
+        &[
+            decision("source:a", 0),
+            decision("source:b", 0),
+            waiting.clone(),
+        ],
+    );
+    // What was open is recorded as sent; an item still in its grace period is not.
+    let baseline = f.db.attention_deliveries(&f.subscription).unwrap();
+    let mut subjects: Vec<&str> = baseline.iter().map(|d| d.subject.as_str()).collect();
+    subjects.sort();
+    assert_eq!(subjects, ["source:a", "source:b"]);
+    assert!(f.run(at(DAY)).is_empty());
+
+    // The item that was waiting appears and is new; so is one opened later.
+    f.db.apply_attention(
+        &[
+            decision("source:a", 0),
+            decision("source:b", 0),
+            waiting,
+            decision("source:c", 0),
+        ],
+        at(DAY + 10),
+    )
+    .unwrap();
+    let sent = f.run(at(3 * DAY));
+    assert!(sent[0].text.contains("source:later label"));
+    assert!(sent[0].text.contains("source:c label"));
+    assert!(!sent[0].text.contains("source:a label"));
+    assert!(sent[0].text.contains("…and 2 more open"));
+}
+
+#[test]
+fn turning_only_new_on_keeps_the_backlog_silent_but_not_its_changes() {
+    let f = Fixture::new(&[AttentionKind::Decision]);
+    f.db.apply_attention(&[decision("source:a", 0), decision("source:b", 0)], at(10))
+        .unwrap();
+    assert_eq!(f.run(at(DAY)).len(), 1);
+    // Since then, a changed, a snoozed and a new item, none of them sent yet.
+    let mut changed = decision("source:a", 0);
+    changed.reason = "question".into();
+    let open = [
+        changed,
+        decision("source:b", 0),
+        decision("source:c", 0),
+        decision("source:d", 0),
+    ];
+    f.db.apply_attention(&open, at(DAY + 10)).unwrap();
+    f.db.snooze_attention("ann", "source:d", 1, 1, Some(at(3 * DAY)), at(DAY + 20))
+        .unwrap();
+
+    f.save(|s| s.only_new = true, at(DAY + 30));
+    // The change of a delivered item still counts; the backlog does not.
+    let sent = f.run(at(2 * DAY));
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].text.contains("- Answer needed: source:a label"));
+    assert!(!sent[0].text.contains("source:c label"));
+    assert!(sent[0].text.contains("…and 2 more open"));
+    // A snooze that ends brings back nothing: the item was open when the option was turned on.
+    f.db.apply_attention(&open, at(3 * DAY + 10)).unwrap();
+    assert!(f.run(at(4 * DAY)).is_empty());
+
+    // Turned off again, the digest lists everything open once something is new.
+    f.save(|s| s.only_new = false, at(4 * DAY + 10));
+    let mut more = open.to_vec();
+    more.push(decision("source:e", 0));
+    f.db.apply_attention(&more, at(4 * DAY + 20)).unwrap();
+    let sent = f.run(at(5 * DAY));
+    assert!(
+        sent[0]
+            .text
+            .contains("- [New] Review needed: source:e label")
+    );
+    assert!(sent[0].text.contains("- Review needed: source:c label"));
+}
+
+#[test]
+fn widening_an_only_new_subscription_keeps_newly_included_items_silent() {
+    let f = Fixture::with(&only_new(SubscriptionSettings {
+        scope: SubscriptionScope::Only,
+        projects: vec!["app".into()],
+        ..settings(&[AttentionKind::Decision])
+    }));
+    f.set_user(&user("ann", false, &["app", "web"]));
+    // A new decision waits for the next digest; a stuck item and another project's decision are
+    // not included yet.
+    let mut elsewhere = decision("source:web", 0);
+    elsewhere.project = Some("web".into());
+    let open = [decision("source:a", 0), stuck("source:s"), elsewhere];
+    f.db.apply_attention(&open, at(10)).unwrap();
+
+    f.save(
+        |s| {
+            s.kinds.push(AttentionKind::Stuck);
+            s.scope = SubscriptionScope::All;
+            s.projects.clear();
+        },
+        at(20),
+    );
+    // Only what the subscription now includes for the first time is recorded.
+    let recorded: Vec<String> =
+        f.db.attention_deliveries(&f.subscription)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.subject)
+            .collect();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded.contains(&"source:s".to_owned()) && recorded.contains(&"source:web".into()));
+    let sent = f.run(at(DAY));
+    assert!(sent[0].subject.starts_with("New: 1 decision needed"));
+    assert!(sent[0].text.contains("source:a label"));
+    assert!(sent[0].text.contains("…and 2 more open"));
+
+    // Narrowing records nothing.
+    f.save(|s| s.kinds = vec![AttentionKind::Decision], at(DAY + 10));
+    assert_eq!(f.db.attention_deliveries(&f.subscription).unwrap().len(), 3);
+}
+
+#[test]
+fn only_new_subscriptions_never_remind() {
+    let f = Fixture::with(&only_new(reminding(
+        settings(&[AttentionKind::Decision]),
+        1,
+    )));
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    assert_eq!(f.run(at(DAY)).len(), 1);
+    // A reminder would be due, but the subscription leaves open items to the Attention page.
+    assert!(!reminder_due(&f.subscription(), at(3 * DAY)));
+    assert!(f.run(at(3 * DAY)).is_empty());
+    assert!(!f.batches()[0].reminder);
+
+    // An immediate one does not queue a reminder either.
+    let f = Fixture::with(&only_new(reminding(immediately(), 1)));
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    assert!(f.tick(at(20)).is_empty());
+    assert_eq!(f.tick(at(20 + IMMEDIATE_COALESCE_SECONDS)).len(), 1);
+    assert!(f.tick(at(3 * DAY)).is_empty());
+    assert!(
+        f.db.pending_attention_digest_subscriptions()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn only_new_push_messages_count_the_new_items_and_point_to_the_rest() {
+    let f = ntfy_fixture(&only_new(pushed(&[AttentionKind::Decision])), 10);
+    f.db.apply_attention(&[decision("source:a", 0), decision("source:b", 0)], at(10))
+        .unwrap();
+    f.enqueue(at(DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(DAY)).unwrap();
+    f.db.apply_attention(
+        &[
+            decision("source:a", 0),
+            decision("source:b", 0),
+            decision("source:c", 0),
+        ],
+        at(DAY + 10),
+    )
+    .unwrap();
+    f.mailer.take_ntfy();
+    f.enqueue(at(2 * DAY));
+    deliver(&f.db, &f.config, &f.mailer, at(2 * DAY)).unwrap();
+    let push = &f.mailer.take_ntfy()[0];
+    assert_eq!(
+        push.title,
+        format!(
+            "New: 1 needs attention · ArtiDezi {}",
+            f.config.instance.name
+        )
+    );
+    assert!(push.message.starts_with("1 decision needed · Phone\n"));
+    assert!(push.message.contains("• Review needed: source:c label"));
+    assert!(!push.message.contains("[New]") && !push.message.contains("source:a label"));
+    assert!(
+        push.message
+            .ends_with("\n…and 2 more open on the Attention page."),
+        "{}",
+        push.message
     );
 }

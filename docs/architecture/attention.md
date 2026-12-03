@@ -378,8 +378,8 @@ report it unsupported.
 ## Subscriptions
 
 Implemented so far: digests by email or ntfy, with a name, a destination, a daily, weekly or
-immediate schedule, a scope, kinds and an optional reminder interval; see
-[Digest implementation](#digest-implementation). The rest of this section is the full proposal.
+immediate schedule, a scope, kinds, an optional reminder interval and an option to list only new
+or changed items; see [Digest implementation](#digest-implementation). The rest of this section is the full proposal.
 
 A user can have several subscriptions. Each has:
 
@@ -576,6 +576,28 @@ age, so a daily revised item cannot crowd out a never-delivered one; the per-mes
 rest, which are not recorded as delivered. Only after the SMTP or ntfy server accepts the message does one transaction mark the
 batch sent and record the listed items' revisions. Delivery rows of items forgotten after 30 days
 are removed.
+
+`only_new` ([migration](../../crates/store/src/migrations/0024_subscription_only_new.sql); earlier
+subscriptions are off) makes a digest list only the new items (never delivered or revised since)
+and count the rest of what is open as "N more open on the Attention page"; kind counts in the
+subject and the ntfy title count only the new ones, and nothing is marked New, since everything
+listed is. Such a subscription never reminds: the form hides reminders, the server stores none,
+and `reminder_due` ignores one stored by other means.
+
+Turning it on must not send the backlog as new, and neither must widening the scope or kinds later.
+The baseline reuses the delivery records instead of a separate watermark: when a subscription is
+saved with `only_new`, [`digests::baseline`](../../crates/orchestrator/src/digests.rs) takes every
+item it now includes (eligible, unresolved, visible to the account's current grants, in kinds and
+scope; snoozed or not) that it did not include before, or all of them when it did not list only new
+items before, and the store records them as delivered at their current revision in the same
+transaction as the subscription's change. An existing record is kept, so an item delivered before
+at an older revision still counts as changed, and items the previous settings already included
+keep their state: a new item waiting for the next run is still sent. Items in their grace period
+are left out and become new when they appear. Since the change increments the version, a batch
+built before it is not released and is built again with the baseline. The baseline is computed just
+before the write: an item that appears in between is sent as new, which it is. Turning the option
+off needs nothing; the records only decide what is new. A grant added later is not a subscription
+change: its open items count as new once.
 
 The server runs scheduling and delivery every 30 seconds on the blocking pool with the
 [state handle](../../crates/orchestrator/src/state.rs): never inside the serialized controller

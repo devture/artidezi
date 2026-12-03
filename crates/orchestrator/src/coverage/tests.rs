@@ -138,6 +138,7 @@ fn subscription(id: &str, scope: SubscriptionScope, projects: &[&str]) -> Attent
             AttentionKind::Stuck,
         ],
         reminder_days: None,
+        only_new: false,
         enabled: true,
         version: 1,
         created_at: ago(86_400),

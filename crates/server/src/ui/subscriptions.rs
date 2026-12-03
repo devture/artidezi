@@ -117,6 +117,10 @@ pub(super) fn parse(
             .map(Some)
             .ok_or(()),
     };
+    let only_new = one("only_new") == "on";
+    // Reminders resend what is open, which a digest of only new items leaves to the Attention
+    // page: the form hides them, and a value posted anyway is dropped.
+    let reminder = if only_new { Ok(None) } else { reminder };
     let id = Some(one("id").to_owned()).filter(|id| !id.is_empty());
     // New subscriptions from forms before destinations existed post none: they meant email. An
     // edit must say, so that it never moves a subscription to email by itself.
@@ -139,6 +143,7 @@ pub(super) fn parse(
         projects: projects.clone(),
         kinds: kinds.clone(),
         reminder_days: reminder.ok().flatten(),
+        only_new,
     };
     let check = || -> Result<SubscriptionSettings, String> {
         let name = &form.name;
@@ -212,6 +217,7 @@ pub(super) fn parse(
             projects,
             kinds: kinds.clone(),
             reminder_days,
+            only_new,
         })
     };
     let settings = check();
@@ -256,11 +262,13 @@ pub(super) async fn save(
         let saved = match &form.id {
             None => {
                 let next_enabled = (next, Some(access.timezone.as_str()));
+                let baseline = digests::baseline_now(&o.db, &access.id, &settings, None, now)?;
                 let created = o.db.create_attention_subscription(
                     &access.id,
                     &settings,
                     next_enabled,
                     MAX_SUBSCRIPTIONS_PER_USER,
+                    &baseline,
                     now,
                 )?;
                 if created.is_none() {
@@ -271,19 +279,33 @@ pub(super) async fn save(
                 true
             }
             Some(id) => {
-                let enabled =
+                // The baseline depends on what the stored version included, so it must be the
+                // version the form was loaded from; the update checks that again.
+                let stored =
                     o.db.get_attention_subscription(id)?
-                        .filter(|s| s.user_id == access.id)
-                        .is_some_and(|s| s.enabled);
-                let next = next.filter(|_| enabled);
-                o.db.update_attention_subscription(
-                    &access.id,
-                    id,
-                    form.version,
-                    &settings,
-                    (next, Some(access.timezone.as_str())),
-                    now,
-                )?
+                        .filter(|s| s.user_id == access.id && s.version == form.version);
+                match stored {
+                    None => false,
+                    Some(stored) => {
+                        let next = next.filter(|_| stored.enabled);
+                        let baseline = digests::baseline_now(
+                            &o.db,
+                            &access.id,
+                            &settings,
+                            Some(&stored),
+                            now,
+                        )?;
+                        o.db.update_attention_subscription(
+                            &access.id,
+                            id,
+                            form.version,
+                            &settings,
+                            (next, Some(access.timezone.as_str())),
+                            &baseline,
+                            now,
+                        )?
+                    }
+                }
             }
         };
         if !saved {

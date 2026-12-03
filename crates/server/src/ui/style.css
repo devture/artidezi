@@ -735,6 +735,13 @@ p.coverage-why { padding-left: 0; }
   .subscription-form:has(input[name="cadence"][value="immediate"]:checked) .reminder-help-immediate,
   .subscription-form:not(:has(input[name="cadence"][value="immediate"]:checked)) .reminder-help-scheduled { display: block; }
 }
+/* Reminders resend what is open; a digest of only new items leaves that to the Attention page. */
+.reminder-off { display: none; }
+@supports selector(:has(*)) {
+  .subscription-form:has(input[name="only_new"]:checked) .reminder-controls { display: none; }
+  .subscription-form:has(input[name="only_new"]:checked) .reminder-off { display: block; }
+}
+.only-new-choice { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
 .choice-row { display: flex; flex-wrap: wrap; gap: 6px 20px; }
 .choice { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; font-weight: 500; margin: 0 0 8px; min-height: 28px; }
 .choice input { width: auto; margin: 0; accent-color: var(--accent); }

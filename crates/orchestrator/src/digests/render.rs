@@ -180,6 +180,8 @@ pub fn render(
     let summary = summary(selection);
     let subject = if selection.reminder {
         format!("Reminder: {summary} · ArtiDezi {instance}")
+    } else if selection.only_new {
+        format!("New: {summary} · ArtiDezi {instance}")
     } else {
         format!("{summary} · ArtiDezi {instance}")
     };
@@ -200,9 +202,13 @@ pub fn render(
     };
     let headline = if selection.reminder {
         format!("Reminder: {summary}")
+    } else if selection.only_new {
+        format!("New: {summary}")
     } else {
         summary.clone()
     };
+    // Every item of a digest that lists only new ones is new: markers would add nothing.
+    let mark = !selection.only_new;
     let attention = format!("{base}/attention");
     let settings = format!("{base}/account#notifications");
 
@@ -249,7 +255,7 @@ pub fn render(
             let label = plain(&item.details.label);
             let title = untrusted(&item.details.untrusted_title, TITLE_LIMIT);
             let age = attention_age(item.opened_at, now);
-            let marker = if *new { "[New] " } else { "" };
+            let marker = if mark && *new { "[New] " } else { "" };
             let quoted = if title.is_empty() {
                 String::new()
             } else {
@@ -262,7 +268,7 @@ pub fn render(
             )
             .unwrap();
             let (background, color) = pill_colors(item.kind);
-            let new_badge = if *new {
+            let new_badge = if mark && *new {
                 r#"<span style="display:inline-block;margin-right:6px;padding:0 6px;border-radius:5px;background:#246555;color:#ffffff;font-size:12px;font-weight:600">New</span>"#
             } else {
                 ""
@@ -285,7 +291,11 @@ pub fn render(
     }
     html.push_str("</div>");
     if selection.more > 0 {
-        let more = format!("…and {} more on the Attention page.", selection.more);
+        let more = if selection.only_new {
+            format!("…and {} more open on the Attention page.", selection.more)
+        } else {
+            format!("…and {} more on the Attention page.", selection.more)
+        };
         write!(text, "\n{more}\n").unwrap();
         write!(
             html,

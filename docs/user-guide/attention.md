@@ -212,7 +212,8 @@ Each **subscription** has:
 - **Projects**: all projects you can read, now and later, only the ticked ones, or all except the
   ticked ones;
 - **Include**: **Needs a decision**, **From people**, **Stuck** and, for administrators,
-  **System**;
+  **System**, and whether to **List only what’s new or changed** (see
+  [Only what’s new or changed](#only-whats-new-or-changed));
 - **Reminders**: off, or every 1 to 30 days (see [Reminders](#reminders)).
 
 You can have several, for example decisions from every project as soon as they appear, stuck items
@@ -228,7 +229,8 @@ appeared in one of its digests, or it changed since (it moved from **Stuck** to 
 for example, or the problem ended and came back). It then lists everything still open in its scope,
 grouped by project, with new items marked **New**. When nothing is new, nothing is sent: an item
 stays in later digests only alongside something new, unless the subscription has
-[reminders](#reminders).
+[reminders](#reminders). A subscription can instead list
+[only what’s new or changed](#only-whats-new-or-changed).
 
 Items appear in digests on the same terms as on the page: after their grace period, only for
 projects you can read when the digest is sent, and never while you have them snoozed. A message
@@ -256,6 +258,37 @@ one message per subscription every 30 minutes; items arriving in the meantime wa
 allowed message and arrive together. A failed delivery counts toward that limit, so a broken mail
 server is not tried more often. The same rule applies as for scheduled digests: a message is sent
 only when something is new, and lists everything open. A pending wait survives a restart.
+
+### Only what’s new or changed
+
+Listing everything open suits items that get cleared, such as decisions and stuck work. Activity
+from people on a busy public project may never reach zero: dozens of open issues and pull requests
+would fill every digest. With **List only what’s new or changed**, a digest lists only the items
+that are new to that subscription or changed since it last listed them, and ends with "…and N more
+open on the Attention page" for the rest of what is open in its scope. Its subject starts with
+"New:" and counts only those items, for example "New: 2 from people · ArtiDezi production"; an ntfy
+title reads "New: 2 need attention · ArtiDezi production". A digest is still sent only when
+something is new.
+
+What is open when you turn the option on is not sent at all: ArtiDezi counts it as already sent,
+without sending anything, snoozed items included, so check the Attention page for decisions that
+are already waiting. The same applies when you later widen the
+subscription to more projects or kinds: what it includes for the first time counts as sent. From
+then on, items that appear or change are listed:
+
+- a new issue or pull request, or one that is reopened or marked ready for review (it gets an item
+  again, or its item changes);
+- a thread that waits again after someone answered: the author's reply, once it has waited for a
+  reply;
+- an item that changes what is needed, such as a reply on a bot's pull request that becomes a
+  change request, or a stuck item that becomes a decision;
+- an item still in its grace period when you turned the option on, once it appears;
+- an item delivered before the option was turned on that changed since, which is listed once.
+
+An item counts as changed only when what is needed changes, not when its title changes or it has
+waited long enough to show **Waiting for a reply**. The Attention page always lists everything
+open. Reminders resend what is open, so they are off with this option: the form hides them.
+Turning the option off lists everything open again with the next digest that has something new.
 
 ### Email or ntfy
 
@@ -306,7 +339,8 @@ needed · ArtiDezi production".
 
 ### Delivery status
 
-Each subscription's card shows its schedule and reminder interval, its last run (when it was sent and
+Each subscription's card shows its schedule and reminder interval, **Only new or changed** when it
+lists only those, its last run (when it was sent and
 how many items were new, that it was a reminder, or that nothing was new), its next run and the last
 delivery error. An immediate subscription shows its next run only while a message waits to be sent,
 and "Sends when something new appears" otherwise. Paused subscriptions are marked

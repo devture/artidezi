@@ -77,6 +77,7 @@ pub(in super::super) struct SubscriptionForm {
     pub projects: Vec<String>,
     pub kinds: Vec<AttentionKind>,
     pub reminder_days: Option<u32>,
+    pub only_new: bool,
 }
 
 impl SubscriptionForm {
@@ -99,6 +100,7 @@ impl SubscriptionForm {
                 AttentionKind::Stuck,
             ],
             reminder_days: None,
+            only_new: false,
         }
     }
 
@@ -115,6 +117,7 @@ impl SubscriptionForm {
             projects: subscription.projects.clone(),
             kinds: subscription.kinds.clone(),
             reminder_days: subscription.reminder_days,
+            only_new: subscription.only_new,
         }
     }
 }
@@ -180,6 +183,9 @@ fn schedule_chip(subscription: &AttentionSubscription) -> String {
         (DigestCadence::Weekly, None) | (DigestCadence::Unknown, _) => "Unknown schedule".into(),
     }
 }
+
+/// How a subscription that lists only new items is marked on its card.
+const ONLY_NEW_CHIP: &str = "Only new or changed";
 
 fn reminder_text(days: u32) -> String {
     if days == 1 {
@@ -331,13 +337,21 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
             )
         })
         .unwrap_or_default();
+    let only_new = if subscription.only_new {
+        format!(
+            r#"<span class="chip">{}{ONLY_NEW_CHIP}</span>"#,
+            icon("star")
+        )
+    } else {
+        String::new()
+    };
     let (toggle, toggle_label, toggle_icon) = if subscription.enabled {
         ("pause", "Pause", "pause")
     } else {
         ("resume", "Resume", "play")
     };
     format!(
-        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span><span class="chip">{}{}</span>{reminder}<span class="chip">{}</span><span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{not_sent}{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
+        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span><span class="chip">{}{}</span>{reminder}<span class="chip">{}</span>{only_new}<span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{not_sent}{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
         if subscription.enabled { "" } else { " paused" },
         e(&subscription.id),
         e(&subscription.name),
@@ -480,6 +494,10 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
         )
         .unwrap();
     }
+    let only_new = format!(
+        r#"<label class="choice only-new-choice"><input type="checkbox" name="only_new" value="on"{}> List only what’s new or changed <span class="choice-help">Leave out items already sent that haven’t changed. Items already open when you turn this on or add projects or kinds aren’t sent; the Attention page lists everything open.</span></label>"#,
+        if form.only_new { " checked" } else { "" }
+    );
     let destinations = destination_choices(view, form);
     // Without a destination, saving cannot succeed: the form only explains.
     let save = if view.destinations.available().is_empty() {
@@ -491,7 +509,7 @@ fn form(token: &Session, view: &NotificationsView, form: &SubscriptionForm) -> S
         )
     };
     format!(
-        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required>{destinations}<fieldset><legend>When</legend>{when}<p class="field-help">Times are in your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}</fieldset><fieldset><legend>Reminders</legend><div class="when-row"><select id="subscription-reminder" name="reminder" aria-label="Reminders">{reminders}</select></div><p class="field-help reminder-help-neutral">Open items are sent again once this long has passed without a digest; daily and weekly digests send them with their next run.</p><p class="field-help reminder-help-scheduled">Open items are sent again with the next scheduled digest once this long has passed without one.</p><p class="field-help reminder-help-immediate">Open items are sent again once this long has passed without a digest.</p><p class="field-help">Snoozed items are left out, and nothing is sent when nothing is open.</p></fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a>{save}</div></form>"##,
+        r##"<form class="subscription-form" id="subscription-form" method="post" action="/account/notifications#subscription-form">{}<input type="hidden" name="id" value="{}"><input type="hidden" name="version" value="{}"><h3>{}</h3>{error}<label for="subscription-name">Name</label><input id="subscription-name" name="name" value="{}" maxlength="80" required>{destinations}<fieldset><legend>When</legend>{when}<p class="field-help">Times are in your time zone, {}. A missed run while ArtiDezi is down sends one late digest.</p></fieldset><fieldset><legend>Projects</legend><div class="choice-row">{}{}{}</div><div class="project-choices">{projects}</div><p class="field-help">Ticked projects apply to “Only…” and “All except…”.</p></fieldset><fieldset><legend>Include</legend>{kinds}{only_new}</fieldset><fieldset><legend>Reminders</legend><p class="field-help reminder-off" id="reminder-off">Off: a digest of only new or changed items does not send open items again.</p><div class="reminder-controls"><div class="when-row"><select id="subscription-reminder" name="reminder" aria-label="Reminders">{reminders}</select></div><p class="field-help reminder-help-neutral">Open items are sent again once this long has passed without a digest; daily and weekly digests send them with their next run. Not with “List only what’s new or changed”.</p><p class="field-help reminder-help-scheduled">Open items are sent again with the next scheduled digest once this long has passed without one.</p><p class="field-help reminder-help-immediate">Open items are sent again once this long has passed without a digest.</p><p class="field-help">Snoozed items are left out, and nothing is sent when nothing is open.</p></div></fieldset><div class="form-actions"><a class="button secondary" href="/account#notifications">Cancel</a>{save}</div></form>"##,
         csrf(token),
         e(form.id.as_deref().unwrap_or("")),
         form.version,

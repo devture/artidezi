@@ -12,7 +12,7 @@ const DIGEST_HISTORY_SECONDS: i64 = 90 * 86_400;
 
 const SUBSCRIPTION_COLUMNS: &str = "id, user_id, name, cadence, time, scope, projects, kinds,
     enabled, version, created_at, updated_at, next_run_at, next_run_timezone, last_sent_at,
-    last_error, last_error_at, weekday, reminder_days, destination";
+    last_error, last_error_at, weekday, reminder_days, destination, only_new";
 
 const DIGEST_COLUMNS: &str = "id, subscription_id, user_id, subscription_version, destination,
     due_at, state, attempts, next_attempt_at, note, items, new_items, created_at, finished_at,
@@ -40,6 +40,7 @@ fn subscription_from_row(row: &Row<'_>) -> rusqlite::Result<AttentionSubscriptio
         projects: json_column(&row.get::<_, String>(6)?),
         kinds: json_column(&row.get::<_, String>(7)?),
         reminder_days: row.get(18)?,
+        only_new: row.get(20)?,
         enabled: row.get(8)?,
         version: row.get(9)?,
         created_at: parse_ts(&row.get::<_, String>(10)?)?,
@@ -50,6 +51,31 @@ fn subscription_from_row(row: &Row<'_>) -> rusqlite::Result<AttentionSubscriptio
         last_error: row.get(15)?,
         last_error_at: optional_ts(row.get(16)?)?,
     })
+}
+
+/// Records items as delivered to a subscription without sending them, keeping any earlier record:
+/// an item delivered before at an older revision still counts as changed.
+fn record_baseline(
+    tx: &rusqlite::Transaction<'_>,
+    subscription: &str,
+    baseline: &[DeliveredItem],
+    now: Timestamp,
+) -> Result<()> {
+    for item in baseline {
+        tx.prepare_cached(
+            "INSERT INTO attention_deliveries (subscription_id, subject, episode, revision,
+             delivered_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (subscription_id, subject, episode) DO NOTHING",
+        )?
+        .execute(params![
+            subscription,
+            item.subject,
+            item.episode,
+            item.revision,
+            ts(now)
+        ])?;
+    }
+    Ok(())
 }
 
 fn digest_from_row(row: &Row<'_>) -> rusqlite::Result<DigestBatch> {
@@ -128,13 +154,15 @@ impl ConnectionDb {
             .optional()?)
     }
 
-    /// Adds a subscription unless the user already has `limit` of them.
+    /// Adds a subscription unless the user already has `limit` of them. `baseline` counts as
+    /// already delivered to it, in the same transaction.
     pub fn create_attention_subscription(
         &mut self,
         user_id: &str,
         settings: &SubscriptionSettings,
         next: NextRun<'_>,
         limit: usize,
+        baseline: &[DeliveredItem],
         now: Timestamp,
     ) -> Result<Option<String>> {
         let tx = self.conn.transaction()?;
@@ -150,8 +178,8 @@ impl ConnectionDb {
         tx.execute(
             "INSERT INTO attention_subscriptions (id, user_id, name, cadence, time, scope, projects,
              kinds, enabled, version, created_at, updated_at, next_run_at, next_run_timezone,
-             weekday, reminder_days, destination)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?9, ?10, ?11, ?12, ?13, ?14)",
+             weekday, reminder_days, destination, only_new)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 id,
                 user_id,
@@ -166,28 +194,34 @@ impl ConnectionDb {
                 next.1,
                 settings.weekday,
                 settings.reminder_days,
-                enum_to_str(&settings.destination)
+                enum_to_str(&settings.destination),
+                settings.only_new
             ],
         )?;
+        record_baseline(&tx, &id, baseline, now)?;
         tx.commit()?;
         Ok(Some(id))
     }
 
-    /// Changes a subscription the user owns, if it still has `version`.
+    /// Changes a subscription the user owns, if it still has `version`. `baseline` counts as
+    /// already delivered to it, in the same transaction and only if the change is made.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_attention_subscription(
-        &self,
+        &mut self,
         user_id: &str,
         id: &str,
         version: i64,
         settings: &SubscriptionSettings,
         next: NextRun<'_>,
+        baseline: &[DeliveredItem],
         now: Timestamp,
     ) -> Result<bool> {
-        Ok(self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE attention_subscriptions SET name = ?4, cadence = ?5, time = ?6, scope = ?7,
              projects = ?8, kinds = ?9, version = version + 1, updated_at = ?10,
              next_run_at = ?11, next_run_timezone = ?12, weekday = ?13, reminder_days = ?14,
-             destination = ?15
+             destination = ?15, only_new = ?16
              WHERE id = ?1 AND user_id = ?2 AND version = ?3",
             params![
                 id,
@@ -204,9 +238,15 @@ impl ConnectionDb {
                 next.1,
                 settings.weekday,
                 settings.reminder_days,
-                enum_to_str(&settings.destination)
+                enum_to_str(&settings.destination),
+                settings.only_new
             ],
-        )? > 0)
+        )? > 0;
+        if changed {
+            record_baseline(&tx, id, baseline, now)?;
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Pauses or resumes a subscription the user owns, if it still has `version`.
@@ -645,5 +685,92 @@ mod tests {
         assert_eq!(batch.state, DigestState::Sent);
         assert!(!batch.reminder);
         assert_eq!((batch.items, batch.new_items), (2, 1));
+    }
+
+    #[test]
+    fn subscriptions_stored_before_only_new_existed_list_everything_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("digests.sqlite");
+        let legacy = rusqlite::Connection::open(&path).unwrap();
+        for sql in &super::super::MIGRATIONS[..23] {
+            legacy.execute_batch(sql).unwrap();
+        }
+        legacy
+            .execute_batch(
+                "INSERT INTO attention_subscriptions (id, user_id, name, cadence, time, scope,
+                 projects, kinds, enabled, version, created_at, updated_at, reminder_days,
+                 destination)
+                 VALUES ('s', 'ann', 'Daily', 'daily', '08:00', 'all', '[]', '[\"people\"]', 1, 2,
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 3, 'ntfy');",
+            )
+            .unwrap();
+        legacy.pragma_update(None, "user_version", 23).unwrap();
+        drop(legacy);
+
+        let db = Db::open(&path).unwrap();
+        let sub = db.get_attention_subscription("s").unwrap().unwrap();
+        assert!(!sub.only_new);
+        assert_eq!((sub.version, sub.reminder_days), (2, Some(3)));
+        assert_eq!(sub.destination, DigestDestination::Ntfy);
+    }
+
+    #[test]
+    fn a_baseline_is_recorded_with_its_change_and_keeps_earlier_deliveries() {
+        let db = Db::open_in_memory().unwrap();
+        let now = artidezi_contract::time::Timestamp::now();
+        let settings = SubscriptionSettings {
+            name: "New".into(),
+            destination: DigestDestination::Email,
+            cadence: DigestCadence::Daily,
+            time: "08:00".into(),
+            weekday: None,
+            scope: SubscriptionScope::All,
+            projects: vec![],
+            kinds: vec![AttentionKind::People],
+            reminder_days: None,
+            only_new: true,
+        };
+        let item = |subject: &str, revision| DeliveredItem {
+            subject: subject.into(),
+            episode: 1,
+            revision,
+        };
+        let id = db
+            .create_attention_subscription("ann", &settings, (None, None), 20, &[item("a", 1)], now)
+            .unwrap()
+            .unwrap();
+        let sub = db.get_attention_subscription(&id).unwrap().unwrap();
+        assert!(sub.only_new);
+        // A refused change records nothing.
+        let baseline = [item("a", 3), item("b", 2)];
+        assert!(
+            !db.update_attention_subscription(
+                "ann",
+                &id,
+                7,
+                &settings,
+                (None, None),
+                &baseline,
+                now
+            )
+            .unwrap()
+        );
+        assert_eq!(db.attention_deliveries(&id).unwrap(), [item("a", 1)]);
+        assert!(
+            db.update_attention_subscription(
+                "ann",
+                &id,
+                1,
+                &settings,
+                (None, None),
+                &baseline,
+                now
+            )
+            .unwrap()
+        );
+        let mut recorded = db.attention_deliveries(&id).unwrap();
+        recorded.sort_by(|x, y| x.subject.cmp(&y.subject));
+        // `a` keeps the revision it was delivered at, so its change still counts.
+        assert_eq!(recorded, [item("a", 1), item("b", 2)]);
     }
 }
