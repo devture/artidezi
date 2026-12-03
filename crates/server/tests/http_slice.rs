@@ -5246,8 +5246,32 @@ async fn improvement_offers_are_authorized_limited_and_need_an_offering_job() {
     };
     assert_eq!(post(b"{}", "wrong"), 403);
     assert_eq!(post(b"{}", "worker-2-secret"), 403);
-    let big = vec![b' '; artidezi_contract::improvements::IMPROVEMENTS_MAX_BYTES as usize + 1];
-    assert_eq!(post(&big, "worker-secret"), 413);
+    // An oversized document is refused on its announced length, before the server reads it. A
+    // client still writing the body may see the connection close first, so the request announces
+    // the length and sends no body: the refusal is read before anything else is written.
+    let oversized = {
+        use std::io::{BufRead, Write};
+        let address = w.base_url.trim_start_matches("http://");
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /worker/v1/attempts/{}/improvements HTTP/1.1\r\nHost: {address}\r\n\
+             Authorization: Bearer worker-secret\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n",
+            attempt.id,
+            artidezi_contract::improvements::IMPROVEMENTS_MAX_BYTES + 1
+        )
+        .unwrap();
+        let mut status = String::new();
+        std::io::BufReader::new(stream)
+            .read_line(&mut status)
+            .unwrap();
+        status
+    };
+    assert!(oversized.starts_with("HTTP/1.1 413 "), "{oversized}");
+    // A body at the limit is read in full, and refused for another reason.
+    let limit = vec![b' '; artidezi_contract::improvements::IMPROVEMENTS_MAX_BYTES as usize];
+    assert_eq!(post(&limit, "worker-secret"), 409);
     // A manual task's job offers no improvements.
     assert_eq!(post(FINDINGS.as_bytes(), "worker-secret"), 409);
     let o = w.state.orchestrator.lock().unwrap();
