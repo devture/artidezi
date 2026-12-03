@@ -536,3 +536,47 @@ async fn the_improvements_page_shows_25_issues_per_page() {
     assert!(second.contains("Finding number 01"));
     assert!(second.contains(r#"rel="prev""#));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_fix_with_an_accepted_result_offers_retry_publication() {
+    let (w, task) = assessed(PullRequestMode::Publish, TWO_FINDINGS).await;
+    let issue = rows(&w, &task)[0].clone();
+    let fix = admit_fix(&w, &issue);
+    {
+        let mut o = w.state.orchestrator.lock().unwrap();
+        // The fix's accepted "no longer applies" result, as validation leaves it; its artifacts
+        // do not matter to the form.
+        let mut accepted = o.db.latest_attempt(&fix.id).unwrap().unwrap();
+        accepted.id = "att_fix_accepted".into();
+        accepted.number = 2;
+        accepted.state = AttemptState::Valid;
+        o.db.insert_attempt(&accepted).unwrap();
+        rusqlite::Connection::open(w.root.join("data/artidezi.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE attempts SET outcome = 'approve_untouched' WHERE id = ?1",
+                [&accepted.id],
+            )
+            .unwrap();
+        o.db.set_task_state(&fix.id, TaskState::NeedsHuman, "orchestrator")
+            .unwrap();
+    }
+    let cookie = login_browser(&w.base_url);
+    let (status, _, detail) = browser_request(
+        &w.base_url,
+        &format!("/tasks/{}", fix.number),
+        Some(&cookie),
+        None,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(
+        detail.contains(&format!(
+            "action=\"/tasks/{}/retry-publication\"",
+            fix.number
+        )),
+        "a held fix's accepted result resumes without another worker run"
+    );
+    // A person can still ask the worker for a revision instead.
+    assert!(detail.contains("Request revision"));
+}

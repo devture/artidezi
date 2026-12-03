@@ -584,7 +584,10 @@ per finding with the issue link and title and its state (Would open, Waiting, Op
 covered, Skipped as duplicate, Dropped as superseded, Refused, Failed), the fix PR and its state, or
 why the fix waits. A task offered the feature that found nothing says "None found (level: …)"; one
 whose findings were rejected or not offered says why. Fix tasks link both ways ("Fixes #12 · found
-in Task #31"), and the task list shows their origin as **Improvement**.
+in Task #31"), and the task list shows their origin as **Improvement**. A held fix task whose
+accepted result is a proposal or "no longer applies" offers **Retry publication** beside revision
+requests, as incoming changes do; it delivers the same result through the gates above without
+another worker run.
 
 **Improvements page.** A new navigation entry, styled like Incoming changes: project filter, search,
 **Open** and **Closed** tabs, 25 rows per page. Each row is one issue ArtiDezi opened: repository and

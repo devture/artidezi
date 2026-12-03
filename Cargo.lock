@@ -241,6 +241,7 @@ dependencies = [
  "hex",
  "jiff",
  "pulldown-cmark",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

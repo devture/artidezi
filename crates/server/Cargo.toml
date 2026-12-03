@@ -36,6 +36,7 @@ git2.workspace = true
 ureq = { version = "3.5", features = ["json"] }
 artidezi-harness.workspace = true
 artidezi-worker.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [lints]
