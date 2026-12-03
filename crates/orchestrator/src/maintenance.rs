@@ -81,11 +81,6 @@ impl Orchestrator {
         let holds = self.process_holds(now)?;
         report.reconciled.extend(holds.moved);
         report.errors.extend(holds.errors);
-        // Its own delivery: it never changes a task, so nothing else in the pass depends on it.
-        match self.report_improvement_issues_at(now) {
-            Ok(errors) => report.errors.extend(errors),
-            Err(error) => report.errors.push(format!("improvement issues: {error}")),
-        }
         // Indexed queue, independent of task state. Do this before reconciliation so a new inline
         // failure cannot be retried again in the same pass (including ticks with an injected time).
         for mr in self.db.due_branch_cleanups(now, 16)? {
@@ -141,6 +136,12 @@ impl Orchestrator {
         report.discovered.extend(follow_up.queued);
         report.errors.extend(discovery.errors);
         report.errors.extend(follow_up.errors);
+        // Its own delivery, after every step that delivers verdicts: it never changes a task, its
+        // requests have a backoff of their own, and a time budget bounds it.
+        match self.report_improvement_issues_at(now) {
+            Ok(errors) => report.errors.extend(errors),
+            Err(error) => report.errors.push(format!("improvement issues: {error}")),
+        }
         Ok(report)
     }
 

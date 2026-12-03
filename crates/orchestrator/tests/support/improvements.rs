@@ -53,18 +53,23 @@ fn enable(w: &mut World, mode: PullRequestMode) {
 
 /// Opens an update and returns its assessment task.
 fn assess(w: &mut World) -> Task {
+    assess_branch(w, "renovate/update")
+}
+
+/// Opens an update from `branch` and returns its assessment task.
+fn assess_branch(w: &mut World, branch: &str) -> Task {
     let repo = w.forge.ensure_repository("org/role").unwrap();
     let main = repo.refname_to_id("refs/heads/main").unwrap();
     let update = seed(
         &repo,
         Some(main),
         "defaults.yml",
-        "version: 2.0.0\n",
+        &format!("version: 2.0.0 # {branch}\n"),
         "Update",
     );
     repo.reference("refs/heads/main", main, true, "restore target")
         .unwrap();
-    repo.reference("refs/heads/renovate/update", update, true, "update")
+    repo.reference(&format!("refs/heads/{branch}"), update, true, "update")
         .unwrap();
     w.forge
         .open_merge_request_as(
@@ -73,7 +78,7 @@ fn assess(w: &mut World) -> Task {
             &NewMergeRequest {
                 title: "Update dependency".into(),
                 body: "An upstream update".into(),
-                source_branch: "renovate/update".into(),
+                source_branch: branch.into(),
                 target_branch: "main".into(),
                 draft: false,
             },
@@ -967,4 +972,104 @@ fn covered_findings_comment_new_evidence_only_on_artidezis_issues() {
     )));
     assert_eq!(events_of(&w, &task, "improvement.comment_planned").len(), 1);
     assert_eq!(events_of(&w, &task, "improvement.comment_posted").len(), 1);
+}
+
+/// An assessment that delivered its verdict, with findings waiting to be reported, and a second
+/// one whose verdict waits for a delivery retry.
+fn delivered_and_waiting(w: &mut World) -> (Task, Task) {
+    let delivered = assess(w);
+    let script = agent(w, "approve_untouched", Some(FINDINGS));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    assert_eq!(
+        w.orchestrator.db.get_task(&delivered.id).unwrap().state,
+        TaskState::Done
+    );
+    let waiting = assess_branch(w, "renovate/other");
+    w.forge.fail_next_reviews("org/role");
+    let script = w.script(
+        "nothing.sh",
+        "cat > \"$ARTIDEZI_RESULT_PATH\" <<'JSON'\n\
+         {\"schema_version\":1,\"outcome\":\"approve_untouched\",\"summary\":\"Assessed.\",\"repositories\":[{\"id\":\"role\",\"changed\":false}]}\n\
+         JSON\n\
+         echo '{\"schema_version\": 1, \"improvements\": []}' > \"$ARTIDEZI_IMPROVEMENTS_PATH\"\n",
+    );
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    assert_eq!(
+        w.orchestrator.db.get_task(&waiting.id).unwrap().state,
+        TaskState::WaitingToRetry
+    );
+    (delivered, waiting)
+}
+
+#[test]
+fn a_rate_limited_issue_forge_never_holds_up_a_verdict() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let (delivered, waiting) = delivered_and_waiting(&mut w);
+    // The first issue request is rate limited, which on GitHub sets a backoff.
+    let until = Timestamp::from_unix_seconds(
+        (Timestamp::now() + SignedDuration::from_hours(2)).unix_seconds(),
+    )
+    .unwrap();
+    w.forge.rate_limit_next_issue_request(until);
+    w.orchestrator.tick().unwrap();
+    let rows = rows(&w, &delivered);
+    assert!(
+        rows.iter()
+            .all(|r| r.state == ImprovementIssueState::Pending
+                && r.next_attempt_at.is_some_and(|at| at >= until))
+    );
+    // Only the issue lane waits: its backoff is stored apart from the forge's.
+    assert_eq!(w.orchestrator.db.forge_retry_after("fake").unwrap(), None);
+    assert_eq!(
+        w.orchestrator
+            .db
+            .forge_retry_after(&artidezi_orchestrator::issue_backoff_key("fake"))
+            .unwrap(),
+        Some(until)
+    );
+    // The waiting verdict is delivered on its retry, while the issues still wait.
+    let requests = w.forge.issue_requests();
+    let report = w.orchestrator.tick_at(later(60)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        w.orchestrator.db.get_task(&waiting.id).unwrap().state,
+        TaskState::Done
+    );
+    assert!(!events_of(&w, &waiting, "assessment.published").is_empty());
+    assert_eq!(w.forge.issue_requests(), requests);
+    assert!(
+        states(&w, &delivered)
+            .iter()
+            .all(|state| *state == ImprovementIssueState::Pending)
+    );
+}
+
+#[test]
+fn a_slow_issue_forge_reports_within_its_budget_and_after_deliveries() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let (delivered, waiting) = delivered_and_waiting(&mut w);
+    w.forge
+        .delay_issue_requests(std::time::Duration::from_millis(20));
+    w.orchestrator.improvement_reporting_budget = std::time::Duration::from_millis(1);
+    // One row per pass: the budget is used up by the first.
+    w.orchestrator.tick().unwrap();
+    assert_eq!(
+        states(&w, &delivered),
+        vec![ImprovementIssueState::Open, ImprovementIssueState::Pending]
+    );
+    // The waiting verdict is delivered first in the next pass; reporting goes on after it.
+    let report = w.orchestrator.tick_at(later(60)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        w.orchestrator.db.get_task(&waiting.id).unwrap().state,
+        TaskState::Done
+    );
+    let published = events_of(&w, &waiting, "assessment.published")[0].id;
+    let opened = events_of(&w, &delivered, "improvement.issue_opened");
+    assert_eq!(opened.len(), 2);
+    assert!(opened[1].id > published);
 }

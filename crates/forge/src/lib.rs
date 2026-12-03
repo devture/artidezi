@@ -635,6 +635,11 @@ pub trait ForgeAdapter: Send + Sync {
     fn retry_after(&self) -> Option<Timestamp> {
         None
     }
+    /// Server-advised backoff of improvement issue requests, kept apart from [`Self::retry_after`]
+    /// so that issue work never holds up pull request work.
+    fn issue_retry_after(&self) -> Option<Timestamp> {
+        None
+    }
     /// URL the orchestrator's git cache fetches from and pushes to.
     fn clone_url(&self, remote: &str) -> String;
     /// Short-lived credentials for git over HTTPS, if the forge needs them.

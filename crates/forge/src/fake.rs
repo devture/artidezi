@@ -62,6 +62,12 @@ struct State {
     inaccessible_issues: BTreeSet<(String, u64)>,
     fail_next_issue_write: BTreeSet<String>,
     lose_next_issue_response: BTreeSet<String>,
+    /// Rate limits the next issue request until then, as GitHub does on its issue lane.
+    rate_limit_next_issue_request: Option<Timestamp>,
+    issue_backoff: Option<Timestamp>,
+    /// How long every issue request takes.
+    issue_delay: std::time::Duration,
+    issue_requests: u64,
 }
 
 /// Clones share the same in-memory state, so a test can keep a handle after boxing one for the
@@ -363,10 +369,51 @@ impl FakeForge {
             .insert(remote.to_owned());
     }
 
+    /// Rate limits the next issue request until `until`. Later issue requests wait for it, as
+    /// on GitHub; requests for pull requests are not affected.
+    pub fn rate_limit_next_issue_request(&self, until: Timestamp) {
+        self.state.lock().unwrap().rate_limit_next_issue_request = Some(until);
+    }
+
+    /// Makes every issue request take this long.
+    pub fn delay_issue_requests(&self, delay: std::time::Duration) {
+        self.state.lock().unwrap().issue_delay = delay;
+    }
+
+    /// Issue requests sent, reads and writes, that reached the forge.
+    pub fn issue_requests(&self) -> u64 {
+        self.state.lock().unwrap().issue_requests
+    }
+
+    /// The delay, rate limit and backoff every issue request goes through first.
+    fn issue_lane(&self) -> Result<()> {
+        let delay = self.state.lock().unwrap().issue_delay;
+        std::thread::sleep(delay);
+        let mut state = self.state.lock().unwrap();
+        if let Some(retry_at) = state.issue_backoff
+            && retry_at > Timestamp::now()
+        {
+            return Err(ForgeError::RetryAfter {
+                retry_at,
+                cause: crate::RetryCause::Backoff,
+            });
+        }
+        state.issue_requests += 1;
+        if let Some(retry_at) = state.rate_limit_next_issue_request.take() {
+            state.issue_backoff = Some(retry_at);
+            return Err(ForgeError::RetryAfter {
+                retry_at,
+                cause: crate::RetryCause::RateLimit,
+            });
+        }
+        Ok(())
+    }
+
     /// Checks authority and injected failures before an issue write.
     fn issue_write(&self, remote: &str) -> Result<std::sync::MutexGuard<'_, State>> {
+        self.state.lock().unwrap().issue_writes.require(remote)?;
+        self.issue_lane()?;
         let mut state = self.state.lock().unwrap();
-        state.issue_writes.require(remote)?;
         if state.fail_next_issue_write.remove(remote) {
             return Err(ForgeError::Temporary("fake issue write outage".into()));
         }
@@ -535,7 +582,11 @@ impl ForgeAdapter for FakeForge {
     fn issue_writes_allowed_for(&self, remote: &str) -> bool {
         self.state.lock().unwrap().issue_writes.permits(remote)
     }
+    fn issue_retry_after(&self) -> Option<Timestamp> {
+        self.state.lock().unwrap().issue_backoff
+    }
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
+        self.issue_lane()?;
         let state = self.observe(remote)?;
         let issues: Vec<Issue> = state
             .issues
@@ -553,6 +604,7 @@ impl ForgeAdapter for FakeForge {
         Ok(issues)
     }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
+        self.issue_lane()?;
         let state = self.observe(remote)?;
         let key = (remote.to_owned(), number);
         if state.inaccessible_issues.contains(&key) {
@@ -574,6 +626,7 @@ impl ForgeAdapter for FakeForge {
         marker: &str,
         since: Timestamp,
     ) -> Result<Vec<Issue>> {
+        self.issue_lane()?;
         let state = self.observe(remote)?;
         Ok(state
             .issues
@@ -593,6 +646,7 @@ impl ForgeAdapter for FakeForge {
         number: u64,
         since: Option<Timestamp>,
     ) -> Result<Vec<IssueComment>> {
+        self.issue_lane()?;
         let state = self.observe(remote)?;
         if !state.issues.contains_key(&(remote.to_owned(), number)) {
             return Err(ForgeError::NotFound {

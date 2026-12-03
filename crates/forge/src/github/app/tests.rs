@@ -1199,6 +1199,74 @@ fn issue_writes_use_their_own_token_only_where_granted() {
 }
 
 #[test]
+fn issue_rate_limits_never_hold_up_pull_request_requests() {
+    let fixture = fixture();
+    fixture.state.lock().unwrap().issue_write_permission = true;
+    let forge = fixture
+        .forge()
+        .with_issue_writes(["org/app".to_owned()].into_iter().collect())
+        .unwrap();
+    let retry = (Timestamp::now() + SignedDuration::from_mins(10)).unix_seconds();
+    let mut reply = Reply::new(
+        403,
+        json!({"message": "You have exceeded a secondary rate limit"}),
+    );
+    reply
+        .headers
+        .insert("x-ratelimit-reset".into(), retry.to_string());
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .overrides
+        .insert("/repos/org/app/issues".into(), reply);
+    assert!(matches!(
+        forge.create_issue("org/app", &new_issue(1)),
+        Err(ForgeError::RetryAfter {
+            cause: RetryCause::RateLimit,
+            ..
+        })
+    ));
+    // Only the issue lane waits; pull request work goes on.
+    assert!(forge.issue_retry_after().unwrap().unix_seconds() >= retry);
+    assert_eq!(forge.retry_after(), None);
+    forge.get_merge_request("org/app", 33).unwrap();
+    let count = fixture.state.lock().unwrap().requests.len();
+    assert!(matches!(
+        forge.list_open_issues_with_label("org/app", "artidezi-improvement"),
+        Err(ForgeError::RetryAfter {
+            cause: RetryCause::Backoff,
+            ..
+        })
+    ));
+    assert_eq!(fixture.state.lock().unwrap().requests.len(), count);
+
+    // The issue lane still waits for the pull request lane's backoff, without taking it over.
+    let fixture = self::fixture();
+    let forge = fixture.forge();
+    let mut reply = Reply::new(429, json!({}));
+    reply.headers.insert("retry-after".into(), "600".into());
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .overrides
+        .insert("/repos/org/app/pulls/33".into(), reply);
+    assert!(forge.get_merge_request("org/app", 33).is_err());
+    assert!(forge.retry_after().is_some());
+    let count = fixture.state.lock().unwrap().requests.len();
+    assert!(matches!(
+        forge.list_open_issues_with_label("org/app", "artidezi-improvement"),
+        Err(ForgeError::RetryAfter {
+            cause: RetryCause::Backoff,
+            ..
+        })
+    ));
+    assert_eq!(fixture.state.lock().unwrap().requests.len(), count);
+    assert_eq!(forge.issue_retry_after(), None);
+}
+
+#[test]
 fn issue_writes_refuse_issues_artidezi_did_not_open_and_dropped_labels() {
     let fixture = fixture();
     {

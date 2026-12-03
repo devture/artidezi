@@ -108,6 +108,9 @@ pub struct Orchestrator {
     last_artifact_cleanup: Timestamp,
     snapshot_path: PathBuf,
     last_snapshot: Option<Timestamp>,
+    /// How long one maintenance pass may spend reporting improvement issues. It starts no row
+    /// after this, so a slow issue forge cannot hold up the next pass's deliveries for long.
+    pub improvement_reporting_budget: std::time::Duration,
 }
 
 impl Orchestrator {
@@ -163,6 +166,7 @@ impl Orchestrator {
             last_artifact_cleanup: Timestamp::now(),
             snapshot_path: data_dir.join(SNAPSHOT_PATH),
             last_snapshot: None,
+            improvement_reporting_budget: improvement_issues::REPORTING_BUDGET,
         };
         orchestrator.adopt_untyped_holds()?;
         // A crash can occur after accepting an upload but before finishing remote publication.
@@ -212,10 +216,31 @@ impl Orchestrator {
             .ok_or_else(|| OrchestratorError::Invalid(format!("unknown forge {name}")))
     }
 
+    /// The forge's adapter for improvement issue requests. They wait for the forge's backoff
+    /// and for their own, which only their requests set (see [`issue_backoff_key`]), so that
+    /// issue work never holds up pull request work.
+    pub(crate) fn issue_forge(&self, name: &str) -> Result<&dyn ForgeAdapter> {
+        for key in [name.to_owned(), issue_backoff_key(name)] {
+            if let Some(retry_at) = self.db.forge_retry_after(&key)?
+                && retry_at > Timestamp::now()
+            {
+                return Err(artidezi_forge::ForgeError::RetryAfter {
+                    retry_at,
+                    cause: artidezi_forge::RetryCause::Backoff,
+                }
+                .into());
+            }
+        }
+        self.forge_adapter(name)
+    }
+
     pub(crate) fn persist_forge_backoffs(&self) -> Result<()> {
         for (name, adapter) in &self.forges {
             if let Some(retry_at) = adapter.retry_after() {
                 self.db.defer_forge(name, retry_at)?;
+            }
+            if let Some(retry_at) = adapter.issue_retry_after() {
+                self.db.defer_forge(&issue_backoff_key(name), retry_at)?;
             }
         }
         Ok(())
@@ -225,6 +250,12 @@ impl Orchestrator {
     pub fn cache(&self, forge: &str, remote: &str) -> Result<artidezi_git::cache::BareCache> {
         open_cache(&self.caches_root, forge, remote)
     }
+}
+
+/// Where the backoff of a forge's improvement issue requests is stored, beside the forge's own.
+/// Forge names are plain names, so no forge is called this.
+pub fn issue_backoff_key(forge: &str) -> String {
+    format!("{forge}#issues")
 }
 
 pub(crate) fn open_cache(

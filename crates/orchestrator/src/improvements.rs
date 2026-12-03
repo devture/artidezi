@@ -164,7 +164,7 @@ impl Orchestrator {
                 })
                 .unwrap_or_default();
             let mut issues = self
-                .forge(&repository.forge)
+                .issue_forge(&repository.forge)
                 .and_then(|forge| {
                     Ok(forge
                         .list_open_issues_with_label(&repository.remote, &improvements.label)?)

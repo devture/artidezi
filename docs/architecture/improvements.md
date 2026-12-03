@@ -182,6 +182,15 @@ These rows are processed by their own
 maintenance step, not by the task's delivery: they never change the task's state, gates or holds,
 and the task completes, waits or is held exactly as without the feature.
 
+The step runs last in each maintenance pass, after holds, delivery retries, CI resumptions,
+reconciliation and discovery, so a slow issue forge never delays a verdict in the same pass. It is
+bounded: at most 8 rows per pass, and no row starts once the pass spent 20 seconds on reporting;
+the rest waits for the next pass, oldest first. Issue requests also have a backoff of their own. On
+GitHub they use a separate HTTP lane: a rate limit or refusal of an issue request sets only that
+lane's backoff, stored beside the forge's own (as `<forge>#issues`), and the requests for pull
+requests and verdicts never wait for it. Issue requests do wait for the forge's own backoff, so
+they never spend a rate limit that a delivery waits for. Forgejo and Gitea keep no backoff.
+
 A pending row becomes due once its assessment delivered its verdict: `assessment.published`,
 `source.merge_accepted` or `source.merge_observed` of the row's attempt, or a recorded receipt for
 every adaptation proposal that attempt planned. It needs neither an open source nor an unchanged head after that point: the debt was

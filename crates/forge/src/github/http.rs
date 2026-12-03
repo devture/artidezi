@@ -25,6 +25,8 @@ pub(super) struct Http {
     agent: ureq::Agent,
     cache: Mutex<BTreeMap<String, Cached>>,
     backoff: Mutex<Option<Timestamp>>,
+    /// The lane whose backoff this one honours without ever setting it.
+    shared: Option<std::sync::Arc<Http>>,
 }
 
 impl Http {
@@ -132,10 +134,23 @@ impl Http {
                 .into(),
             cache: Mutex::new(BTreeMap::new()),
             backoff: Mutex::new(None),
+            shared: None,
+        }
+    }
+
+    /// A lane with a backoff of its own, for work that must never hold up `shared`'s: its rate
+    /// limits and refusals set only its own backoff, while it still waits out `shared`'s.
+    pub fn lane(api: &str, shared: std::sync::Arc<Http>) -> Self {
+        Self {
+            shared: Some(shared),
+            ..Self::new(api)
         }
     }
 
     fn ready(&self) -> Result<()> {
+        if let Some(shared) = &self.shared {
+            shared.ready()?;
+        }
         if let Some(retry_at) = *self.backoff.lock().unwrap()
             && retry_at > Timestamp::now()
         {

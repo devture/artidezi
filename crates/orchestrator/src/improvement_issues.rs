@@ -24,8 +24,12 @@ use crate::improvements::MARKER_PREFIX;
 use crate::source_publish::{digest, evidence_details, inline_code, limited, markdown_prose};
 use crate::{Orchestrator, OrchestratorError, Result};
 
-/// Rows looked at per maintenance pass.
-const ISSUES_PER_PASS: u32 = 32;
+/// Rows reported per maintenance pass at most. Reporting runs last in the pass, under the
+/// controller's exclusive operation, so it is kept small: every row can take several requests.
+const ISSUES_PER_PASS: u32 = 8;
+/// The default wall-time budget of one pass's reporting; see
+/// [`Orchestrator::improvement_reporting_budget`].
+pub(crate) const REPORTING_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 /// Events that deliver an assessment's verdict, besides receipts for all its proposals.
 const DELIVERY_EVENTS: &[&str] = &[
     "assessment.published",
@@ -176,15 +180,22 @@ impl Orchestrator {
     /// One pass of the reporting step over pending rows whose time has come. Returns problems that
     /// leave a row for the next pass.
     pub fn report_improvement_issues_at(&mut self, now: Timestamp) -> Result<Vec<String>> {
+        let started = std::time::Instant::now();
         let mut errors = Vec::new();
         for row in self
             .db
             .reportable_improvement_issues(now, ISSUES_PER_PASS)?
         {
+            // The rest waits for the next pass, oldest first.
+            if started.elapsed() >= self.improvement_reporting_budget {
+                break;
+            }
             if let Err(error) = self.report_improvement_issue(&row, now) {
                 errors.push(format!("improvement {}: {error}", row.finding_id));
             }
         }
+        // Only issue requests ran here, so this records only their own backoff.
+        self.persist_forge_backoffs()?;
         Ok(errors)
     }
 
@@ -440,7 +451,7 @@ impl Orchestrator {
             // An earlier request may have opened the issue and lost the response.
             let title = plan.payload["title"].as_str().unwrap_or_default();
             let marked: Vec<_> = self
-                .forge(&row.forge)?
+                .issue_forge(&row.forge)?
                 .find_own_issues_with_marker(&row.remote, &marker, plan.at)?
                 .into_iter()
                 .filter(|issue| issue.body.contains(&marker))
@@ -464,7 +475,7 @@ impl Orchestrator {
         }
         let title = issue_title(finding);
         if let Some(duplicate) = self
-            .forge(&row.forge)?
+            .issue_forge(&row.forge)?
             .list_open_issues_with_label(&row.remote, &label)?
             .into_iter()
             .find(|issue| issue.title == title)
@@ -504,7 +515,7 @@ impl Orchestrator {
                 }),
             )?;
         }
-        let issue = self.forge(&row.forge)?.create_issue(
+        let issue = self.issue_forge(&row.forge)?.create_issue(
             &row.remote,
             &NewIssue {
                 title: plan
@@ -542,7 +553,7 @@ impl Orchestrator {
         };
         let plan = self.improvement_plan(row, COMMENT_PLANNED)?;
         if let Some(plan) = &plan {
-            let comments = self.forge(&row.forge)?.list_issue_comments(
+            let comments = self.issue_forge(&row.forge)?.list_issue_comments(
                 &row.remote,
                 finding.issue,
                 Some(plan.at),
@@ -589,7 +600,7 @@ impl Orchestrator {
             )?;
         }
         let comment =
-            self.forge(&row.forge)?
+            self.issue_forge(&row.forge)?
                 .comment_on_issue(&row.remote, finding.issue, &body)?;
         Ok(posted(&comment))
     }

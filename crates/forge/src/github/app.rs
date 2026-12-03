@@ -107,6 +107,9 @@ pub struct GithubForge {
     issue_repositories: IssueWriteRepositories,
     issue_write_tokens: Mutex<BTreeMap<String, Token>>,
     http: Arc<Http>,
+    /// Every request for improvement issues, so that their rate limits and refusals never set
+    /// the backoff that pull request work waits for. It still waits for that backoff.
+    issue_http: Arc<Http>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,6 +192,7 @@ impl GithubForge {
                 "GitHub App key must be an unencrypted RSA PEM file protected by filesystem permissions",
             ));
         }
+        let http = Arc::new(Http::new(api));
         let key = PKey::private_key_from_pem(pem.as_bytes())
             .map_err(|_| invalid("GitHub App private key is not a valid RSA PEM"))?;
         if key.id() != Id::RSA || key.bits() < 2048 {
@@ -212,7 +216,8 @@ impl GithubForge {
             workflow_write_tokens: Mutex::new(BTreeMap::new()),
             issue_repositories: IssueWriteRepositories::default(),
             issue_write_tokens: Mutex::new(BTreeMap::new()),
-            http: Arc::new(Http::new(api)),
+            issue_http: Arc::new(Http::lane(api, http.clone())),
+            http,
         })
     }
 
@@ -328,6 +333,16 @@ impl GithubForge {
     }
 
     fn scoped_token(&self, remote: &str, scope: TokenScope) -> Result<String> {
+        let http = if scope == TokenScope::IssueWrite {
+            &self.issue_http
+        } else {
+            &self.http
+        };
+        self.scoped_token_on(remote, scope, http)
+    }
+
+    /// A token of `scope`, renewed through `http`'s lane.
+    fn scoped_token_on(&self, remote: &str, scope: TokenScope, http: &Http) -> Result<String> {
         self.remote(remote)?;
         if matches!(
             scope,
@@ -354,7 +369,7 @@ impl GithubForge {
         }
         // Recheck installation identity/permission changes whenever a repository token is renewed.
         let jwt = self.jwt()?;
-        let app: App = self.http.get("/app", Some(&jwt), false)?;
+        let app: App = http.get("/app", Some(&jwt), false)?;
         if app.client_id != self.identity.client_id
             || format!("{}[bot]", app.slug) != self.identity.bot_login
         {
@@ -362,7 +377,7 @@ impl GithubForge {
                 "GitHub App identity does not match client_id/bot_login",
             ));
         }
-        let installation: Installation = self.http.get(
+        let installation: Installation = http.get(
             &format!("/app/installations/{}", self.identity.installation_id),
             Some(&jwt),
             false,
@@ -441,7 +456,7 @@ impl GithubForge {
         // Even an installation covering all repositories only receives credentials for this
         // explicitly configured repository. Installation scope never enrolls projects implicitly.
         let (_, name) = remote.split_once('/').expect("validated remote");
-        let reply: TokenReply = self.http.installation_token(
+        let reply: TokenReply = http.installation_token(
             self.identity.installation_id,
             &jwt,
             &json!({"repositories": [name], "permissions": permissions}),
@@ -471,7 +486,7 @@ impl GithubForge {
                 "GitHub installation token returned unexpected repository/permission scope or expiration",
             ));
         }
-        self.http.clear_cache();
+        http.clear_cache();
         let value = reply.token;
         tokens.insert(
             remote,
@@ -493,9 +508,24 @@ impl GithubForge {
         scope: TokenScope,
         f: impl FnOnce(&GithubReader) -> Result<T>,
     ) -> Result<T> {
+        self.read_on(remote, scope, &self.http, f)
+    }
+
+    /// A read of improvement issues, on their own lane.
+    fn issue_read<T>(&self, remote: &str, f: impl FnOnce(&GithubReader) -> Result<T>) -> Result<T> {
+        self.read_on(remote, TokenScope::Observation, &self.issue_http, f)
+    }
+
+    fn read_on<T>(
+        &self,
+        remote: &str,
+        scope: TokenScope,
+        http: &Arc<Http>,
+        f: impl FnOnce(&GithubReader) -> Result<T>,
+    ) -> Result<T> {
         let reader = GithubReader {
-            token: Some(self.scoped_token(remote, scope)?),
-            http: self.http.clone(),
+            token: Some(self.scoped_token_on(remote, scope, http)?),
+            http: http.clone(),
             conditional: true,
         };
         let result = (|| {
@@ -516,7 +546,7 @@ impl GithubForge {
                 .lock()
                 .unwrap()
                 .remove(&remote.to_lowercase());
-            self.http.clear_cache();
+            http.clear_cache();
         }
         result
     }
@@ -551,13 +581,13 @@ impl GithubForge {
         expected: u16,
     ) -> Result<T> {
         let token = self.scoped_token(remote, TokenScope::IssueWrite)?;
-        let result = self.http.mutate(method, path, &token, body, expected);
+        let result = self.issue_http.mutate(method, path, &token, body, expected);
         if matches!(result, Err(ForgeError::AuthenticationRejected)) {
             self.issue_write_tokens
                 .lock()
                 .unwrap()
                 .remove(&remote.to_lowercase());
-            self.http.clear_cache();
+            self.issue_http.clear_cache();
         }
         result
     }
@@ -720,6 +750,9 @@ impl ForgeAdapter for GithubForge {
     }
     fn retry_after(&self) -> Option<Timestamp> {
         self.http.retry_after()
+    }
+    fn issue_retry_after(&self) -> Option<Timestamp> {
+        self.issue_http.retry_after()
     }
     fn clone_url(&self, remote: &str) -> String {
         format!("https://github.com/{remote}.git")
@@ -1274,7 +1307,7 @@ impl ForgeAdapter for GithubForge {
             "/repos/{remote}/issues?state=open&labels={}&sort=created&direction=asc",
             crate::encode_component(label)
         );
-        self.read_as(remote, TokenScope::Observation, |reader| {
+        self.issue_read(remote, |reader| {
             Ok(self
                 .issue_pages(reader, &path)?
                 .into_iter()
@@ -1286,7 +1319,7 @@ impl ForgeAdapter for GithubForge {
         if number == 0 {
             return Err(invalid("issue number must be positive"));
         }
-        self.read_as(remote, TokenScope::Observation, |reader| {
+        self.issue_read(remote, |reader| {
             let not_found =
                 match reader.get::<IssueRecord>(&format!("/repos/{remote}/issues/{number}")) {
                     Ok(record) if record.number == number => {
@@ -1338,7 +1371,7 @@ impl ForgeAdapter for GithubForge {
             "/repos/{remote}/issues?state=all&since={}&sort=created&direction=asc",
             crate::query_time(since)
         );
-        self.read_as(remote, TokenScope::Observation, |reader| {
+        self.issue_read(remote, |reader| {
             Ok(self
                 .issue_pages(reader, &path)?
                 .into_iter()
@@ -1357,7 +1390,7 @@ impl ForgeAdapter for GithubForge {
         let query = since
             .map(|since| format!("since={}&", crate::query_time(since)))
             .unwrap_or_default();
-        self.read_as(remote, TokenScope::Observation, |reader| {
+        self.issue_read(remote, |reader| {
             let batch: Vec<IssueCommentRecord> = stable_pages(
                 reader,
                 |page| {
