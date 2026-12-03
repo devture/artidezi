@@ -8,8 +8,10 @@
 //!
 //! Once per discovery interval of each project, the pass decides for the assessments whose fix
 //! rows wait whether the assessed change's delivery has settled (read-only, since terminal tasks
-//! are not reconciled anywhere else). On every pass it closes the issues whose fix merged or no
-//! longer applies, each comment and close with a plan and a receipt.
+//! are not reconciled anywhere else), and reconciles every row whose issue is not known to be
+//! closed: one complete listing of the label's open issues per repository, then an individual read
+//! of each recorded issue missing from it. On every pass it closes the issues whose fix merged or
+//! no longer applies, each comment and close with a plan and a receipt.
 //!
 //! [`ImprovementReporter`]: crate::ImprovementReporter
 
@@ -59,6 +61,11 @@ impl Pass<'_> {
         for task_id in db.unsettled_fix_tasks()? {
             projects.insert(db.get_task(&task_id)?.project);
         }
+        projects.extend(
+            db.open_improvement_issues()?
+                .into_iter()
+                .map(|row| row.project),
+        );
         for project in projects {
             if self.deadline.passed() {
                 errors.push(OUT_OF_TIME.into());
@@ -68,6 +75,9 @@ impl Pass<'_> {
                 continue;
             }
             self.settle_delivery_gates(&project, now, errors)?;
+            if !self.deadline.passed() {
+                self.reconcile_issues(&project, now, errors)?;
+            }
             if self.deadline.passed() {
                 errors.push(OUT_OF_TIME.into());
                 return Ok(());
@@ -437,6 +447,112 @@ impl Pass<'_> {
             },
             now,
         )?;
+        Ok(())
+    }
+}
+
+impl Pass<'_> {
+    /// Reconciles the project's rows whose issue is not known to be closed, report-only and
+    /// declined ones included. A failed listing leaves its repository's rows for the next check;
+    /// an issue that is inaccessible keeps its row's state, noted on the row.
+    fn reconcile_issues(
+        &self,
+        project: &str,
+        now: Timestamp,
+        errors: &mut Vec<String>,
+    ) -> Result<()> {
+        let db = &self.state.db;
+        let Some(label) = self
+            .state
+            .config
+            .projects
+            .get(project)
+            .and_then(|project| project.improvements.as_ref())
+            .map(|improvements| improvements.label.clone())
+        else {
+            return Ok(());
+        };
+        let mut repositories: std::collections::BTreeMap<(String, String), Vec<ImprovementIssue>> =
+            Default::default();
+        for row in db.open_improvement_issues()? {
+            if row.project == project {
+                repositories
+                    .entry((row.forge.clone(), row.remote.to_lowercase()))
+                    .or_default()
+                    .push(row);
+            }
+        }
+        for ((forge, _), rows) in repositories {
+            if self.deadline.passed() {
+                return Ok(());
+            }
+            let remote = rows[0].remote.clone();
+            let bot_login = self
+                .state
+                .config
+                .forges
+                .get(&forge)
+                .map(|forge| forge.bot_login.clone())
+                .unwrap_or_default();
+            let listed: BTreeSet<u64> = match self
+                .client(&forge)
+                .and_then(|client| Ok(client.list_open_issues_with_label(&remote, &label)?))
+            {
+                Ok(issues) => issues.into_iter().map(|issue| issue.number).collect(),
+                Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                Err(error) => {
+                    errors.push(format!("issue listing of {remote}: {error}"));
+                    continue;
+                }
+            };
+            for row in rows {
+                if self.deadline.passed() {
+                    return Ok(());
+                }
+                // Maintenance may have changed the row since it was listed. A row with a queued
+                // close is the close's to finish, which counts any closure as its receipt.
+                let Some(row) = db.get_improvement_issue(&row.finding_id)?.filter(|row| {
+                    row.state == ImprovementIssueState::Open && row.close_comment.is_none()
+                }) else {
+                    continue;
+                };
+                let number = row.issue_number.unwrap_or_default();
+                if listed.contains(&number) {
+                    db.observe_improvement_issue(&row.finding_id, None, now)?;
+                    continue;
+                }
+                let lookup = self
+                    .client(&forge)
+                    .and_then(|client| Ok(client.get_issue(&remote, number)?))
+                    .and_then(|lookup| standing(&row, lookup, &label, &bot_login));
+                match lookup {
+                    Ok(IssueStanding::Current) => {
+                        db.observe_improvement_issue(&row.finding_id, None, now)?;
+                    }
+                    Ok(IssueStanding::Ended(change)) => {
+                        db.change_improvement_issue(
+                            &row.finding_id,
+                            ImprovementIssueState::Open,
+                            &change,
+                            now,
+                        )?;
+                    }
+                    Ok(IssueStanding::Foreign(reason)) => {
+                        db.observe_improvement_issue(&row.finding_id, Some(&reason), now)?;
+                    }
+                    Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                    Err(error) if self.deadline.passed() => {
+                        errors.push(format!("issue #{number} of {remote}: {error}"));
+                        return Ok(());
+                    }
+                    // Inaccessible, or the read failed: the row keeps its state until a later read.
+                    Err(error) => {
+                        let note = format!("the issue could not be read: {error}");
+                        db.observe_improvement_issue(&row.finding_id, Some(&note), now)?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

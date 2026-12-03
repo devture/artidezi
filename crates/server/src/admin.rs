@@ -242,6 +242,22 @@ pub async fn close_task(
     Ok(Json(task))
 }
 
+/// Starts a new fix task for an improvement issue in the next batch; see
+/// [`artidezi_orchestrator::Orchestrator::try_fix_again`].
+pub async fn try_fix_again(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(finding_id): Path<String>,
+    Json(request): Json<ActorRequest>,
+) -> Result<Json<artidezi_store::model::ImprovementIssue>, ApiError> {
+    require_admin(&state, &headers)?;
+    let row = with_orchestrator(&state, move |o| {
+        Ok(o.try_fix_again(&finding_id, &request.actor)?)
+    })
+    .await?;
+    Ok(Json(row))
+}
+
 #[derive(Debug, Serialize)]
 pub struct StateResponse {
     pub state: TaskState,

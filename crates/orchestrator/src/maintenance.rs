@@ -129,6 +129,7 @@ impl Orchestrator {
                 Err(e) => report.errors.push(format!("{}: {e}", task.id)),
             }
         }
+        report.errors.extend(self.retire_ended_fixes());
         report.errors.extend(self.observe_retired_fix_prs());
         // Fix tasks are queued like other work; they do not count against discovery's capacity.
         let (admitted, errors) = self.admit_fix_tasks_at(now);

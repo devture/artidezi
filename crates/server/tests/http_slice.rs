@@ -445,6 +445,16 @@ async fn worker_daemon_completes_a_task_over_http() {
     );
     assert_eq!(status, 409);
 
+    // Trying a fix again needs a row that qualifies.
+    let (status, body) = admin(
+        &base,
+        "POST",
+        "/admin/v1/improvements/imp_unknown/try-again",
+        Some(serde_json::json!({"actor": "slavi"})),
+        "admin-secret",
+    );
+    assert_eq!(status, 400, "{body}");
+
     // The list leaves out what only the task itself needs, and filters combine.
     assert_eq!(detail["task"]["instructions"], "Record a change.");
     let list = |query: &str| {

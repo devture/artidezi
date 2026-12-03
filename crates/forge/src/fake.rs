@@ -363,14 +363,32 @@ impl FakeForge {
             .collect()
     }
 
-    /// Moves a merge request's head, as someone pushing to its branch would.
-    pub fn push_to_merge_request(&self, remote: &str, number: u64, head: &CommitSha) {
-        let mut state = self.state.lock().unwrap();
-        let stored = state
-            .merge_requests
-            .get_mut(&(remote.to_owned(), number))
-            .expect("merge request");
-        stored.info.head_commit = head.clone();
+    /// Pushes a commit to a merge request's branch, as someone else would; returns the new head.
+    pub fn push_to_merge_request(&self, remote: &str, number: u64) -> CommitSha {
+        let branch = {
+            let state = self.state.lock().unwrap();
+            state.merge_requests[&(remote.to_owned(), number)]
+                .info
+                .source_branch
+                .clone()
+        };
+        let repo = self.open(remote).expect("repository");
+        let refname = format!("refs/heads/{branch}");
+        let parent = repo
+            .find_commit(repo.refname_to_id(&refname).expect("branch"))
+            .unwrap();
+        let sig = git2::Signature::now("someone", "someone@invalid").unwrap();
+        let id = repo
+            .commit(
+                Some(&refname),
+                &sig,
+                &sig,
+                "Someone else's change",
+                &parent.tree().unwrap(),
+                &[&parent],
+            )
+            .unwrap();
+        CommitSha(id.to_string())
     }
 
     /// Closes a merge request without merging it, as a person can.

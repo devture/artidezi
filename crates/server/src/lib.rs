@@ -311,6 +311,10 @@ pub fn router(state: SharedState) -> Router {
             "/admin/v1/tasks/{task_id}/reconcile",
             post(admin::reconcile_task),
         )
+        .route(
+            "/admin/v1/improvements/{finding_id}/try-again",
+            post(admin::try_fix_again),
+        )
         .route("/admin/v1/tick", post(admin::tick))
         .route(
             "/admin/v1/artifacts/cleanup",

@@ -15,8 +15,9 @@ issues and comments on covered ones
 settled-delivery gate ([`improvement_fixes.rs`](../../crates/orchestrator/src/improvement_fixes.rs)),
 admission of fix tasks in batches, their input and prompt (template version 18) and the
 publication of fix PRs ([`fix_tasks.rs`](../../crates/orchestrator/src/fix_tasks.rs)), their
-outcomes, and closing issues after a fix. Not yet: reconciliation of issue state, conflicts,
-attention items and the UI.
+outcomes, closing issues after a fix, reconciliation of issue state with the retirement of fixes
+whose issue ended, and **Try again** as an admin API operation. Not yet: conflicts, attention
+items and the UI.
 
 ## Goal
 
@@ -388,7 +389,9 @@ existing issues when the repository's issues are disabled or not readable to the
 counts as deleted only when an issue listing of the same repository succeeds; otherwise the read is
 inaccessible. Closed, unlabelled and deleted rows
 end as `closed`, `unlabelled` and `gone`; an inaccessible read keeps the last state and is retried on
-the next scan, shown on the row.
+the next scan, shown on the row. The reporting job does this reconciliation, at most once per
+discovery interval per project, together with the gate checks; a row whose issue close is queued is
+left to that close.
 
 When a row ends, its fix task (if not terminal) is retired: queued or leased attempts are cancelled
 with their leases revoked and a result arriving later is not published. Independently of any task
@@ -397,13 +400,21 @@ state, including a task a person closed, every open fix PR of the row is closed 
 `artidezi/` branch, recorded head) and its branch is cleaned up. The close has a plan
 (`fix.close_planned`) and receipt, so a restart repeats only an unfinished close. A PR that someone
 else changed is left open and recorded on the row as an ownership conflict (**Fix needs attention**),
-without reopening a terminal task; it keeps its slot until it is merged or closed.
+without reopening a terminal task; it keeps its slot until it is merged or closed. The conflict is
+recorded once per observed head (`fix.close_conflict` on the fix task, `improvement.fix_left_open`
+on the row). Retirement and these closes run in the controller's maintenance, which holds the
+publication credentials; the issue reads that end rows stay in the reporting job. For an unlabelled
+or deleted issue the comment says "Closed because #N no longer carries the label" or "… was
+deleted".
 
 A fix PR closed without merging, while its issue stays open, sets the row's `declined` flag, which
 is separate from the issue's state: no new fix task starts for it, and reconciliation continues. A fix task
 closed by a person, by contrast, leaves its PR open; the PR keeps its slot until it is merged or
 closed. The Improvements page offers **Try again** (a new fix task in the next batch);
-closing the issue resolves it.
+closing the issue resolves it. Until that page exists, `POST
+/admin/v1/improvements/{finding_id}/try-again` (body `{"actor": …}`) does the same. It applies to
+an open fix row that is not fixed, whose last fix task is terminal (or which is declined) and that
+has no open fix PR; it clears the `declined` flag and records `fix.retry_requested`.
 
 ## Visibility
 

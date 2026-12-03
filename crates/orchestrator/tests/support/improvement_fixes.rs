@@ -338,7 +338,7 @@ fn oversized_batches_start_only_when_no_slot_is_taken_and_later_batches_wait() {
         .unwrap()[0];
     w.forge.close_as_person("org/role", mr.number);
     pass(&mut w.orchestrator, later(40));
-    assert!(w.orchestrator.db.fix_slots_taken("roles").unwrap() <= 2);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
 }
 
 #[test]
@@ -661,4 +661,138 @@ fn the_pr_of_a_fix_task_a_person_closed_still_counts_when_merged() {
     pass(&mut w.orchestrator, later(40));
     assert!(!issue_open(&w, number));
     assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
+}
+
+#[test]
+fn a_closed_issue_retires_its_running_fix_and_closes_its_pr() {
+    let mut w = World::new();
+    let (task, fix, mr, number) = published_fix(&mut w);
+    w.orchestrator
+        .request_revision(&fix.id, "Check again", "operator")
+        .unwrap();
+    let running = w.orchestrator.db.latest_attempt(&fix.id).unwrap().unwrap();
+    w.forge.close_issue("org/role", number).unwrap();
+    // The reporter ends the row; the next maintenance retires the fix. The PR close's response
+    // is lost once; the next pass finds the PR closed under its plan.
+    pass(&mut w.orchestrator, later(20));
+    assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
+    w.forge.lose_next_close_response("org/role");
+    let report = pass(&mut w.orchestrator, later(30));
+    assert!(!report.errors.is_empty());
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::Closed
+    );
+    assert!(
+        w.orchestrator
+            .db
+            .get_attempt(&running.id)
+            .unwrap()
+            .state
+            .is_terminal()
+    );
+    let report = pass(&mut w.orchestrator, later(40));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        w.orchestrator.db.list_merge_requests(&fix.id).unwrap()[0].state,
+        MergeRequestState::Closed
+    );
+    assert_eq!(
+        w.forge.close_comments("org/role", mr.number),
+        vec![format!("Closed because #{number} was closed.")]
+    );
+    assert_eq!(events_of(&w, &fix, "fix.retired").len(), 1);
+    assert_eq!(events_of(&w, &fix, "fix.close_planned").len(), 1);
+    assert_eq!(events_of(&w, &fix, "merge_request.closed").len(), 1);
+    assert!(!rows(&w, &task)[0].declined);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 0);
+}
+
+#[test]
+fn a_fix_pr_someone_changed_stays_open_when_its_issue_ends() {
+    let mut w = World::new();
+    let (task, fix, mr, number) = published_fix(&mut w);
+    w.forge.push_to_merge_request("org/role", mr.number);
+    w.forge.close_issue("org/role", number).unwrap();
+    pass(&mut w.orchestrator, later(20));
+    pass(&mut w.orchestrator, later(30));
+    pass(&mut w.orchestrator, later(40));
+    assert_eq!(
+        w.forge
+            .get_merge_request("org/role", mr.number)
+            .unwrap()
+            .state,
+        RemoteState::Open
+    );
+    let row = rows(&w, &task)[0].clone();
+    assert!(
+        row.observation
+            .as_deref()
+            .is_some_and(|note| note.contains("changed since ArtiDezi published it")),
+        "{row:?}"
+    );
+    assert_eq!(events_of(&w, &fix, "fix.close_conflict").len(), 1);
+    assert_eq!(events_of(&w, &task, "improvement.fix_left_open").len(), 1);
+    // The PR keeps its slot until someone merges or closes it.
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
+}
+
+#[test]
+fn reconciliation_ends_rows_whose_issue_lost_its_label_or_was_deleted() {
+    let mut w = World::new();
+    let task = reported(&mut w, THREE_FINDINGS);
+    let numbers: Vec<u64> = rows(&w, &task)
+        .iter()
+        .map(|row| row.issue_number.unwrap())
+        .collect();
+    let mut unlabelled = w.forge.issue("org/role", numbers[0]).unwrap();
+    unlabelled.labels.clear();
+    w.forge.put_issue("org/role", unlabelled);
+    w.forge.delete_issue("org/role", numbers[1]);
+    // Out of the label's listing and unreadable: the row keeps its state, noted.
+    let mut hidden = w.forge.issue("org/role", numbers[2]).unwrap();
+    hidden.labels.clear();
+    w.forge.put_issue("org/role", hidden);
+    w.forge.deny_issue_reads("org/role", numbers[2]);
+    let report = pass(&mut w.orchestrator, later(10));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let rows = rows(&w, &task);
+    assert_eq!(rows[0].state, ImprovementIssueState::Unlabelled);
+    assert_eq!(rows[1].state, ImprovementIssueState::Gone);
+    assert_eq!(rows[2].state, ImprovementIssueState::Open);
+    assert!(
+        rows[2]
+            .observation
+            .as_deref()
+            .is_some_and(|note| note.contains("could not be read")),
+        "{:?}",
+        rows[2]
+    );
+    assert_eq!(
+        events_of(&w, &task, "improvement.issue_unlabelled").len(),
+        1
+    );
+    assert_eq!(events_of(&w, &task, "improvement.issue_gone").len(), 1);
+}
+
+#[test]
+fn a_declined_fix_can_be_tried_again_once_its_pr_is_closed() {
+    let mut w = World::new();
+    let (task, fix, mr, _) = published_fix(&mut w);
+    let finding = rows(&w, &task)[0].finding_id.clone();
+    // Not while the fix PR is open.
+    assert!(w.orchestrator.try_fix_again(&finding, "operator").is_err());
+    w.forge.close_as_person("org/role", mr.number);
+    pass(&mut w.orchestrator, later(20));
+    assert!(rows(&w, &task)[0].declined);
+    let row = w.orchestrator.try_fix_again(&finding, "operator").unwrap();
+    assert!(!row.declined && row.fix_task_id.is_none());
+    assert_eq!(events_of(&w, &task, "fix.retry_requested").len(), 1);
+    // Only once.
+    pass(&mut w.orchestrator, later(30));
+    let again = fix_tasks(&w, &task)[0].clone().unwrap();
+    assert_ne!(again.id, fix.id);
+    assert_eq!(again.kind, TaskKind::Improvement);
+    assert_eq!(again.state, TaskState::Working);
+    assert!(w.orchestrator.try_fix_again(&finding, "operator").is_err());
 }

@@ -935,3 +935,93 @@ impl Orchestrator {
         Ok(())
     }
 }
+
+impl Orchestrator {
+    /// Retires the fixes of rows whose issue ended: a fix task that is not terminal is retired,
+    /// and every open fix PR of the row is closed under the supersession ownership checks, whatever
+    /// its task's state. A PR someone else changed is left open, recorded on the row.
+    pub(crate) fn retire_ended_fixes(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let rows = match self.db.improvement_issues_with_fixes() {
+            Ok(rows) => rows,
+            Err(error) => return vec![format!("ended fixes: {error}")],
+        };
+        for row in rows.into_iter().filter(|row| row.state.issue_ended()) {
+            if let Err(error) = self.retire_ended_fix(&row) {
+                errors.push(format!("{}: {error}", row.finding_id));
+            }
+        }
+        errors
+    }
+
+    fn retire_ended_fix(&mut self, row: &ImprovementIssue) -> Result<()> {
+        let Some(task_id) = &row.fix_task_id else {
+            return Ok(());
+        };
+        let task = self.db.get_task(task_id)?;
+        let number = row.issue_number.unwrap_or_default();
+        let why = match row.state {
+            ImprovementIssueState::Unlabelled => format!("#{number} no longer carries the label"),
+            ImprovementIssueState::Gone => format!("#{number} was deleted"),
+            _ => format!("#{number} was closed"),
+        };
+        self.retire_fix_task(&task, &why)?;
+        let task = self.db.get_task(task_id)?;
+        let events = self.db.list_events(&task.id)?;
+        for mr in self.db.list_merge_requests(&task.id)? {
+            if mr.state != MergeRequestState::Open {
+                continue;
+            }
+            // A conflict is recorded once; the PR keeps its slot until it is merged or closed.
+            if events.iter().any(|event| {
+                event.kind == "fix.close_conflict"
+                    && event.payload["number"] == mr.number
+                    && event.payload["head"] == mr.head_commit.as_str()
+            }) {
+                continue;
+            }
+            if let FixClose::Conflict(reason) =
+                self.close_fix_pr(&task, None, &mr, &format!("Closed because {why}."))?
+            {
+                self.db.change_fix_row(
+                    &row.finding_id,
+                    Some(&task.id),
+                    &FixRowChange {
+                        observation: Some(reason.clone()),
+                        ..FixRowChange::event(
+                            "improvement.fix_left_open",
+                            serde_json::json!({"fix_task": task.id, "number": mr.number, "reason": reason}),
+                        )
+                    },
+                    Timestamp::now(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// **Try again**: queues a new fix task for an open row whose last fix ended without an open
+    /// fix PR, such as a declined fix or a fix task a person closed. It joins the next batch.
+    pub fn try_fix_again(&mut self, finding_id: &str, actor: &str) -> Result<ImprovementIssue> {
+        let row = self
+            .db
+            .get_improvement_issue(finding_id)?
+            .ok_or_else(|| invalid(format!("unknown finding {finding_id}")))?;
+        if row.kind != ImprovementIssueKind::Fix
+            || row.state != ImprovementIssueState::Open
+            || row.fixed
+        {
+            return Err(invalid(
+                "only open issues ArtiDezi fixes and has not fixed can be tried again",
+            ));
+        }
+        if !self.db.retry_fix(finding_id, actor, Timestamp::now())? {
+            return Err(invalid(
+                "a fix is still in progress or its PR is open; close it first",
+            ));
+        }
+        self.db
+            .get_improvement_issue(finding_id)?
+            .ok_or_else(|| invalid("the row is gone"))
+    }
+}
