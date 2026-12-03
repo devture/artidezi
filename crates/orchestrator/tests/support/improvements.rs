@@ -1262,3 +1262,76 @@ fn an_unreadable_forge_leaves_a_retired_tasks_findings_pending() {
         vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
     );
 }
+
+/// Commits a change to the role and reports a proposal with these findings.
+fn proposal_agent(w: &World, name: &str, findings: &str) -> PathBuf {
+    w.script(
+        name,
+        &format!(
+            "cd \"$ARTIDEZI_WORKSPACE/repos/role\"\n\
+             echo \"change by $ARTIDEZI_ATTEMPT_ID\" >> CHANGES.md\n\
+             git add CHANGES.md\n\
+             git commit -q -m \"Record change for $ARTIDEZI_ATTEMPT_ID\"\n\
+             head=$(git rev-parse HEAD)\n\
+             cat > \"$ARTIDEZI_RESULT_PATH\" <<JSON\n\
+             {{\"schema_version\":1,\"outcome\":\"proposal\",\"summary\":\"Adapted.\",\"repositories\":[{{\"id\":\"role\",\"changed\":true,\"head_commit\":\"$head\"}}]}}\n\
+             JSON\n\
+             cat > \"$ARTIDEZI_IMPROVEMENTS_PATH\" <<'JSON'\n{findings}\nJSON\n"
+        ),
+    )
+}
+
+#[test]
+fn a_revisions_findings_link_the_commits_it_assessed() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = assess(&mut w);
+    let empty = r#"{"schema_version": 1, "improvements": []}"#;
+    assert_eq!(
+        w.work(&proposal_agent(&w, "first.sh", empty)),
+        AttemptState::Valid
+    );
+    assert_eq!(
+        w.orchestrator.db.get_task(&task.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
+    let frozen = w.orchestrator.db.get_task(&task.id).unwrap().repositories;
+    // The playbook's target advances, and the revision assesses it there.
+    let playbook = w.forge.ensure_repository("org/playbook").unwrap();
+    let main = playbook.refname_to_id("refs/heads/main").unwrap();
+    let advanced = seed(&playbook, Some(main), "README.md", "Newer\n", "Advance").to_string();
+    w.orchestrator
+        .revise_proposal(&task.id, "Revise", "human")
+        .unwrap();
+    assert_eq!(
+        w.work(&proposal_agent(&w, "revision.sh", FINDINGS)),
+        AttemptState::Valid
+    );
+    let attempt = w.orchestrator.db.latest_attempt(&task.id).unwrap().unwrap();
+    let job = w.orchestrator.load_job(&attempt).unwrap();
+    let assessed = job
+        .repositories
+        .iter()
+        .find(|r| r.id.as_str() == "playbook")
+        .unwrap();
+    assert_eq!(assessed.base_commit.0, advanced);
+    // The task keeps the commits it was created with.
+    assert_ne!(
+        frozen
+            .iter()
+            .find(|r| r.repository_id == "playbook")
+            .unwrap()
+            .base_commit,
+        advanced
+    );
+    let report = w.orchestrator.tick().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let issue = &issues_titled(&w, "org/playbook", "Stop passing the legacy option")[0];
+    assert!(
+        issue.body.contains(&format!("As of `{}`", &advanced[..12])),
+        "{}",
+        issue.body
+    );
+    assert!(issue.body.contains(&format!("/{advanced}/README.md")));
+}

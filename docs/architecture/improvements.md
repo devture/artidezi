@@ -171,7 +171,9 @@ can carry a marker):
 - a first line naming the change it was found on and its assessed commit, and saying the change was
   not held back;
 - **What**, **Why it matters**, **Where** (each anchor in code style, linked to its line or file at
-  the assessed commit, under "as of `<commit>`"), **Suggested fix**;
+  the assessed commit, under "as of `<commit>`"), **Suggested fix**. The assessed commits come from
+  the attempt's immutable job, since a revision resolves fresh bases into its job without changing
+  the task;
 - the evidence in a collapsed `<details>` block, as in reviews;
 - "ArtiDezi will open a PR that fixes this issue once #N lands. Close the issue to skip it." (for
   report-only issues: "ArtiDezi does not change this repository.");

@@ -16,6 +16,7 @@ use artidezi_contract::improvements::{
     CoveredFinding, Finding, ImprovementsDocument, JobImprovements, NewFinding, TEXT_MAX_BYTES,
     TITLE_MAX_CHARS, decode_improvements,
 };
+use artidezi_contract::job::Job;
 use artidezi_contract::time::{SignedDuration, Timestamp};
 use artidezi_forge::{ForgeError, NewIssue, RetryCause};
 use artidezi_store::model::*;
@@ -364,16 +365,17 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// The finding of a row, from its accepted findings document.
+    /// The finding of a row, from its accepted findings document, with the job that found it.
     fn row_finding(
         &self,
         row: &ImprovementIssue,
         task: &Task,
-    ) -> Result<(Finding, JobImprovements, ResolvedProjectPolicy)> {
+    ) -> Result<(Finding, Job, JobImprovements, ResolvedProjectPolicy)> {
         let attempt = self.db.get_attempt(&row.attempt_id)?;
-        let section = self
-            .load_job(&attempt)?
+        let job = self.load_job(&attempt)?;
+        let section = job
             .improvements
+            .clone()
             .ok_or_else(|| invalid("the job did not offer improvements"))?;
         let artifact = self
             .db
@@ -389,27 +391,36 @@ impl Orchestrator {
             .ok_or_else(|| invalid("the finding is missing from its document"))?;
         let policy =
             serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
-        Ok((finding, section, policy))
+        Ok((finding, job, section, policy))
     }
 
+    /// The assessment behind a finding. Commits come from the attempt's immutable job, not the
+    /// task: a revision resolves fresh bases into its job without changing the task.
     fn found<'a>(
-        &self,
-        task: &Task,
         policy: &'a ResolvedProjectPolicy,
+        job: &Job,
         repository_id: &str,
     ) -> Result<Found<'a>> {
         let source = policy
             .source_pull_request
             .as_ref()
             .ok_or_else(|| invalid("the assessment has no source"))?;
+        let repository = job
+            .repositories
+            .iter()
+            .find(|r| r.id.as_str() == repository_id)
+            .ok_or_else(|| invalid("the repository has no assessed commit"))?;
+        // The source's repository was assessed at the change itself.
         let commit = if source.repository_id == repository_id {
-            source.input.commit.0.clone()
-        } else {
-            task.repositories
+            repository
+                .input_refs
                 .iter()
-                .find(|r| r.repository_id == repository_id)
-                .map(|r| r.base_commit.clone())
-                .ok_or_else(|| invalid("the repository has no assessed commit"))?
+                .find(|input| input.name == source.input.name)
+                .map_or(&source.input.commit, |input| &input.commit)
+                .0
+                .clone()
+        } else {
+            repository.base_commit.0.clone()
         };
         Ok(Found {
             source,
@@ -435,7 +446,7 @@ impl Orchestrator {
         task: &Task,
         row: &ImprovementIssue,
     ) -> Result<ImprovementIssueChange> {
-        let (finding, section, policy) = self.row_finding(row, task)?;
+        let (finding, job, section, policy) = self.row_finding(row, task)?;
         // Writes nothing, so it needs no authority.
         if let Finding::Covered(covered) = &finding {
             let own = section.snapshot.as_ref().is_some_and(|snapshot| {
@@ -472,7 +483,7 @@ impl Orchestrator {
                 serde_json::json!({"repository": row.repository_id, "reason": reason}),
             ));
         }
-        let found = self.found(task, &policy, &row.repository_id)?;
+        let found = Self::found(&policy, &job, &row.repository_id)?;
         match &finding {
             Finding::New(new) => self.open_improvement_issue(task, row, new, &found, &policy),
             Finding::Covered(covered) => self.comment_covered_issue(task, row, covered, &found),
