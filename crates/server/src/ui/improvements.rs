@@ -269,32 +269,35 @@ pub(in super::super) fn fix_line(view: &RowView) -> String {
         .join(r#"<span aria-hidden="true">·</span>"#)
 }
 
-/// The issue's reference and title, linked to the forge when known.
-fn heading(row: &PanelRow) -> String {
-    let issue = &row.view.row;
-    let title = issue
+/// A row's heading, as incoming changes show theirs: repository, issue number and title, the
+/// number and title linked to the forge when known.
+fn heading(row: &ImprovementIssue, link: Option<&str>) -> String {
+    let title = row
         .title
         .as_deref()
         .map(|title| e(&short(title, 220)))
-        .unwrap_or_else(|| match issue.covered_issue {
+        .unwrap_or_else(|| match row.covered_issue {
             Some(number) => format!("Already covered by #{number}"),
             None => "Untitled finding".into(),
         });
-    let number = issue.issue_number.or(issue.covered_issue);
-    match (number, &row.issue_link) {
+    let number = row.issue_number.or(row.covered_issue);
+    let reference = match (number, link) {
         (Some(number), Some(link)) => format!(
-            r#"<a class="forge-link" href="{}" target="_blank" rel="noopener noreferrer">{}<span>{} #{number}</span>{}</a> <span class="source-title">{title}</span>"#,
-            e(link),
-            icon("forge-issue"),
-            e(&issue.remote),
-            icon("external")
+            r#"<a class="source-number" href="{0}" target="_blank" rel="noopener noreferrer">#{number}</a> <span class="source-title-group">(<a class="source-title" href="{0}" target="_blank" rel="noopener noreferrer">{title}</a>)</span>"#,
+            e(link)
         ),
-        _ => format!(
-            r#"<span class="source-repository">{}<span>{}</span></span> <span class="source-title">{title}</span>"#,
-            icon("forge"),
-            e(&issue.remote)
+        (Some(number), None) => format!(
+            r#"<span class="source-number">#{number}</span> <span class="source-title-group">(<span class="source-title">{title}</span>)</span>"#
         ),
-    }
+        (None, _) => format!(
+            r#"<span class="source-title-group">(<span class="source-title">{title}</span>)</span>"#
+        ),
+    };
+    format!(
+        r#"<h3 class="source-heading"><span class="source-repository">{}<span>{}</span></span> {reference}</h3>"#,
+        icon("forge-issue"),
+        e(&row.remote)
+    )
 }
 
 /// Issue text as the controller renders it, for display: the collapsed evidence block becomes a
@@ -352,9 +355,9 @@ pub(in super::super) fn panel(improvements: &TaskImprovements) -> String {
         let line = fix_line(&row.view);
         write!(
             body,
-            r#"<div class="improvement-row" id="finding-{}"><div class="improvement-main"><h3 class="source-heading">{}</h3>{}"#,
+            r#"<div class="improvement-row" id="finding-{}"><div class="improvement-main">{}{}"#,
             e(&row.view.row.finding_id),
-            heading(row),
+            heading(&row.view.row, row.issue_link.as_deref()),
             if line.is_empty() {
                 String::new()
             } else {
@@ -621,20 +624,6 @@ pub(in super::super) fn improvements_page(
     }
     for row in filtered.iter().skip((page - 1) * PAGE_SIZE).take(PAGE_SIZE) {
         let issue = &row.view.row;
-        let number = issue.issue_number.unwrap_or_default();
-        let title = issue
-            .title
-            .as_deref()
-            .map_or_else(|| "Untitled finding".into(), |title| e(&short(title, 220)));
-        let reference = match &row.issue_link {
-            Some(link) => format!(
-                r#"<a class="source-number" href="{0}" target="_blank" rel="noopener noreferrer">#{number}</a> <span class="source-title-group">(<a class="source-title" href="{0}" target="_blank" rel="noopener noreferrer">{title}</a>)</span>"#,
-                e(link)
-            ),
-            None => format!(
-                r#"<span class="source-number">#{number}</span> <span class="source-title-group">(<span class="source-title">{title}</span>)</span>"#
-            ),
-        };
         let (tone, ..) = standing(&row.view);
         let found = row.assessment_number.map_or_else(String::new, |task| {
             format!(
@@ -645,10 +634,9 @@ pub(in super::super) fn improvements_page(
         let line = fix_line(&row.view);
         write!(
             body,
-            r#"<article class="task-row discovery-source improvement-issue row-tone-{tone}" id="finding-{}"><div class="task-row-main source-main"><h3 class="source-heading"><span class="source-repository">{}<span>{}</span></span> {reference}</h3><div class="task-meta source-meta"><a class="source-project text-link" href="/improvements?project={}" title="Project">{}{}</a>{found}</div>{}</div><div class="task-row-end source-end"><div class="source-actions">"#,
+            r#"<article class="task-row discovery-source improvement-issue row-tone-{tone}" id="finding-{}"><div class="task-row-main source-main">{}<div class="task-meta source-meta"><a class="source-project text-link" href="/improvements?project={}" title="Project">{}{}</a>{found}</div>{}</div><div class="task-row-end source-end"><div class="source-actions">"#,
             e(&issue.finding_id),
-            icon("forge-issue"),
-            e(&issue.remote),
+            heading(issue, row.issue_link.as_deref()),
             url(&issue.project),
             icon("project"),
             e(&issue.project),

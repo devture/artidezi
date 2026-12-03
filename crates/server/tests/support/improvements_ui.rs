@@ -192,7 +192,7 @@ async fn assessments_show_their_improvements_and_fix_tasks_link_back() {
         .unwrap();
     assert!(panel.contains("Level: important"));
     let first = issues[0].issue_number.unwrap();
-    assert!(panel.contains(&format!("org/role #{first}")));
+    assert!(panel.contains(&format!(">#{first}</a>")));
     assert!(panel.contains(&format!("http://fake.invalid/org/role/issues/{first}")));
     // Agent text is escaped.
     assert!(panel.contains("Drop the ignored legacy option &lt;b&gt;now&lt;/b&gt;"));
