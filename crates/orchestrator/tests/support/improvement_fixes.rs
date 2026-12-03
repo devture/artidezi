@@ -1828,3 +1828,102 @@ fn retrying_an_escalated_fix_confirms_its_issue_first_and_gives_it_another_inter
     assert_eq!(state(&w), TaskState::Done);
     assert!(rows(&w, &task)[0].close_comment.is_some());
 }
+
+/// A fix whose PR was created but whose creation response was lost; returns the fix task and
+/// the PR's number.
+fn lost_fix_creation(w: &mut World, task: &Task) -> (Task, u64) {
+    w.orchestrator.tick_at(later(10)).unwrap();
+    w.forge.lose_next_create_response("org/role");
+    let fix = {
+        let script = fix_agent(w, "fix.sh");
+        work_fix(w, &script)
+    };
+    assert_eq!(fix.state, TaskState::WaitingToRetry);
+    assert!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&fix.id)
+            .unwrap()
+            .is_empty()
+    );
+    let pulls = w
+        .forge
+        .proposals_for_branch("org/role", &format!("artidezi/{}", fix.id))
+        .unwrap();
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(fix_tasks(w, task)[0].as_ref().unwrap().id, fix.id);
+    (fix, pulls[0].number)
+}
+
+#[test]
+fn a_lost_fix_pr_creation_found_merged_records_the_fix() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    let (fix, number) = lost_fix_creation(&mut w, &task);
+    // A person merges the PR before the delivery retry; the issue stays open, as it does for a
+    // PR into a branch whose merges do not close issues.
+    merge_as_person(&w, "org/role", number);
+    let issue = rows(&w, &task)[0].issue_number.unwrap();
+    assert!(issue_open(&w, issue));
+    confirm(&w, Timestamp::now());
+    let report = w.orchestrator.tick_at(later(20)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::Done
+    );
+    let mrs = w.orchestrator.db.list_merge_requests(&fix.id).unwrap();
+    assert_eq!(mrs.len(), 1);
+    assert_eq!(mrs[0].number, number);
+    assert_eq!(mrs[0].state, MergeRequestState::Merged);
+    assert_eq!(events_of(&w, &fix, "fix.publication_recovered").len(), 1);
+    let row = rows(&w, &task)[0].clone();
+    assert!(row.fixed);
+    assert!(row.close_comment.is_some());
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 0);
+    // Nothing was published again, and the reporting job closes the issue.
+    assert_eq!(
+        w.forge
+            .proposals_for_branch("org/role", &format!("artidezi/{}", fix.id))
+            .unwrap()
+            .len(),
+        1
+    );
+    let report = pass(&mut w.orchestrator, later(30));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!issue_open(&w, issue));
+    assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
+}
+
+#[test]
+fn a_lost_fix_pr_creation_found_closed_declines_the_fix() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    let (fix, number) = lost_fix_creation(&mut w, &task);
+    w.forge.close_as_person("org/role", number);
+    confirm(&w, Timestamp::now());
+    let report = w.orchestrator.tick_at(later(20)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::Closed
+    );
+    let mrs = w.orchestrator.db.list_merge_requests(&fix.id).unwrap();
+    assert_eq!(mrs.len(), 1);
+    assert_eq!(mrs[0].state, MergeRequestState::Closed);
+    assert_eq!(events_of(&w, &fix, "fix.publication_recovered").len(), 1);
+    let row = rows(&w, &task)[0].clone();
+    assert!(row.declined);
+    assert!(!row.fixed);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 0);
+    let pulls = w
+        .forge
+        .proposals_for_branch("org/role", &format!("artidezi/{}", fix.id))
+        .unwrap();
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(pulls[0].state, RemoteState::Closed);
+    // The declined fix can be tried again.
+    w.orchestrator
+        .try_fix_again(&row.finding_id, "operator")
+        .unwrap();
+}

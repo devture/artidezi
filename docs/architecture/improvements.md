@@ -518,7 +518,13 @@ terminal fix task's PRs are observed, every publication the task planned without
 looked up by its branch in any state, since a creation whose response was lost leaves a PR without
 a receipt. The bot's PR from that branch into the configured target is recorded (at its observed
 head only when the task planned that head), and the read is recorded as `fix.publication_recovered`,
-also when it finds none; a failed read leaves the task as it was for the next pass. Independently of any task
+also when it finds none; a failed read leaves the task as it was for the next pass. A fix task
+about to publish into a repository it planned a publication for without a receipt looks the same
+way first: an open PR is recorded and revised; one a person merged meanwhile is the fix, its merged
+receipt stored with the `fix.merged` outcome in one transaction (the row is fixed, the issue's
+close is queued while it is open, the task is `done`); one closed unmerged declines the fix unless
+the task planned that close, and closes the task. Nothing is published in either case, and the
+plan's slot is released. Independently of any task
 state, including a task a person closed, every open fix PR of the row is closed with the comment "Closed because #N was closed" under the
 [supersession close](pr-discovery.md#frozen-input-and-result-handling) ownership checks (bot author,
 `artidezi/` branch, recorded head) and its branch is cleaned up. The close has a plan

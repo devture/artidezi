@@ -625,9 +625,18 @@ impl Orchestrator {
         let resolved = policy.repositories[collection.id.as_str()].clone();
         self.require_repository_write_with_github(&resolved, allows_github(policy))?;
         let branch = source_branch(&task.id);
-        let existing = self
+        let mut existing = self
             .db
             .get_merge_request(&task.id, collection.id.as_str())?;
+        // A fix PR an earlier try created without learning so may have been merged or closed
+        // since: that decides the fix, as for any observed fix PR.
+        if existing.is_none() && task.kind == TaskKind::Improvement {
+            match self.recover_lost_fix_creation(task, attempt, collection.id.as_str())? {
+                crate::fix_tasks::LostCreation::None => {}
+                crate::fix_tasks::LostCreation::Open(mr) => existing = Some(mr),
+                crate::fix_tasks::LostCreation::Decided => return Ok(false),
+            }
+        }
 
         if let Some(mr) = &existing
             && !self.check_proposal_revision(task, attempt, &resolved, mr)?
