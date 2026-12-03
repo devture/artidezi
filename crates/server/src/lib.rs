@@ -91,6 +91,8 @@ pub struct WorkerToken {
 pub struct AppState {
     pub orchestrator: Mutex<Orchestrator>,
     access: artidezi_orchestrator::state::StateAccess,
+    /// Reports improvement issues outside the operation gate; see [`report_improvements`].
+    pub improvement_reporter: artidezi_orchestrator::ImprovementReporter,
     operation_gate: Arc<tokio::sync::Semaphore>,
     upload_slots: Arc<tokio::sync::Semaphore>,
     /// Serializes findings offers from the existing-document check through the stored row, so
@@ -106,6 +108,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(orchestrator: Orchestrator, tokens: Tokens, lease_ttl: Duration) -> Self {
         let access = orchestrator.state_access();
+        let improvement_reporter = orchestrator.improvement_reporter();
         let limits = orchestrator.config.instance.limits.clone();
         let inspection_slots = orchestrator
             .config
@@ -125,6 +128,7 @@ impl AppState {
             limits,
             orchestrator: Mutex::new(orchestrator),
             access,
+            improvement_reporter,
             operation_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             tokens,
             lease_ttl,
@@ -375,6 +379,29 @@ async fn deliver_digests(
     }
 }
 
+/// Reports improvement findings as forge issues, every `interval`. Runs beside the maintenance
+/// tick, not inside the serialized controller operation, so a slow issue forge never keeps a
+/// worker result from being ingested or a verdict from being delivered. It uses the state handle
+/// for the database and the forges' improvement lanes, and one pass ends before the next starts.
+async fn report_improvements(state: SharedState, interval: Duration) {
+    let mut interval = tokio::time::interval(interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let reporter = state.improvement_reporter.clone();
+        let result =
+            tokio::task::spawn_blocking(move || reporter.report_at(Timestamp::now())).await;
+        match result {
+            Ok(Ok(Some(errors))) if !errors.is_empty() => {
+                tracing::warn!(?errors, "improvement reporting")
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::error!(%error, "improvement reporting failed"),
+            Err(error) => tracing::error!(%error, "improvement reporting panicked"),
+        }
+    }
+}
+
 /// Binds, serves and runs the maintenance loop until shutdown.
 pub async fn serve(
     orchestrator: Orchestrator,
@@ -425,6 +452,8 @@ pub async fn serve(
             }
         }
     });
+
+    tokio::spawn(report_improvements(state.clone(), tick_interval));
 
     if let Some(transport) = config.transport {
         tokio::spawn(deliver_digests(state.clone(), transport));

@@ -30,7 +30,7 @@ success. Server retry/reset deadlines are honored in memory and persisted in SQL
 by discovery/result processing; forced scans still respect that backoff after restart.
 [Improvement reporting](improvements.md#reporting-is-its-own-delivery) uses a second lane with
 its own backoff and token cache: its rate limits and refusals never delay pull request work, while
-it waits for the shared backoff. Poll timing
+it waits for the shared backoff. Its requests also end by the reporting pass's deadline. Poll timing
 is persisted before contacting the forge. Repository-wide scan errors wait for the configured
 poll interval; failed direct follow-up reads retry on the bounded follow-up cadence.
 Preparation/result failures retain their explicit hold behavior.

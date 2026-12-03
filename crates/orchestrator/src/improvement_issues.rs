@@ -6,9 +6,20 @@
 //! `improvement_issues` rows and the task's events, never changes a task's state, and starts only
 //! once the assessment delivered its verdict. Every write is planned before and receipted after,
 //! so a lost response is recovered by the finding's marker instead of writing twice.
+//!
+//! It runs as its own periodic job, outside the serialized controller operation, so that a slow
+//! issue forge never keeps a worker result from being ingested or a verdict from being delivered.
+//! [`ImprovementReporter`] reaches the database through the state handle (short, transactional
+//! changes) and the forges through their improvement lanes, without the orchestrator's lock.
+//! Every step that sends forge requests for these rows belongs here, and must follow the same
+//! rules: one pass at a time, every request on the improvement lane and within the pass's
+//! deadline, and each row reread and changed only from the state it was read in (a compare-and-set
+//! in [`artidezi_store::Db::change_improvement_issue`]), so that changes made meanwhile by the
+//! controller's maintenance, such as a task retiring, are respected.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
 
 use artidezi_config::ResolvedProjectPolicy;
 use artidezi_config::resolve::{PullRequestSource, ResolvedRepository};
@@ -18,19 +29,19 @@ use artidezi_contract::improvements::{
 };
 use artidezi_contract::job::Job;
 use artidezi_contract::time::{SignedDuration, Timestamp};
-use artidezi_forge::{ForgeError, NewIssue, RetryCause};
+use artidezi_forge::{Deadline, ForgeAdapter, ForgeError, ImprovementClient, NewIssue, RetryCause};
 use artidezi_store::model::*;
 
 use crate::improvements::{MARKER_PREFIX, standalone_marker};
 use crate::source_publish::{digest, evidence_details, inline_code, limited, markdown_prose};
-use crate::{Orchestrator, OrchestratorError, Result};
+use crate::state::StateAccess;
+use crate::{Orchestrator, OrchestratorError, Result, issue_backoff_key};
 
-/// Rows reported per maintenance pass at most. Reporting runs last in the pass, under the
-/// controller's exclusive operation, so it is kept small: every row can take several requests.
+/// Rows reported per pass at most, so that one pass stays short: every row can take several
+/// requests.
 const ISSUES_PER_PASS: u32 = 8;
-/// The default wall-time budget of one pass's reporting; see
-/// [`Orchestrator::improvement_reporting_budget`].
-pub(crate) const REPORTING_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+/// The default deadline of one reporting pass; see [`ImprovementReporter::deadline`].
+pub(crate) const REPORTING_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 /// Events that deliver an assessment's verdict, besides receipts for all its proposals.
 const DELIVERY_EVENTS: &[&str] = &[
     "assessment.published",
@@ -180,23 +191,101 @@ fn invalid(message: impl Into<String>) -> OrchestratorError {
     OrchestratorError::Invalid(message.into())
 }
 
+/// Reports improvement findings outside the serialized controller operation; see the module
+/// documentation. Clones share one pass at a time.
+#[derive(Clone)]
+pub struct ImprovementReporter {
+    state: StateAccess,
+    forges: BTreeMap<String, Arc<dyn ForgeAdapter>>,
+    /// Held for a whole pass, so passes never overlap, whoever starts them.
+    running: Arc<Mutex<()>>,
+    /// How long one pass may take: no request starts after it and every request ends by it.
+    pub deadline: std::time::Duration,
+}
+
 impl Orchestrator {
-    /// One pass of the reporting step over pending rows whose time has come. Returns problems that
-    /// leave a row for the next pass.
-    pub fn report_improvement_issues_at(&mut self, now: Timestamp) -> Result<Vec<String>> {
-        let started = std::time::Instant::now();
-        let budget = self.improvement_reporting_budget;
-        let spent = || started.elapsed() >= budget;
+    /// The reporter of improvement issues, with the current configuration and the same forge
+    /// adapters. Every reporter of this orchestrator shares its one-pass-at-a-time guard.
+    pub fn improvement_reporter(&self) -> ImprovementReporter {
+        ImprovementReporter {
+            state: self.state_access(),
+            forges: self.forges.clone(),
+            running: self.improvement_reporting.clone(),
+            deadline: self.improvement_reporting_deadline,
+        }
+    }
+
+    /// One reporting pass with the current configuration; see [`ImprovementReporter::report_at`].
+    /// Returns no problems when another pass is running.
+    pub fn report_improvement_issues_at(&self, now: Timestamp) -> Result<Vec<String>> {
+        Ok(self
+            .improvement_reporter()
+            .report_at(now)?
+            .unwrap_or_default())
+    }
+}
+
+impl ImprovementReporter {
+    /// One pass over pending rows whose time has come, unless another pass is running (`None`).
+    /// Returns problems that leave a row for a later pass. Pausing automatic work pauses it too.
+    pub fn report_at(&self, now: Timestamp) -> Result<Option<Vec<String>>> {
+        let Ok(_running) = self.running.try_lock() else {
+            return Ok(None);
+        };
+        if self.state.db.discovery_paused()? {
+            return Ok(Some(Vec::new()));
+        }
+        let pass = Pass {
+            reporter: self,
+            deadline: Deadline::at(std::time::Instant::now() + self.deadline),
+        };
+        let result = pass.run(now);
+        // Every request used the improvement lanes, which never set the forges' own backoffs.
+        for (name, adapter) in &self.forges {
+            if let Some(retry_at) = adapter.issue_retry_after() {
+                self.state
+                    .db
+                    .defer_forge(&issue_backoff_key(name), retry_at)?;
+            }
+        }
+        result.map(Some)
+    }
+}
+
+/// One reporting pass, with its deadline.
+struct Pass<'a> {
+    reporter: &'a ImprovementReporter,
+    deadline: Deadline,
+}
+
+impl std::ops::Deref for Pass<'_> {
+    type Target = ImprovementReporter;
+
+    fn deref(&self) -> &ImprovementReporter {
+        self.reporter
+    }
+}
+
+/// Why a pass stopped early.
+const OUT_OF_TIME: &str = "the reporting pass reached its deadline; the rest waits for the next";
+
+impl Pass<'_> {
+    fn run(&self, now: Timestamp) -> Result<Vec<String>> {
+        let db = &self.state.db;
         let mut errors = Vec::new();
         let mut remaining = ISSUES_PER_PASS;
         // Attempts by their oldest due row. Those whose verdict is not delivered yet are skipped
         // without taking a place, so they never hold up later attempts' rows.
-        'attempts: for attempt_id in self.db.reportable_improvement_attempts(now)? {
-            if remaining == 0 || spent() {
+        'attempts: for attempt_id in db.reportable_improvement_attempts(now)? {
+            if remaining == 0 {
                 break;
             }
-            let attempt = self.db.get_attempt(&attempt_id)?;
-            let task = self.db.get_task(&attempt.task_id)?;
+            if self.deadline.passed() {
+                errors.push(OUT_OF_TIME.into());
+                break;
+            }
+            let attempt = db.get_attempt(&attempt_id)?;
+            let task = db.get_task(&attempt.task_id)?;
             let mut verdict = self.assessment_verdict(&task, &attempt_id)?;
             if matches!(verdict, Verdict::Undelivered) {
                 continue;
@@ -207,7 +296,7 @@ impl Orchestrator {
                 remaining -= 1;
                 match self.observe_unreceipted_delivery(&task, &attempt_id) {
                     Ok(Some(observed)) => {
-                        self.db.record_event(
+                        db.record_event(
                             Some(&task.id),
                             Some(&attempt_id),
                             "orchestrator",
@@ -218,16 +307,20 @@ impl Orchestrator {
                     }
                     Ok(None) => {}
                     Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                    // Cut short by the pass's deadline, which is no answer: checked again next time.
+                    Err(_) if self.deadline.passed() => {
+                        errors.push(OUT_OF_TIME.into());
+                        break;
+                    }
                     // The rows wait for another read on the delivery-retry schedule, then are
                     // superseded: a check that keeps failing must not repeat on every pass.
                     Err(error) => {
                         errors.push(format!("improvement delivery of {attempt_id}: {error}"));
                         for row in
-                            self.db
-                                .reportable_improvement_issues_of(&attempt_id, now, u32::MAX)?
+                            db.reportable_improvement_issues_of(&attempt_id, now, u32::MAX)?
                         {
                             let change = self.delivery_check_failed(&task, &row, &error, now);
-                            self.db.change_improvement_issue(
+                            db.change_improvement_issue(
                                 &row.finding_id,
                                 ImprovementIssueState::Pending,
                                 &change,
@@ -243,29 +336,79 @@ impl Orchestrator {
                 Verdict::Retired => u32::MAX,
                 _ => remaining,
             };
-            for row in self
-                .db
-                .reportable_improvement_issues_of(&attempt_id, now, limit)?
-            {
+            for row in db.reportable_improvement_issues_of(&attempt_id, now, limit)? {
                 // The rest waits for the next pass, oldest first.
-                if spent() {
+                if self.deadline.passed() {
+                    errors.push(OUT_OF_TIME.into());
                     break 'attempts;
                 }
+                // Maintenance may have changed the row since it was listed.
+                let Some(row) = db
+                    .get_improvement_issue(&row.finding_id)?
+                    .filter(|row| row.state == ImprovementIssueState::Pending)
+                    .filter(|row| row.next_attempt_at.is_none_or(|at| at <= now))
+                else {
+                    continue;
+                };
                 if matches!(verdict, Verdict::Delivered) {
                     remaining -= 1;
                 }
-                if let Err(error) = self.report_improvement_issue(&task, &verdict, &row, now) {
-                    errors.push(format!("improvement {}: {error}", row.finding_id));
+                match self.report_improvement_issue(&task, &verdict, &row, now) {
+                    Ok(()) => {}
+                    Err(error) if self.deadline.passed() => {
+                        errors.push(format!("improvement {}: {error}", row.finding_id));
+                        errors.push(OUT_OF_TIME.into());
+                        break 'attempts;
+                    }
+                    Err(error) => errors.push(format!("improvement {}: {error}", row.finding_id)),
                 }
             }
         }
-        // Every request here used the improvement lane, which never sets the forge's own backoff.
-        self.persist_improvement_backoffs()?;
         Ok(errors)
     }
 
+    /// What the forge shows of a delivery that the attempt planned without a receipt; see
+    /// [`crate::source_publish::observe_unreceipted_delivery`].
+    fn observe_unreceipted_delivery(
+        &self,
+        task: &Task,
+        attempt_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        crate::source_publish::observe_unreceipted_delivery(
+            &self.state.config,
+            &self.state.db,
+            |name| self.client(name),
+            task,
+            attempt_id,
+        )
+    }
+
+    /// The improvement client of a forge, for this pass. It waits for the forge's own backoff and
+    /// for the improvement lane's, which only its requests set (see [`issue_backoff_key`]).
+    pub(crate) fn client(&self, name: &str) -> Result<Box<dyn ImprovementClient + '_>> {
+        for key in [name.to_owned(), issue_backoff_key(name)] {
+            if let Some(retry_at) = self.state.db.forge_retry_after(&key)?
+                && retry_at > Timestamp::now()
+            {
+                return Err(ForgeError::RetryAfter {
+                    retry_at,
+                    cause: RetryCause::Backoff,
+                }
+                .into());
+            }
+        }
+        let adapter = self
+            .forges
+            .get(name)
+            .ok_or_else(|| invalid(format!("unknown forge {name}")))?;
+        Ok(artidezi_forge::improvement_client(
+            adapter.as_ref(),
+            self.deadline,
+        ))
+    }
+
     fn report_improvement_issue(
-        &mut self,
+        &self,
         task: &Task,
         verdict: &Verdict,
         row: &ImprovementIssue,
@@ -282,10 +425,13 @@ impl Orchestrator {
                 Ok(change) => change,
                 // ArtiDezi's own storage failed, not the write: try again on the next pass.
                 Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                // The pass's deadline cut it short, which tells nothing about the forge: the row
+                // stays as it was, and a write that went through is found by its marker.
+                Err(error) if self.deadline.passed() => return Err(error),
                 Err(error) => self.improvement_write_failed(task, row, &error, now),
             },
         };
-        self.db.change_improvement_issue(
+        self.state.db.change_improvement_issue(
             &row.finding_id,
             ImprovementIssueState::Pending,
             &change,
@@ -297,7 +443,7 @@ impl Orchestrator {
     /// Whether the attempt's verdict reached the forge: a published review, an accepted or
     /// observed merge, or a receipt for every adaptation proposal it planned.
     fn assessment_verdict(&self, task: &Task, attempt_id: &str) -> Result<Verdict> {
-        let events = self.db.list_events(&task.id)?;
+        let events = self.state.db.list_events(&task.id)?;
         let own = || {
             events
                 .iter()
@@ -329,6 +475,7 @@ impl Orchestrator {
         row: &ImprovementIssue,
     ) -> std::result::Result<(), String> {
         let project = self
+            .state
             .config
             .projects
             .get(&row.project)
@@ -344,6 +491,7 @@ impl Orchestrator {
         }
         let repository = &project.repositories[&row.repository_id];
         let forge = self
+            .state
             .config
             .forges
             .get(&row.forge)
@@ -367,8 +515,9 @@ impl Orchestrator {
             return Err("the forge's bot login changed".into());
         }
         let adapter = self
-            .forge_adapter(&row.forge)
-            .map_err(|error| error.to_string())?;
+            .forges
+            .get(&row.forge)
+            .ok_or("the forge is no longer configured")?;
         if !adapter.issue_writes_allowed_for(&row.remote) {
             return Err(format!(
                 "the forge adapter does not grant issue writes to {}",
@@ -384,19 +533,21 @@ impl Orchestrator {
         row: &ImprovementIssue,
         task: &Task,
     ) -> Result<(Finding, Job, JobImprovements, ResolvedProjectPolicy)> {
-        let attempt = self.db.get_attempt(&row.attempt_id)?;
-        let job = self.load_job(&attempt)?;
+        let attempt = self.state.db.get_attempt(&row.attempt_id)?;
+        let job = self.state.load_job(&attempt)?;
         let section = job
             .improvements
             .clone()
             .ok_or_else(|| invalid("the job did not offer improvements"))?;
         let artifact = self
+            .state
             .db
             .improvement_findings(&row.attempt_id)?
             .and_then(|findings| findings.document)
             .ok_or_else(|| invalid("the findings document is gone"))?;
-        let document: ImprovementsDocument = decode_improvements(&self.artifacts.get(&artifact)?)
-            .map_err(|problem| invalid(problem.0))?;
+        let document: ImprovementsDocument =
+            decode_improvements(&self.state.artifacts.get(&artifact)?)
+                .map_err(|problem| invalid(problem.0))?;
         let finding = document
             .improvements
             .into_iter()
@@ -445,6 +596,7 @@ impl Orchestrator {
     /// The plan this row recorded for a write, if any.
     fn improvement_plan(&self, row: &ImprovementIssue, kind: &str) -> Result<Option<Event>> {
         Ok(self
+            .state
             .db
             .list_events(&row.task_id)?
             .into_iter()
@@ -455,7 +607,7 @@ impl Orchestrator {
 
     /// Writes what a delivered row reports and returns its settlement.
     fn deliver_improvement(
-        &mut self,
+        &self,
         task: &Task,
         row: &ImprovementIssue,
     ) -> Result<ImprovementIssueChange> {
@@ -504,7 +656,7 @@ impl Orchestrator {
     }
 
     fn open_improvement_issue(
-        &mut self,
+        &self,
         task: &Task,
         row: &ImprovementIssue,
         finding: &NewFinding,
@@ -513,7 +665,7 @@ impl Orchestrator {
     ) -> Result<ImprovementIssueChange> {
         let marker = finding_marker(&row.finding_id);
         let bot_login = row.forge_bot_login.clone().unwrap_or_default();
-        let label = self.config.projects[&row.project]
+        let label = self.state.config.projects[&row.project]
             .improvements
             .as_ref()
             .map(|improvements| improvements.label.clone())
@@ -531,7 +683,7 @@ impl Orchestrator {
             // An earlier request may have opened the issue and lost the response.
             let title = plan.payload["title"].as_str().unwrap_or_default();
             let marked: Vec<_> = self
-                .improvement_forge(&row.forge)?
+                .client(&row.forge)?
                 .find_own_issues_with_marker(&row.remote, &marker, plan.at)?
                 .into_iter()
                 .filter(|issue| standalone_marker(&issue.body) == Some(marker.as_str()))
@@ -555,7 +707,7 @@ impl Orchestrator {
         }
         let title = issue_title(finding);
         if let Some(duplicate) = self
-            .improvement_forge(&row.forge)?
+            .client(&row.forge)?
             .list_open_issues_with_label(&row.remote, &label)?
             .into_iter()
             .find(|issue| issue.title == title)
@@ -568,6 +720,7 @@ impl Orchestrator {
         }
         let repository = &policy.repositories[&row.repository_id];
         let forge = self
+            .state
             .config
             .forges
             .get(&row.forge)
@@ -581,7 +734,7 @@ impl Orchestrator {
             &row.finding_id,
         );
         if plan.is_none() {
-            self.db.record_event(
+            self.state.db.record_event(
                 Some(&task.id),
                 Some(&row.attempt_id),
                 "orchestrator",
@@ -595,7 +748,7 @@ impl Orchestrator {
                 }),
             )?;
         }
-        let issue = self.improvement_forge(&row.forge)?.create_issue(
+        let issue = self.client(&row.forge)?.create_issue(
             &row.remote,
             &NewIssue {
                 title: plan
@@ -610,7 +763,7 @@ impl Orchestrator {
     }
 
     fn comment_covered_issue(
-        &mut self,
+        &self,
         task: &Task,
         row: &ImprovementIssue,
         finding: &CoveredFinding,
@@ -633,7 +786,7 @@ impl Orchestrator {
         };
         let plan = self.improvement_plan(row, COMMENT_PLANNED)?;
         if let Some(plan) = &plan {
-            let comments = self.improvement_forge(&row.forge)?.list_issue_comments(
+            let comments = self.client(&row.forge)?.list_issue_comments(
                 &row.remote,
                 finding.issue,
                 Some(plan.at),
@@ -666,7 +819,7 @@ impl Orchestrator {
             &row.finding_id,
         );
         if plan.is_none() {
-            self.db.record_event(
+            self.state.db.record_event(
                 Some(&task.id),
                 Some(&row.attempt_id),
                 "orchestrator",
@@ -679,11 +832,9 @@ impl Orchestrator {
                 }),
             )?;
         }
-        let comment = self.improvement_forge(&row.forge)?.comment_on_issue(
-            &row.remote,
-            finding.issue,
-            &body,
-        )?;
+        let comment =
+            self.client(&row.forge)?
+                .comment_on_issue(&row.remote, finding.issue, &body)?;
         Ok(posted(&comment))
     }
 
@@ -748,7 +899,7 @@ impl Orchestrator {
         error: &OrchestratorError,
         now: Timestamp,
     ) -> Option<ImprovementIssueChange> {
-        let limits = self.delivery_retries(task);
+        let limits = crate::holds::delivery_retries(&self.state.config, task);
         let wait = match error {
             OrchestratorError::Forge(ForgeError::RetryAfter { retry_at, cause }) => {
                 Some((*retry_at, *cause == RetryCause::Backoff))

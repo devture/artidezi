@@ -1270,7 +1270,7 @@ fn issue_rate_limits_never_hold_up_pull_request_requests() {
 fn improvement_reporting_reads_pull_requests_on_its_own_lane() {
     let fixture = fixture();
     let forge = fixture.forge();
-    let lane = crate::improvement_client(&forge);
+    let lane = crate::improvement_client(&forge, crate::Deadline::NONE);
     // Its own token, renewed through the lane, and no checks.
     let pull = lane.get_merge_request("org/app", 33).unwrap();
     assert_eq!(pull.check_results, None);
@@ -1329,6 +1329,16 @@ fn improvement_reporting_reads_pull_requests_on_its_own_lane() {
         ));
     }
     assert_eq!(fixture.state.lock().unwrap().requests.len(), count);
+
+    // A passed deadline sends nothing, not even a token renewal.
+    let fixture = self::fixture();
+    let forge = fixture.forge();
+    let lane = crate::improvement_client(&forge, crate::Deadline::at(std::time::Instant::now()));
+    assert!(matches!(
+        lane.list_reviews("org/app", 33),
+        Err(ForgeError::DeadlineExceeded)
+    ));
+    assert!(fixture.state.lock().unwrap().requests.is_empty());
 }
 
 #[test]

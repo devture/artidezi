@@ -268,6 +268,13 @@ impl ConnectionDb {
         Ok(true)
     }
 
+    pub fn get_improvement_issue(&self, finding_id: &str) -> Result<Option<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues WHERE finding_id = ?1"
+        ))?;
+        Ok(stmt.query_row([finding_id], issue_from_row).optional()?)
+    }
+
     pub fn list_improvement_issues(&self, task_id: &str) -> Result<Vec<ImprovementIssue>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {ISSUE_COLUMNS} FROM improvement_issues WHERE task_id = ?1

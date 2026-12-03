@@ -12,7 +12,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::API_VERSION;
-use crate::{CiLogOutcome, ForgeError, Result};
+use crate::{CiLogOutcome, Deadline, ForgeError, Result};
+
+/// The timeout of one request, unless a caller's deadline is nearer.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone)]
 struct Cached {
@@ -122,7 +125,7 @@ impl Http {
         Self {
             api: api.into(),
             agent: ureq::Agent::config_builder()
-                .timeout_global(Some(std::time::Duration::from_secs(30)))
+                .timeout_global(Some(REQUEST_TIMEOUT))
                 .http_status_as_error(false)
                 .max_redirects(0)
                 .tls_config(
@@ -176,20 +179,33 @@ impl Http {
         token: Option<&str>,
         conditional: bool,
     ) -> Result<T> {
-        self.get_versioned(path, token, conditional)
+        self.get_versioned(path, token, conditional, Deadline::NONE)
             .map(|(value, _)| value)
     }
 
     /// A GET with the version of the representation it returned: its ETag (kept on a 304), or
     /// the body itself when GitHub sent none. A version changes whenever the representation
     /// does, so comparing versions detects any change, not only a different set of entries.
+    /// It starts only before `deadline`, which also bounds its timeout.
     pub fn get_versioned<T: DeserializeOwned>(
         &self,
         path: &str,
         token: Option<&str>,
         conditional: bool,
+        deadline: Deadline,
+    ) -> Result<(T, String)> {
+        deadline.bound(self.get_versioned_by(path, token, conditional, deadline))
+    }
+
+    fn get_versioned_by<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        conditional: bool,
+        deadline: Deadline,
     ) -> Result<(T, String)> {
         self.ready()?;
+        let timeout = deadline.timeout(REQUEST_TIMEOUT)?;
         let cached = conditional
             .then(|| self.cache.lock().unwrap().get(path).cloned())
             .flatten();
@@ -201,7 +217,10 @@ impl Http {
                 &format!("ArtiDezi/{}", artidezi_contract::app_version()),
             )
             .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", API_VERSION);
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .config()
+            .timeout_global(Some(timeout))
+            .build();
         if let Some(token) = token {
             request = request.header("Authorization", &format!("Bearer {token}"));
         }
@@ -245,11 +264,26 @@ impl Http {
         id: u64,
         jwt: &str,
         body: &Value,
+        deadline: Deadline,
+    ) -> Result<T> {
+        deadline.bound(self.installation_token_by(id, jwt, body, deadline))
+    }
+
+    fn installation_token_by<T: DeserializeOwned>(
+        &self,
+        id: u64,
+        jwt: &str,
+        body: &Value,
+        deadline: Deadline,
     ) -> Result<T> {
         self.ready()?;
+        let timeout = deadline.timeout(REQUEST_TIMEOUT)?;
         let response = self
             .agent
             .post(format!("{}/app/installations/{id}/access_tokens", self.api))
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .header(
                 "User-Agent",
                 &format!("ArtiDezi/{}", artidezi_contract::app_version()),
@@ -270,8 +304,22 @@ impl Http {
         token: &str,
         value: &Value,
         expected: u16,
+        deadline: Deadline,
+    ) -> Result<T> {
+        deadline.bound(self.mutate_by(method, path, token, value, expected, deadline))
+    }
+
+    fn mutate_by<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        value: &Value,
+        expected: u16,
+        deadline: Deadline,
     ) -> Result<T> {
         self.ready()?;
+        let timeout = deadline.timeout(REQUEST_TIMEOUT)?;
         let request = match method {
             "POST" => self.agent.post(format!("{}{path}", self.api)),
             "PATCH" => self.agent.patch(format!("{}{path}", self.api)),
@@ -281,6 +329,9 @@ impl Http {
         // Even a lost response can represent a successful mutation; discard pre-effect reads.
         self.clear_cache();
         let response = request
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .header(
                 "User-Agent",
                 &format!("ArtiDezi/{}", artidezi_contract::app_version()),

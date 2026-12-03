@@ -14,6 +14,7 @@ pub mod forges;
 mod holds;
 mod improvement_issues;
 pub mod improvements;
+pub use improvement_issues::ImprovementReporter;
 pub mod ingest;
 pub mod maintenance;
 pub mod observation;
@@ -33,6 +34,7 @@ use artidezi_contract::time::Timestamp;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use artidezi_config::Config;
 use artidezi_forge::ForgeAdapter;
@@ -103,14 +105,15 @@ pub struct Orchestrator {
     pub db: Db,
     pub artifacts: ArtifactStore,
     caches_root: PathBuf,
-    forges: BTreeMap<String, Box<dyn ForgeAdapter>>,
+    forges: BTreeMap<String, Arc<dyn ForgeAdapter>>,
     bot: Identity,
     last_artifact_cleanup: Timestamp,
     snapshot_path: PathBuf,
     last_snapshot: Option<Timestamp>,
-    /// How long one maintenance pass may spend reporting improvement issues. It starts no row
-    /// after this, so a slow issue forge cannot hold up the next pass's deliveries for long.
-    pub improvement_reporting_budget: std::time::Duration,
+    /// Keeps improvement reporting to one pass at a time; see [`ImprovementReporter`].
+    improvement_reporting: Arc<std::sync::Mutex<()>>,
+    /// The deadline of each improvement reporting pass; see [`ImprovementReporter::deadline`].
+    pub improvement_reporting_deadline: std::time::Duration,
 }
 
 impl Orchestrator {
@@ -161,12 +164,16 @@ impl Orchestrator {
             db,
             artifacts,
             caches_root: data_dir.join("caches"),
-            forges,
+            forges: forges
+                .into_iter()
+                .map(|(name, adapter)| (name, Arc::from(adapter)))
+                .collect(),
             bot,
             last_artifact_cleanup: Timestamp::now(),
             snapshot_path: data_dir.join(SNAPSHOT_PATH),
             last_snapshot: None,
-            improvement_reporting_budget: improvement_issues::REPORTING_BUDGET,
+            improvement_reporting: Arc::default(),
+            improvement_reporting_deadline: improvement_issues::REPORTING_DEADLINE,
         };
         orchestrator.adopt_untyped_holds()?;
         // A crash can occur after accepting an upload but before finishing remote publication.
@@ -216,10 +223,11 @@ impl Orchestrator {
             .ok_or_else(|| OrchestratorError::Invalid(format!("unknown forge {name}")))
     }
 
-    /// The forge's client for improvement reporting, for its issue requests and the pull request
-    /// reads of its delivery checks. They wait for the forge's backoff and for their own, which
-    /// only their requests set (see [`issue_backoff_key`]), so that improvement work never holds
-    /// up pull request work.
+    /// The forge's client for improvement issue requests of the controller, such as the issue
+    /// snapshot of task preparation: on the improvement lane, like
+    /// [`ImprovementReporter`]'s. They wait for the forge's backoff and for their own, which only
+    /// improvement requests set (see [`issue_backoff_key`]), so that they never hold up pull
+    /// request work.
     pub(crate) fn improvement_forge(
         &self,
         name: &str,
@@ -237,17 +245,8 @@ impl Orchestrator {
         }
         Ok(artidezi_forge::improvement_client(
             self.forge_adapter(name)?,
+            artidezi_forge::Deadline::NONE,
         ))
-    }
-
-    /// Persists only the improvement lanes' backoffs: what improvement reporting may set.
-    pub(crate) fn persist_improvement_backoffs(&self) -> Result<()> {
-        for (name, adapter) in &self.forges {
-            if let Some(retry_at) = adapter.issue_retry_after() {
-                self.db.defer_forge(&issue_backoff_key(name), retry_at)?;
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn persist_forge_backoffs(&self) -> Result<()> {

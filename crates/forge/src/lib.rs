@@ -50,6 +50,10 @@ pub enum ForgeError {
     /// the same answer; a narrower read may not.
     #[error("{0}")]
     TooLarge(String),
+    /// The caller's [`Deadline`] passed before the forge answered. A write may still have been
+    /// applied.
+    #[error("the request's deadline passed before the forge answered")]
+    DeadlineExceeded,
     #[error("{0}")]
     Other(String),
 }
@@ -72,12 +76,63 @@ impl ForgeError {
         matches!(
             self,
             Self::Temporary(_)
+                | Self::DeadlineExceeded
                 | Self::RetryAfter {
                     cause: RetryCause::RateLimit | RetryCause::Backoff,
                     ..
                 }
                 | Self::Git(artidezi_git::GitError::Temporary(_))
         )
+    }
+}
+
+/// When a caller's forge requests must have ended. Adapters that support it shorten each request's
+/// timeout to what remains and check it before every request, so a paged listing stops between
+/// pages; [`Deadline::NONE`] keeps their usual timeouts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Deadline(Option<std::time::Instant>);
+
+impl Deadline {
+    pub const NONE: Self = Self(None);
+
+    pub fn at(at: std::time::Instant) -> Self {
+        Self(Some(at))
+    }
+
+    pub fn passed(&self) -> bool {
+        self.0.is_some_and(|at| std::time::Instant::now() >= at)
+    }
+
+    /// An error once the deadline passed.
+    pub fn check(&self) -> Result<()> {
+        if self.passed() {
+            return Err(ForgeError::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
+    /// The timeout of the next request: `limit`, or less when the deadline is nearer; an error
+    /// once it passed, so that no request starts.
+    pub fn timeout(&self, limit: std::time::Duration) -> Result<std::time::Duration> {
+        let Some(at) = self.0 else {
+            return Ok(limit);
+        };
+        let left = at.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(ForgeError::DeadlineExceeded);
+        }
+        Ok(left.min(limit))
+    }
+
+    /// `result`, with a failure after the deadline passed reported as [`ForgeError::DeadlineExceeded`]:
+    /// a request it cut short otherwise fails like a lost connection. A backoff stays itself.
+    pub fn bound<T>(&self, result: Result<T>) -> Result<T> {
+        match result {
+            Err(error) if self.passed() && !matches!(error, ForgeError::RetryAfter { .. }) => {
+                Err(ForgeError::DeadlineExceeded)
+            }
+            result => result,
+        }
     }
 }
 
@@ -644,7 +699,8 @@ pub trait ForgeAdapter: Send + Sync {
     /// sends, token renewals included, sets only [`Self::issue_retry_after`]'s backoff and waits
     /// for both. `None` for adapters without a backoff, whose own methods serve instead; use
     /// [`improvement_client`] to get either.
-    fn improvement_client(&self) -> Option<Box<dyn ImprovementClient + '_>> {
+    /// Every request of the client ends by `deadline`.
+    fn improvement_client(&self, _deadline: Deadline) -> Option<Box<dyn ImprovementClient + '_>> {
         None
     }
     /// URL the orchestrator's git cache fetches from and pushes to.
@@ -848,32 +904,47 @@ pub trait ImprovementClient {
     fn close_issue(&self, remote: &str, number: u64) -> Result<Issue>;
 }
 
-/// The client of improvement reporting for `adapter`: its own lane where it has one, otherwise
-/// the adapter's ordinary methods.
-pub fn improvement_client(adapter: &dyn ForgeAdapter) -> Box<dyn ImprovementClient + '_> {
+/// The client of improvement reporting for `adapter`, whose requests end by `deadline`: its own
+/// lane where it has one, otherwise the adapter's ordinary methods. Those check the deadline only
+/// before each call.
+pub fn improvement_client(
+    adapter: &dyn ForgeAdapter,
+    deadline: Deadline,
+) -> Box<dyn ImprovementClient + '_> {
     adapter
-        .improvement_client()
-        .unwrap_or_else(|| Box::new(SameLane(adapter)))
+        .improvement_client(deadline)
+        .unwrap_or_else(|| Box::new(SameLane(adapter, deadline)))
 }
 
-/// An adapter without a backoff of its own serves improvement reporting with its usual methods.
-struct SameLane<'a>(&'a dyn ForgeAdapter);
+/// An adapter without a backoff of its own serves improvement reporting with its usual methods,
+/// checking the deadline before each.
+pub(crate) struct SameLane<A>(pub(crate) A, pub(crate) Deadline);
 
-impl ImprovementClient for SameLane<'_> {
+impl<A, D> ImprovementClient for SameLane<A>
+where
+    A: std::ops::Deref<Target = D>,
+    D: ForgeAdapter + ?Sized,
+{
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
-        self.0.get_merge_request(remote, number)
+        self.1.check()?;
+        self.1.bound(self.0.get_merge_request(remote, number))
     }
     fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<MergeRequestReview>> {
-        self.0.list_reviews(remote, number)
+        self.1.check()?;
+        self.1.bound(self.0.list_reviews(remote, number))
     }
     fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>> {
-        self.0.proposals_for_branch(remote, branch)
+        self.1.check()?;
+        self.1.bound(self.0.proposals_for_branch(remote, branch))
     }
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
-        self.0.list_open_issues_with_label(remote, label)
+        self.1.check()?;
+        self.1
+            .bound(self.0.list_open_issues_with_label(remote, label))
     }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
-        self.0.get_issue(remote, number)
+        self.1.check()?;
+        self.1.bound(self.0.get_issue(remote, number))
     }
     fn find_own_issues_with_marker(
         &self,
@@ -881,7 +952,9 @@ impl ImprovementClient for SameLane<'_> {
         marker: &str,
         since: Timestamp,
     ) -> Result<Vec<Issue>> {
-        self.0.find_own_issues_with_marker(remote, marker, since)
+        self.1.check()?;
+        self.1
+            .bound(self.0.find_own_issues_with_marker(remote, marker, since))
     }
     fn list_issue_comments(
         &self,
@@ -889,16 +962,21 @@ impl ImprovementClient for SameLane<'_> {
         number: u64,
         since: Option<Timestamp>,
     ) -> Result<Vec<IssueComment>> {
-        self.0.list_issue_comments(remote, number, since)
+        self.1.check()?;
+        self.1
+            .bound(self.0.list_issue_comments(remote, number, since))
     }
     fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
-        self.0.create_issue(remote, issue)
+        self.1.check()?;
+        self.1.bound(self.0.create_issue(remote, issue))
     }
     fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment> {
-        self.0.comment_on_issue(remote, number, body)
+        self.1.check()?;
+        self.1.bound(self.0.comment_on_issue(remote, number, body))
     }
     fn close_issue(&self, remote: &str, number: u64) -> Result<Issue> {
-        self.0.close_issue(remote, number)
+        self.1.check()?;
+        self.1.bound(self.0.close_issue(remote, number))
     }
 }
 

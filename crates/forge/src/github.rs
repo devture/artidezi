@@ -26,6 +26,8 @@ pub struct GithubReader {
     token: Option<String>,
     http: Arc<http::Http>,
     conditional: bool,
+    /// Every request of the reader starts before it, so paged listings stop between pages.
+    deadline: crate::Deadline,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -268,17 +270,18 @@ impl GithubReader {
             token,
             http: Arc::new(http::Http::new(api)),
             conditional: false,
+            deadline: crate::Deadline::NONE,
         }
     }
 
     fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.http.get(path, self.token.as_deref(), self.conditional)
+        self.get_versioned(path).map(|(value, _)| value)
     }
 
     /// A GET with the version of the page it returned; see `Http::get_versioned`.
     fn get_versioned<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<(T, String)> {
         self.http
-            .get_versioned(path, self.token.as_deref(), self.conditional)
+            .get_versioned(path, self.token.as_deref(), self.conditional, self.deadline)
     }
 
     /// Reads every commit status and latest check run on `head`. `excluded_suites` names check

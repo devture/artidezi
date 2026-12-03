@@ -187,13 +187,27 @@ can carry a marker):
 
 Processing a findings document inserts one `improvement_issues` row per finding, state `pending`.
 These rows are processed by their own
-maintenance step, not by the task's delivery: they never change the task's state, gates or holds,
+reporting step, not by the task's delivery: they never change the task's state, gates or holds,
 and the task completes, waits or is held exactly as without the feature.
 
-The step runs last in each maintenance pass, after holds, delivery retries, CI resumptions,
-reconciliation and discovery, so a slow issue forge never delays a verdict in the same pass. It is
-bounded: at most 8 rows per pass, and no row starts once the pass spent 20 seconds on reporting;
-the rest waits for the next pass, oldest first. Every request of the step, issue requests and the
+The step is a periodic job of its own
+([`ImprovementReporter`](../../crates/orchestrator/src/improvement_issues.rs)), run at the
+maintenance interval beside the maintenance pass and, like [digests](attention.md#digest-implementation),
+outside the serialized controller operation: while it waits for a slow issue forge, worker
+results are still ingested and verdicts delivered. It reaches the database through the state
+handle with short transactions, and the forges through their improvement lanes (below) without
+the controller's lock. Passes never overlap: one runs at a time and the next starts after it.
+Pausing automatic work pauses reporting too.
+Before acting on a row, the step reads it again and changes it only from the state it was read in,
+so a change made meanwhile by maintenance, such as its task retiring, wins. Later steps that send
+forge requests for these rows (fix scheduling, issue reconciliation) belong to the same job and
+follow the same rules.
+
+A pass is bounded: at most 8 rows, and a deadline of five minutes. No request starts after the
+deadline, every request's timeout is shortened to what is left of it, and paged listings check it
+between pages. A row cut short by the deadline stays as it was and continues in the next pass,
+without counting as a retry; a write whose response was lost is found by its marker, as below.
+The rest waits for the next pass, oldest first. Every request of the step, issue requests and the
 pull request reads of its delivery check below alike, also has a backoff of its own. On GitHub the
 adapter hands the step a client on a separate HTTP lane with its own token cache, so even token
 renewals go through it: a rate limit or refusal there sets only that lane's backoff, stored beside

@@ -136,12 +136,8 @@ impl Orchestrator {
         report.discovered.extend(follow_up.queued);
         report.errors.extend(discovery.errors);
         report.errors.extend(follow_up.errors);
-        // Its own delivery, after every step that delivers verdicts: it never changes a task, its
-        // requests have a backoff of their own, and a time budget bounds it.
-        match self.report_improvement_issues_at(now) {
-            Ok(errors) => report.errors.extend(errors),
-            Err(error) => report.errors.push(format!("improvement issues: {error}")),
-        }
+        // Improvement issues are reported by their own job, outside this exclusive operation:
+        // see `ImprovementReporter`.
         Ok(report)
     }
 

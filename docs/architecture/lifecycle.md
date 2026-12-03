@@ -209,6 +209,9 @@ independently of the serialized forge timer. The default lease is 120 seconds; a
 worker can lease a replacement after expiry and its next poll. This timing assumes a responsive
 controller, database and local storage. An alive supervisor can still heartbeat while a command
 is stuck; command timeouts and the independent frozen execution ceiling bound that case.
+[Improvement issue reporting](improvements.md#reporting-is-its-own-delivery) is also kept out of
+the serialized operation: it uses the state handle and its own forge lane, so its forge requests
+never delay result ingestion or verdict delivery.
 
 A worker retries its downloads, uploads and report for up to one lease TTL while the orchestrator
 is unreachable, so a restart doesn't discard the attempt.

@@ -194,7 +194,7 @@ fn findings_are_recorded_once_each_after_the_verdict() {
             .is_empty()
     );
 
-    let report = w.orchestrator.tick().unwrap();
+    let report = pass(&mut w.orchestrator, Timestamp::now());
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(findings_of(&w, &task).state, FindingsState::Processed);
     let issues = w.orchestrator.db.list_improvement_issues(&task.id).unwrap();
@@ -218,7 +218,7 @@ fn findings_are_recorded_once_each_after_the_verdict() {
     assert!(event_kinds(&w, &task).contains(&"improvement.write_refused".to_owned()));
 
     // Another pass finds nothing left to do.
-    w.orchestrator.tick().unwrap();
+    pass(&mut w.orchestrator, Timestamp::now());
     assert_eq!(
         w.orchestrator
             .db
@@ -236,7 +236,7 @@ fn dry_run_findings_would_open_and_absent_findings_are_missing() {
     let task = assess(&mut w);
     let script = agent(&w, "approve_untouched", Some(FINDINGS));
     assert_eq!(w.work(&script), AttemptState::Valid);
-    w.orchestrator.tick().unwrap();
+    pass(&mut w.orchestrator, Timestamp::now());
     let issues = w.orchestrator.db.list_improvement_issues(&task.id).unwrap();
     assert_eq!(issues.len(), 2);
     assert!(
@@ -254,7 +254,7 @@ fn dry_run_findings_would_open_and_absent_findings_are_missing() {
     assert_eq!(findings.state, FindingsState::Missing);
     assert!(findings.document.is_none());
     assert!(event_kinds(&w, &task).contains(&"improvement.findings_missing".to_owned()));
-    w.orchestrator.tick().unwrap();
+    pass(&mut w.orchestrator, Timestamp::now());
     assert_eq!(findings_of(&w, &task).state, FindingsState::Missing);
 }
 
@@ -282,7 +282,7 @@ fn invalid_documents_are_rejected_whole_without_touching_the_verdict() {
             w.orchestrator.db.get_task(&task.id).unwrap().state,
             TaskState::Done
         );
-        w.orchestrator.tick().unwrap();
+        pass(&mut w.orchestrator, Timestamp::now());
         let findings = findings_of(&w, &task);
         assert_eq!(findings.state, FindingsState::Rejected, "{reason}");
         assert!(
@@ -308,7 +308,7 @@ fn outcomes_without_a_verdict_ignore_findings_and_manual_tasks_offer_none() {
     let task = assess(&mut w);
     let script = agent(&w, "needs_human", Some(FINDINGS));
     assert_eq!(w.work(&script), AttemptState::Valid);
-    w.orchestrator.tick().unwrap();
+    pass(&mut w.orchestrator, Timestamp::now());
     let findings = findings_of(&w, &task);
     assert_eq!(findings.state, FindingsState::Ignored);
     assert!(findings.reason.unwrap().contains("needs_human"));
@@ -563,6 +563,15 @@ fn issues_titled(w: &World, remote: &str, title: &str) -> Vec<Issue> {
         .collect()
 }
 
+/// A maintenance pass, then a reporting pass, as the server runs them; with both passes' problems.
+fn pass(o: &mut Orchestrator, at: Timestamp) -> artidezi_orchestrator::maintenance::TickReport {
+    let mut report = o.tick_at(at).unwrap();
+    report
+        .errors
+        .extend(o.report_improvement_issues_at(at).unwrap());
+    report
+}
+
 fn later(minutes: i64) -> Timestamp {
     Timestamp::now() + SignedDuration::from_mins(minutes)
 }
@@ -577,7 +586,7 @@ fn undelivered(w: &mut World, findings: &str) -> Task {
         w.orchestrator.db.get_task(&task.id).unwrap().state,
         TaskState::WaitingToRetry
     );
-    let report = w.orchestrator.tick().unwrap();
+    let report = pass(&mut w.orchestrator, Timestamp::now());
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     task
 }
@@ -599,7 +608,7 @@ fn issues_open_once_the_verdict_was_delivered() {
     assert!(issues_titled(&w, "org/role", "Drop the ignored legacy option").is_empty());
 
     // The delivery retry publishes the verdict; the same pass opens the issues.
-    let report = w.orchestrator.tick_at(later(60)).unwrap();
+    let report = pass(&mut w.orchestrator, later(60));
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(
         w.orchestrator.db.get_task(&task.id).unwrap().state,
@@ -642,7 +651,7 @@ fn issues_open_once_the_verdict_was_delivered() {
     assert_eq!(events_of(&w, &task, "improvement.issue_opened").len(), 2);
 
     // Nothing is written twice.
-    w.orchestrator.tick_at(later(120)).unwrap();
+    pass(&mut w.orchestrator, later(120));
     assert_eq!(
         issues_titled(&w, "org/role", "Drop the ignored legacy option").len(),
         1
@@ -657,7 +666,7 @@ fn findings_of_a_task_retired_before_delivery_are_superseded() {
     grant(&w);
     let task = undelivered(&mut w, FINDINGS);
     w.orchestrator.close_task(&task.id, "operator").unwrap();
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, later(60));
     assert_eq!(
         states(&w, &task),
         vec![
@@ -677,8 +686,8 @@ fn dry_runs_write_nothing() {
     let task = assess(&mut w);
     let script = agent(&w, "approve_untouched", Some(FINDINGS));
     assert_eq!(w.work(&script), AttemptState::Valid);
-    w.orchestrator.tick().unwrap();
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, Timestamp::now());
+    pass(&mut w.orchestrator, later(60));
     assert_eq!(
         states(&w, &task),
         vec![
@@ -711,7 +720,7 @@ fn writes_need_current_authority_and_the_frozen_forge_identity() {
         .unwrap()
         .report_repositories
         .clear();
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, later(60));
     let reported = rows(&w, &task);
     assert_eq!(reported[0].state, ImprovementIssueState::Open);
     assert_eq!(reported[1].state, ImprovementIssueState::Refused);
@@ -748,10 +757,10 @@ fn writes_need_current_authority_and_the_frozen_forge_identity() {
         let task = undelivered(&mut w, FINDINGS);
         w.forge.fail_next_issue_write("org/role");
         w.forge.fail_next_issue_write("org/playbook");
-        w.orchestrator.tick_at(later(60)).unwrap();
+        pass(&mut w.orchestrator, later(60));
         assert_eq!(rows(&w, &task)[0].retry_count, 1);
         change(&mut w.orchestrator.config);
-        w.orchestrator.tick_at(later(120)).unwrap();
+        pass(&mut w.orchestrator, later(120));
         assert_eq!(
             states(&w, &task),
             vec![
@@ -767,7 +776,7 @@ fn writes_need_current_authority_and_the_frozen_forge_identity() {
             "{reason}"
         );
         // A refusal is final: nothing is retried.
-        w.orchestrator.tick_at(later(240)).unwrap();
+        pass(&mut w.orchestrator, later(240));
         assert_eq!(events_of(&w, &task, "improvement.write_refused").len(), 2);
         assert!(issues_titled(&w, "org/role", "Drop the ignored legacy option").is_empty());
     }
@@ -790,7 +799,7 @@ fn an_open_issue_with_the_same_title_is_a_duplicate() {
             "Seen it too.",
         ),
     );
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, later(60));
     let rows = rows(&w, &task);
     assert_eq!(rows[0].state, ImprovementIssueState::DuplicateTitle);
     assert_eq!(rows[0].issue_number, None);
@@ -813,7 +822,7 @@ fn lost_responses_are_recovered_by_marker_and_temporary_failures_retry() {
     let task = undelivered(&mut w, FINDINGS);
     w.forge.lose_next_issue_response("org/role");
     w.forge.fail_next_issue_write("org/playbook");
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, later(60));
     let pending = rows(&w, &task);
     assert!(
         pending
@@ -831,10 +840,10 @@ fn lost_responses_are_recovered_by_marker_and_temporary_failures_retry() {
     assert!(issues_titled(&w, "org/playbook", "Stop passing the legacy option").is_empty());
 
     // Not before the retry time.
-    w.orchestrator.tick_at(later(61)).unwrap();
+    pass(&mut w.orchestrator, later(61));
     assert_eq!(events_of(&w, &task, "improvement.retry_scheduled").len(), 2);
 
-    w.orchestrator.tick_at(later(120)).unwrap();
+    pass(&mut w.orchestrator, later(120));
     let rows = rows(&w, &task);
     assert!(rows.iter().all(|r| r.state == ImprovementIssueState::Open));
     let recovered = issues_titled(&w, "org/role", "Drop the ignored legacy option");
@@ -855,12 +864,12 @@ fn a_marker_on_an_issue_that_does_not_match_the_plan_is_a_conflict() {
     grant(&w);
     let task = undelivered(&mut w, FINDINGS);
     w.forge.lose_next_issue_response("org/role");
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, later(60));
     // Someone retitled the issue before the retry could recognize it.
     let mut issue = issues_titled(&w, "org/role", "Drop the ignored legacy option").remove(0);
     issue.title = "Something else".into();
     w.forge.put_issue("org/role", issue.clone());
-    w.orchestrator.tick_at(later(120)).unwrap();
+    pass(&mut w.orchestrator, later(120));
     let row = &rows(&w, &task)[0];
     assert_eq!(row.state, ImprovementIssueState::Conflict);
     assert_eq!(row.issue_number, None);
@@ -889,10 +898,10 @@ fn temporary_failures_end_once_the_retries_are_used() {
     grant(&w);
     let task = undelivered(&mut w, FINDINGS);
     w.forge.fail_next_issue_write("org/role");
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, later(60));
     assert_eq!(rows(&w, &task)[0].retry_count, 1);
     w.forge.fail_next_issue_write("org/role");
-    w.orchestrator.tick_at(later(120)).unwrap();
+    pass(&mut w.orchestrator, later(120));
     let row = &rows(&w, &task)[0];
     assert_eq!(row.state, ImprovementIssueState::Failed);
     let failed = events_of(&w, &task, "improvement.issue_failed");
@@ -936,7 +945,7 @@ fn covered_findings_comment_new_evidence_only_on_artidezis_issues() {
      {"kind": "covered", "repository": "role", "issue": 70}]}"#;
     let task = undelivered(&mut w, findings);
     w.forge.lose_next_issue_response("org/role");
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, later(60));
     // A person's issue and a reference without new evidence write nothing.
     assert_eq!(
         states(&w, &task),
@@ -960,7 +969,7 @@ fn covered_findings_comment_new_evidence_only_on_artidezis_issues() {
     );
 
     // The lost comment response is recovered by its marker, without a second comment.
-    w.orchestrator.tick_at(later(120)).unwrap();
+    pass(&mut w.orchestrator, later(120));
     assert_eq!(states(&w, &task)[0], ImprovementIssueState::Covered);
     let comments = w.forge.list_issue_comments("org/role", 70, None).unwrap();
     assert_eq!(comments.len(), 1);
@@ -1013,7 +1022,7 @@ fn a_rate_limited_issue_forge_never_holds_up_a_verdict() {
     )
     .unwrap();
     w.forge.rate_limit_next_issue_request(until);
-    w.orchestrator.tick().unwrap();
+    pass(&mut w.orchestrator, Timestamp::now());
     let rows = rows(&w, &delivered);
     assert!(
         rows.iter()
@@ -1031,7 +1040,7 @@ fn a_rate_limited_issue_forge_never_holds_up_a_verdict() {
     );
     // The waiting verdict is delivered on its retry, while the issues still wait.
     let requests = w.forge.issue_requests();
-    let report = w.orchestrator.tick_at(later(60)).unwrap();
+    let report = pass(&mut w.orchestrator, later(60));
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(
         w.orchestrator.db.get_task(&waiting.id).unwrap().state,
@@ -1046,32 +1055,120 @@ fn a_rate_limited_issue_forge_never_holds_up_a_verdict() {
     );
 }
 
+/// Labelled open issues in the role's repository, so that the duplicate-title listing of every
+/// row reads one page per issue.
+fn crowd_the_issue_listing(w: &World, issues: u64) {
+    for number in 0..issues {
+        w.forge.put_issue(
+            "org/role",
+            forge_issue(
+                900 + number,
+                &format!("Earlier debt {number}"),
+                "ann",
+                "artidezi-improvement",
+                "x",
+            ),
+        );
+    }
+    w.forge.page_issue_listings(1);
+}
+
 #[test]
-fn a_slow_issue_forge_reports_within_its_budget_and_after_deliveries() {
+fn a_slow_issue_forge_never_holds_up_a_worker_result_or_its_verdict() {
     let mut w = World::new();
     enable(&mut w, PullRequestMode::Publish);
     grant(&w);
-    let (delivered, waiting) = delivered_and_waiting(&mut w);
-    w.forge
-        .delay_issue_requests(std::time::Duration::from_millis(20));
-    w.orchestrator.improvement_reporting_budget = std::time::Duration::from_millis(1);
-    // One row per pass: the budget is used up by the first.
+    let delivered = assess(&mut w);
+    let script = agent(&w, "approve_untouched", Some(FINDINGS));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    // Records the findings, without reporting them.
     w.orchestrator.tick().unwrap();
+    let waiting = assess_branch(&mut w, "renovate/other");
+    // Every row's listing reads six slow pages.
+    crowd_the_issue_listing(&w, 5);
+    w.forge
+        .delay_issue_requests(std::time::Duration::from_millis(300));
+    let requests = w.forge.issue_requests();
+    let reporter = w.orchestrator.improvement_reporter();
+    let pass = std::thread::spawn(move || reporter.report_at(Timestamp::now()));
+    while w.forge.issue_requests() == requests {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // One pass at a time: another one does not start while it runs.
     assert_eq!(
-        states(&w, &delivered),
-        vec![ImprovementIssueState::Open, ImprovementIssueState::Pending]
+        w.orchestrator
+            .improvement_reporter()
+            .report_at(Timestamp::now())
+            .unwrap(),
+        None
     );
-    // The waiting verdict is delivered first in the next pass; reporting goes on after it.
-    let report = w.orchestrator.tick_at(later(60)).unwrap();
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    // The worker's result is ingested and its verdict delivered while the pass still runs.
+    let script = agent(
+        &w,
+        "approve_untouched",
+        Some(r#"{"schema_version": 1, "improvements": []}"#),
+    );
+    assert_eq!(w.work(&script), AttemptState::Valid);
     assert_eq!(
         w.orchestrator.db.get_task(&waiting.id).unwrap().state,
         TaskState::Done
     );
-    let published = events_of(&w, &waiting, "assessment.published")[0].id;
-    let opened = events_of(&w, &delivered, "improvement.issue_opened");
-    assert_eq!(opened.len(), 2);
-    assert!(opened[1].id > published);
+    assert!(!events_of(&w, &waiting, "assessment.published").is_empty());
+    assert!(!pass.is_finished());
+    let errors = pass.join().unwrap().unwrap().unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        states(&w, &delivered),
+        vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
+    );
+}
+
+#[test]
+fn a_reporting_pass_ends_by_its_deadline_and_the_next_one_goes_on() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = assess(&mut w);
+    let script = agent(&w, "approve_untouched", Some(FINDINGS));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    w.orchestrator.tick().unwrap();
+    // The first row's listing takes eleven pages of 50 ms, the pass 200 ms at most.
+    crowd_the_issue_listing(&w, 10);
+    let requests = w.forge.issue_requests();
+    w.forge
+        .delay_issue_requests(std::time::Duration::from_millis(50));
+    w.orchestrator.improvement_reporting_deadline = std::time::Duration::from_millis(200);
+    let started = std::time::Instant::now();
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(Timestamp::now())
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_millis(400));
+    assert!(
+        errors.iter().any(|error| error.contains("deadline")),
+        "{errors:?}"
+    );
+    // The row is left as it was: an interrupted pass is no failed try.
+    assert!(rows(&w, &task).iter().all(|row| {
+        row.state == ImprovementIssueState::Pending
+            && row.retry_count == 0
+            && row.next_attempt_at.is_none()
+    }));
+    assert!(events_of(&w, &task, "improvement.issue_planned").is_empty());
+    assert!(events_of(&w, &task, "improvement.retry_scheduled").is_empty());
+    // Requests stop at the deadline rather than reading the rest of the listing.
+    assert!(w.forge.issue_requests() - requests < 6);
+
+    w.orchestrator.improvement_reporting_deadline = std::time::Duration::from_secs(30);
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(Timestamp::now())
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        states(&w, &task),
+        vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
+    );
 }
 
 #[test]
@@ -1118,7 +1215,7 @@ fn rows_waiting_for_their_verdict_never_hold_up_later_findings() {
         w.orchestrator.db.get_task(&delivered.id).unwrap().state,
         TaskState::Done
     );
-    let report = w.orchestrator.tick().unwrap();
+    let report = pass(&mut w.orchestrator, Timestamp::now());
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     for task in &held {
         let states = states(&w, task);
@@ -1156,13 +1253,13 @@ fn a_finding_cannot_forge_another_findings_marker() {
          JSON\n",
     );
     assert_eq!(w.work(&script), AttemptState::Valid);
-    w.orchestrator.tick().unwrap();
+    pass(&mut w.orchestrator, Timestamp::now());
     let first = rows(&w, &task)[0].finding_id.clone();
     let marker = format!("<!-- artidezi:improvement:{first} -->");
     // The verdict is delivered; the first finding's write fails before it is applied, while the
     // second opens its issue.
     w.forge.fail_next_issue_write("org/role");
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, later(60));
     assert_eq!(
         states(&w, &task),
         vec![ImprovementIssueState::Pending, ImprovementIssueState::Open]
@@ -1171,7 +1268,7 @@ fn a_finding_cannot_forge_another_findings_marker() {
     assert_eq!(other.body.matches("<!-- artidezi:").count(), 1);
     assert!(!other.body.contains(&marker));
     // The retry finds no issue of its own and opens it, rather than a conflict.
-    w.orchestrator.tick_at(later(120)).unwrap();
+    pass(&mut w.orchestrator, later(120));
     assert_eq!(
         states(&w, &task),
         vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
@@ -1201,7 +1298,7 @@ fn a_verdict_delivered_just_before_a_crash_still_reports_its_findings() {
     assert_eq!(events_of(&w, &task, "assessment.comment_planned").len(), 1);
     // Then the source closes, and the delivery retry retires the task without a receipt.
     w.forge.close_as_person("org/role", number);
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, later(60));
     assert!(
         w.orchestrator
             .db
@@ -1239,7 +1336,7 @@ fn an_unreadable_forge_leaves_a_retired_tasks_findings_pending() {
     w.forge.close_as_person("org/role", number);
     // The review listing fails, so nothing tells whether the verdict was delivered.
     w.forge.fail_next_reviews("org/role");
-    let report = w.orchestrator.tick().unwrap();
+    let report = pass(&mut w.orchestrator, Timestamp::now());
     assert!(
         report
             .errors
@@ -1259,10 +1356,10 @@ fn an_unreadable_forge_leaves_a_retired_tasks_findings_pending() {
     let rows = rows(&w, &task);
     assert!(rows.iter().all(|row| row.retry_count == 1));
     let reads = w.forge.review_reads();
-    w.orchestrator.tick().unwrap();
+    pass(&mut w.orchestrator, Timestamp::now());
     assert_eq!(w.forge.review_reads(), reads);
     // The retry's read finds the review.
-    w.orchestrator.tick_at(later(60)).unwrap();
+    pass(&mut w.orchestrator, later(60));
     assert_eq!(
         states(&w, &task),
         vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
@@ -1290,7 +1387,7 @@ fn a_rate_limited_delivery_check_leaves_the_forges_own_backoff_alone() {
     )
     .unwrap();
     w.forge.rate_limit_next_issue_request(until);
-    w.orchestrator.tick().unwrap();
+    pass(&mut w.orchestrator, Timestamp::now());
     assert!(rows(&w, &task).iter().all(|row| {
         row.state == ImprovementIssueState::Pending
             && row.next_attempt_at.is_some_and(|at| at >= until)
@@ -1337,7 +1434,7 @@ fn a_delivery_that_cannot_be_confirmed_supersedes_the_findings_once_the_retries_
     w.forge.deny_reviews("org/role");
     let reads = w.forge.review_reads();
     for minutes in [0, 60, 120] {
-        w.orchestrator.tick_at(later(minutes)).unwrap();
+        pass(&mut w.orchestrator, later(minutes));
     }
     // One check, two retries, and no check while the rows wait.
     assert_eq!(w.forge.review_reads() - reads, 3);
@@ -1360,7 +1457,7 @@ fn a_delivery_that_cannot_be_confirmed_supersedes_the_findings_once_the_retries_
     );
     assert!(events_of(&w, &task, "improvement.delivery_observed").is_empty());
     // Settled rows are never checked again.
-    w.orchestrator.tick_at(later(600)).unwrap();
+    pass(&mut w.orchestrator, later(600));
     assert_eq!(w.forge.review_reads() - reads, 3);
 }
 
@@ -1426,7 +1523,7 @@ fn a_revisions_findings_link_the_commits_it_assessed() {
             .base_commit,
         advanced
     );
-    let report = w.orchestrator.tick().unwrap();
+    let report = pass(&mut w.orchestrator, Timestamp::now());
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let issue = &issues_titled(&w, "org/playbook", "Stop passing the legacy option")[0];
     assert!(

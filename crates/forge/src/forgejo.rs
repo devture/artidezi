@@ -17,6 +17,7 @@ use crate::*;
 
 mod ci_logs;
 
+#[derive(Clone)]
 pub struct ForgejoForge {
     /// Instance root, for example `https://code.example.org`. No trailing slash.
     base_url: String,
@@ -31,7 +32,12 @@ pub struct ForgejoForge {
     without_checks: SourceActionsWithoutChecks,
     /// Repositories where this adapter may open, comment on and close improvement issues.
     issue_writes: IssueWriteRepositories,
+    /// Bounds the requests of improvement reporting's copy of the adapter.
+    deadline: crate::Deadline,
 }
+
+/// The timeout of one request, unless a caller's deadline is nearer.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Pages of commit statuses read before refusing an incomplete listing.
 const MAX_STATUS_PAGES: u32 = 10;
@@ -306,7 +312,7 @@ fn summarize_statuses(statuses: &[StatusEntry]) -> ChecksState {
 impl ForgejoForge {
     pub fn new(base_url: &str, token: &str, bot_login: &str) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .timeout_global(Some(REQUEST_TIMEOUT))
             .http_status_as_error(false)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
@@ -324,7 +330,21 @@ impl ForgejoForge {
             merge_authors: SourceMergeAuthors::default(),
             without_checks: SourceActionsWithoutChecks::default(),
             issue_writes: IssueWriteRepositories::default(),
+            deadline: crate::Deadline::NONE,
         }
+    }
+
+    /// `request`, timed out by the deadline when that is nearer; an error once it passed.
+    fn timed<B>(&self, request: ureq::RequestBuilder<B>) -> Result<ureq::RequestBuilder<B>> {
+        let timeout = self.deadline.timeout(REQUEST_TIMEOUT)?;
+        Ok(request.config().timeout_global(Some(timeout)).build())
+    }
+
+    /// A failed request, as a missed deadline when the deadline cut it short.
+    fn lost(&self, error: ureq::Error) -> ForgeError {
+        self.deadline
+            .bound::<()>(Err(transport_error(error)))
+            .unwrap_err()
     }
 
     /// Issue writes, derived from configuration like the source action sets. Without it the
@@ -388,16 +408,15 @@ impl ForgejoForge {
 
     fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         let mut response = self
-            .agent
-            .get(self.api(path))
+            .timed(self.agent.get(self.api(path)))?
             .header("Authorization", &self.auth())
             .call()
-            .map_err(transport_error)?;
+            .map_err(|e| self.lost(e))?;
         let status = response.status().as_u16();
         let body = response
             .body_mut()
             .read_to_string()
-            .map_err(transport_error)?;
+            .map_err(|e| self.lost(e))?;
         self.check(status, &body, path)?;
         serde_json::from_str(&body).map_err(|e| ForgeError::Other(format!("{path}: bad JSON: {e}")))
     }
@@ -411,11 +430,10 @@ impl ForgejoForge {
         let separator = if path.contains('?') { '&' } else { '?' };
         let url = format!("{path}{separator}limit=50&page={page}");
         let mut response = self
-            .agent
-            .get(self.api(&url))
+            .timed(self.agent.get(self.api(&url)))?
             .header("Authorization", &self.auth())
             .call()
-            .map_err(transport_error)?;
+            .map_err(|e| self.lost(e))?;
         let status = response.status().as_u16();
         let total = response
             .headers()
@@ -425,7 +443,7 @@ impl ForgejoForge {
         let body = response
             .body_mut()
             .read_to_string()
-            .map_err(transport_error)?;
+            .map_err(|e| self.lost(e))?;
         self.check(status, &body, path)?;
         let batch: Vec<T> = serde_json::from_str(&body)
             .map_err(|e| ForgeError::Other(format!("{path}: bad JSON: {e}")))?;
@@ -527,15 +545,16 @@ impl ForgejoForge {
             "PATCH" => self.agent.patch(self.api(path)),
             _ => unreachable!("unsupported method"),
         };
-        let mut response = request
+        let mut response = self
+            .timed(request)?
             .header("Authorization", &self.auth())
             .send_json(payload)
-            .map_err(transport_error)?;
+            .map_err(|e| self.lost(e))?;
         let status = response.status().as_u16();
         let body = response
             .body_mut()
             .read_to_string()
-            .map_err(transport_error)?;
+            .map_err(|e| self.lost(e))?;
         self.check(status, &body, path)?;
         Ok(body)
     }
@@ -629,16 +648,15 @@ impl ForgejoForge {
     /// A GET whose status the caller interprets.
     fn get_status(&self, path: &str) -> Result<(u16, String)> {
         let mut response = self
-            .agent
-            .get(self.api(path))
+            .timed(self.agent.get(self.api(path)))?
             .header("Authorization", &self.auth())
             .call()
-            .map_err(transport_error)?;
+            .map_err(|e| self.lost(e))?;
         let status = response.status().as_u16();
         let body = response
             .body_mut()
             .read_to_string()
-            .map_err(transport_error)?;
+            .map_err(|e| self.lost(e))?;
         Ok((status, body))
     }
 
@@ -1168,6 +1186,18 @@ impl ForgeAdapter for ForgejoForge {
         Ok(pull.base.name)
     }
 
+    /// A copy whose requests end by `deadline`. Forgejo and Gitea keep no backoff, so its lane is
+    /// the adapter's own.
+    fn improvement_client(
+        &self,
+        deadline: crate::Deadline,
+    ) -> Option<Box<dyn crate::ImprovementClient + '_>> {
+        let copy = Self {
+            deadline,
+            ..self.clone()
+        };
+        Some(Box::new(crate::SameLane(Box::new(copy), deadline)))
+    }
     fn issue_writes_allowed_for(&self, remote: &str) -> bool {
         self.issue_writes.permits(remote)
     }
@@ -2140,6 +2170,40 @@ mod tests {
         }
         assert!(forge.issue_writes_allowed_for("O/Granted"));
         assert!(!forge.issue_writes_allowed_for("o/r"));
+    }
+
+    #[test]
+    fn improvement_requests_end_by_their_deadline() {
+        // Accepts connections and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(Mutex::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                *count.lock().unwrap() += 1;
+                held.push(stream);
+            }
+        });
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        let started = std::time::Instant::now();
+        let deadline = crate::Deadline::at(started + std::time::Duration::from_millis(200));
+        let client = forge.improvement_client(deadline).unwrap();
+        assert!(matches!(
+            client.list_open_issues_with_label("o/r", "artidezi-improvement"),
+            Err(ForgeError::DeadlineExceeded)
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let sent = *accepted.lock().unwrap();
+        assert_eq!(sent, 1);
+        // Once it passed, nothing is sent.
+        assert!(matches!(
+            client.get_issue("o/r", 1),
+            Err(ForgeError::DeadlineExceeded)
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(*accepted.lock().unwrap(), sent);
     }
 
     #[test]

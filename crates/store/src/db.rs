@@ -144,6 +144,10 @@ impl Db {
         self.connection().list_improvement_issues(task_id)
     }
 
+    pub fn get_improvement_issue(&self, finding_id: &str) -> Result<Option<ImprovementIssue>> {
+        self.connection().get_improvement_issue(finding_id)
+    }
+
     pub fn reportable_improvement_attempts(&self, now: Timestamp) -> Result<Vec<String>> {
         self.connection().reportable_improvement_attempts(now)
     }

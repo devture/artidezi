@@ -154,13 +154,7 @@ impl Orchestrator {
 
     /// Limits and delays for delivering results of `task`, from the current configuration.
     pub(crate) fn delivery_retries(&self, task: &Task) -> DeliveryRetries {
-        self.config
-            .projects
-            .get(&task.project)
-            .and_then(|project| project.pull_requests.as_ref())
-            .map_or_else(DeliveryRetries::default, |discovery| {
-                discovery.retries.delivery
-            })
+        delivery_retries(&self.config, task)
     }
 
     /// Delivery retries scheduled for this result since a person last asked for one.
@@ -803,4 +797,15 @@ impl From<&OrchestratorError> for Interruption {
 pub(crate) struct HoldsReport {
     pub moved: Vec<(String, TaskState)>,
     pub errors: Vec<String>,
+}
+
+/// Limits and delays for delivering results of `task`, from `config`.
+pub(crate) fn delivery_retries(config: &artidezi_config::Config, task: &Task) -> DeliveryRetries {
+    config
+        .projects
+        .get(&task.project)
+        .and_then(|project| project.pull_requests.as_ref())
+        .map_or_else(DeliveryRetries::default, |discovery| {
+            discovery.retries.delivery
+        })
 }

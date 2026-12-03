@@ -70,6 +70,8 @@ struct State {
     issue_backoff: Option<Timestamp>,
     /// How long every issue request takes.
     issue_delay: std::time::Duration,
+    /// Issues per page of a labelled issue listing; one page when zero.
+    issue_page_size: usize,
     issue_requests: u64,
 }
 
@@ -79,6 +81,8 @@ struct State {
 pub struct FakeForge {
     root: PathBuf,
     state: Arc<Mutex<State>>,
+    /// Bounds issue requests, as for improvement reporting's lane.
+    deadline: Deadline,
 }
 
 fn check_results(checks: ChecksState) -> Option<Vec<CheckResult>> {
@@ -108,6 +112,7 @@ impl FakeForge {
                 next_number: 1,
                 ..Default::default()
             })),
+            deadline: Deadline::NONE,
         }
     }
 
@@ -417,10 +422,20 @@ impl FakeForge {
         self.state.lock().unwrap().issue_requests
     }
 
-    /// The delay, rate limit and backoff every issue request goes through first.
+    /// Makes labelled issue listings take one issue request per `size` issues, as pages.
+    pub fn page_issue_listings(&self, size: usize) {
+        self.state.lock().unwrap().issue_page_size = size;
+    }
+
+    /// The delay, rate limit and backoff every issue request goes through first. A delay longer
+    /// than what is left of the deadline times the request out there.
     fn issue_lane(&self) -> Result<()> {
         let delay = self.state.lock().unwrap().issue_delay;
-        std::thread::sleep(delay);
+        let wait = self.deadline.timeout(delay)?;
+        std::thread::sleep(wait);
+        if wait < delay {
+            return Err(ForgeError::DeadlineExceeded);
+        }
         let mut state = self.state.lock().unwrap();
         if let Some(retry_at) = state.issue_backoff
             && retry_at > Timestamp::now()
@@ -617,8 +632,11 @@ impl ForgeAdapter for FakeForge {
     fn issue_retry_after(&self) -> Option<Timestamp> {
         self.state.lock().unwrap().issue_backoff
     }
-    fn improvement_client(&self) -> Option<Box<dyn ImprovementClient + '_>> {
-        Some(Box::new(FakeLane(self)))
+    fn improvement_client(&self, deadline: Deadline) -> Option<Box<dyn ImprovementClient + '_>> {
+        Some(Box::new(FakeLane(FakeForge {
+            deadline,
+            ..self.clone()
+        })))
     }
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
         self.issue_lane()?;
@@ -635,6 +653,14 @@ impl ForgeAdapter for FakeForge {
             return Err(ForgeError::TooLarge(format!(
                 "issues: more than {OBSERVATION_LISTING_LIMIT} entries; too large to read"
             )));
+        }
+        let pages = issues
+            .len()
+            .checked_div(state.issue_page_size)
+            .map_or(1, |full| full + 1);
+        drop(state);
+        for _ in 1..pages {
+            self.issue_lane()?;
         }
         Ok(issues)
     }
@@ -1105,9 +1131,9 @@ impl ForgeAdapter for FakeForge {
 
 /// Improvement reporting's lane, as on GitHub: its pull request reads also go through the issue
 /// lane's delay, rate limit and backoff.
-struct FakeLane<'a>(&'a FakeForge);
+struct FakeLane(FakeForge);
 
-impl ImprovementClient for FakeLane<'_> {
+impl ImprovementClient for FakeLane {
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
         self.0.issue_lane()?;
         self.0.get_merge_request(remote, number)

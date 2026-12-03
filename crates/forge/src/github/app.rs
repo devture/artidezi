@@ -22,11 +22,11 @@ use super::{
     validate_source,
 };
 use crate::{
-    CheckResult, CheckResultKind, ChecksState, CiJobLog, ExpectedProposal, ForgeAdapter,
-    ForgeError, Issue, IssueComment, IssueLookup, IssueState, IssueWriteRepositories, MergeMethod,
-    MergeRequestInfo, MergeRequestListing, MergeRequestState, MergeRequestSummary, NewIssue,
-    NewMergeRequest, Result, RetryCause, SourceActionsWithoutChecks, SourceMergeAuthors,
-    source_checks_permit,
+    CheckResult, CheckResultKind, ChecksState, CiJobLog, Deadline, ExpectedProposal, ForgeAdapter,
+    ForgeError, ImprovementClient as _, Issue, IssueComment, IssueLookup, IssueState,
+    IssueWriteRepositories, MergeMethod, MergeRequestInfo, MergeRequestListing, MergeRequestState,
+    MergeRequestSummary, NewIssue, NewMergeRequest, Result, RetryCause, SourceActionsWithoutChecks,
+    SourceMergeAuthors, source_checks_permit,
 };
 use artidezi_contract::common::CommitSha;
 use artidezi_git::cache::HttpsCredentials;
@@ -348,7 +348,7 @@ impl GithubForge {
         } else {
             Lane::Shared
         };
-        self.scoped_token_on(remote, scope, lane)
+        self.scoped_token_on(remote, scope, lane, Deadline::NONE)
     }
 
     fn lane_http(&self, lane: Lane) -> &Arc<Http> {
@@ -368,7 +368,13 @@ impl GithubForge {
     }
 
     /// A token of `scope` from `lane`'s cache, renewed through that lane.
-    fn scoped_token_on(&self, remote: &str, scope: TokenScope, lane: Lane) -> Result<String> {
+    fn scoped_token_on(
+        &self,
+        remote: &str,
+        scope: TokenScope,
+        lane: Lane,
+        deadline: Deadline,
+    ) -> Result<String> {
         let http = self.lane_http(lane).as_ref();
         self.remote(remote)?;
         if matches!(
@@ -406,7 +412,7 @@ impl GithubForge {
         }
         // Recheck installation identity/permission changes whenever a repository token is renewed.
         let jwt = self.jwt()?;
-        let app: App = http.get("/app", Some(&jwt), false)?;
+        let (app, _): (App, _) = http.get_versioned("/app", Some(&jwt), false, deadline)?;
         if app.client_id != self.identity.client_id
             || format!("{}[bot]", app.slug) != self.identity.bot_login
         {
@@ -414,10 +420,11 @@ impl GithubForge {
                 "GitHub App identity does not match client_id/bot_login",
             ));
         }
-        let installation: Installation = http.get(
+        let (installation, _): (Installation, _) = http.get_versioned(
             &format!("/app/installations/{}", self.identity.installation_id),
             Some(&jwt),
             false,
+            deadline,
         )?;
         if installation.id != self.identity.installation_id
             || installation.app_id != app.id
@@ -497,6 +504,7 @@ impl GithubForge {
             self.identity.installation_id,
             &jwt,
             &json!({"repositories": [name], "permissions": permissions}),
+            deadline,
         )?;
         if reply.permissions != permissions {
             return Err(invalid(
@@ -545,12 +553,23 @@ impl GithubForge {
         scope: TokenScope,
         f: impl FnOnce(&GithubReader) -> Result<T>,
     ) -> Result<T> {
-        self.read_on(remote, scope, Lane::Shared, f)
+        self.read_on(remote, scope, Lane::Shared, Deadline::NONE, f)
     }
 
     /// A read of improvement issues, on their own lane.
-    fn issue_read<T>(&self, remote: &str, f: impl FnOnce(&GithubReader) -> Result<T>) -> Result<T> {
-        self.read_on(remote, TokenScope::Observation, Lane::Improvements, f)
+    fn issue_read<T>(
+        &self,
+        remote: &str,
+        deadline: Deadline,
+        f: impl FnOnce(&GithubReader) -> Result<T>,
+    ) -> Result<T> {
+        self.read_on(
+            remote,
+            TokenScope::Observation,
+            Lane::Improvements,
+            deadline,
+            f,
+        )
     }
 
     fn read_on<T>(
@@ -558,13 +577,15 @@ impl GithubForge {
         remote: &str,
         scope: TokenScope,
         lane: Lane,
+        deadline: Deadline,
         f: impl FnOnce(&GithubReader) -> Result<T>,
     ) -> Result<T> {
         let http = self.lane_http(lane);
         let reader = GithubReader {
-            token: Some(self.scoped_token_on(remote, scope, lane)?),
+            token: Some(self.scoped_token_on(remote, scope, lane, deadline)?),
             http: http.clone(),
             conditional: true,
+            deadline,
         };
         let result = (|| {
             let repository: Repository = reader.get(&format!("/repos/{remote}"))?;
@@ -602,7 +623,9 @@ impl GithubForge {
         expected: u16,
     ) -> Result<T> {
         let token = self.scoped_token(remote, TokenScope::Publication)?;
-        let result = self.http.mutate(method, path, &token, body, expected);
+        let result = self
+            .http
+            .mutate(method, path, &token, body, expected, Deadline::NONE);
         if matches!(result, Err(ForgeError::AuthenticationRejected)) {
             self.write_tokens
                 .lock()
@@ -621,9 +644,13 @@ impl GithubForge {
         path: &str,
         body: &serde_json::Value,
         expected: u16,
+        deadline: Deadline,
     ) -> Result<T> {
-        let token = self.scoped_token(remote, TokenScope::IssueWrite)?;
-        let result = self.issue_http.mutate(method, path, &token, body, expected);
+        let token =
+            self.scoped_token_on(remote, TokenScope::IssueWrite, Lane::Improvements, deadline)?;
+        let result = self
+            .issue_http
+            .mutate(method, path, &token, body, expected, deadline);
         if matches!(result, Err(ForgeError::AuthenticationRejected)) {
             self.forget_lane_tokens(remote);
             self.issue_http.clear_cache();
@@ -652,20 +679,11 @@ impl GithubForge {
         Ok(issues)
     }
 
-    /// ArtiDezi's own issue, for a write to it.
-    fn own_issue(&self, remote: &str, number: u64) -> Result<Issue> {
-        match self.get_issue(remote, number)? {
-            IssueLookup::Found(issue) => {
-                crate::require_own_issue(&issue, &self.identity.bot_login)?;
-                Ok(issue)
-            }
-            IssueLookup::Gone => Err(ForgeError::NotFound {
-                entity: "issue",
-                id: number.to_string(),
-            }),
-            IssueLookup::Inaccessible(reason) => Err(invalid(&format!(
-                "issue #{number} is inaccessible: {reason}"
-            ))),
+    /// Improvement reporting's view of the adapter; see [`ImprovementLane`].
+    fn lane(&self, deadline: Deadline) -> ImprovementLane<'_> {
+        ImprovementLane {
+            forge: self,
+            deadline,
         }
     }
 
@@ -753,10 +771,11 @@ impl GithubForge {
     fn list_reviews_on(
         &self,
         lane: Lane,
+        deadline: Deadline,
         remote: &str,
         number: u64,
     ) -> Result<Vec<crate::MergeRequestReview>> {
-        self.read_on(remote, TokenScope::Read, lane, |reader| {
+        self.read_on(remote, TokenScope::Read, lane, deadline, |reader| {
             let mut result = vec![];
             let mut seen = BTreeSet::new();
             for page in 1..=super::MAX_PAGES {
@@ -784,11 +803,12 @@ impl GithubForge {
     fn proposals_for_branch_on(
         &self,
         lane: Lane,
+        deadline: Deadline,
         remote: &str,
         branch: &str,
         with_checks: bool,
     ) -> Result<Vec<MergeRequestInfo>> {
-        self.read_on(remote, TokenScope::Read, lane, |reader| {
+        self.read_on(remote, TokenScope::Read, lane, deadline, |reader| {
             let owner = remote.split_once('/').unwrap().0;
             let head: String = format!("{owner}:{branch}")
                 .bytes()
@@ -865,28 +885,106 @@ fn pull_info(
 /// merges and other pull request work wait for. Pull requests are read without their checks.
 struct ImprovementLane<'a> {
     forge: &'a GithubForge,
+    /// Every request, token renewals included, starts before it and ends by it.
+    deadline: Deadline,
+}
+
+impl ImprovementLane<'_> {
+    /// ArtiDezi's own issue, for a write to it.
+    fn own_issue(&self, remote: &str, number: u64) -> Result<Issue> {
+        match self.get_issue(remote, number)? {
+            IssueLookup::Found(issue) => {
+                crate::require_own_issue(&issue, &self.forge.identity.bot_login)?;
+                Ok(issue)
+            }
+            IssueLookup::Gone => Err(ForgeError::NotFound {
+                entity: "issue",
+                id: number.to_string(),
+            }),
+            IssueLookup::Inaccessible(reason) => Err(invalid(&format!(
+                "issue #{number} is inaccessible: {reason}"
+            ))),
+        }
+    }
 }
 
 impl crate::ImprovementClient for ImprovementLane<'_> {
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
-        self.forge
-            .read_on(remote, TokenScope::Read, Lane::Improvements, |reader| {
-                self.forge.pull(reader, remote, number, false)
-            })
+        self.forge.read_on(
+            remote,
+            TokenScope::Read,
+            Lane::Improvements,
+            self.deadline,
+            |reader| self.forge.pull(reader, remote, number, false),
+        )
     }
     fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<crate::MergeRequestReview>> {
         self.forge
-            .list_reviews_on(Lane::Improvements, remote, number)
+            .list_reviews_on(Lane::Improvements, self.deadline, remote, number)
     }
     fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>> {
         self.forge
-            .proposals_for_branch_on(Lane::Improvements, remote, branch, false)
+            .proposals_for_branch_on(Lane::Improvements, self.deadline, remote, branch, false)
     }
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
-        self.forge.list_open_issues_with_label(remote, label)
+        // Oldest first: an issue opened during pagination is appended, so none is skipped.
+        let path = format!(
+            "/repos/{remote}/issues?state=open&labels={}&sort=created&direction=asc",
+            crate::encode_component(label)
+        );
+        self.forge.issue_read(remote, self.deadline, |reader| {
+            Ok(self
+                .forge
+                .issue_pages(reader, &path)?
+                .into_iter()
+                .filter(|issue| issue.state == IssueState::Open && issue.has_label(label))
+                .collect())
+        })
     }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
-        self.forge.get_issue(remote, number)
+        if number == 0 {
+            return Err(invalid("issue number must be positive"));
+        }
+        self.forge.issue_read(remote, self.deadline, |reader| {
+            let not_found =
+                match reader.get::<IssueRecord>(&format!("/repos/{remote}/issues/{number}")) {
+                    Ok(record) if record.number == number => {
+                        return Ok(IssueLookup::Found(record.into_issue()?));
+                    }
+                    Ok(_) => return Err(invalid("GitHub returned another issue")),
+                    Err(error) if not_found_or_moved(&error) => error,
+                    Err(ForgeError::RetryAfter {
+                        cause: RetryCause::Refused,
+                        ..
+                    }) => return Ok(IssueLookup::Inaccessible("GitHub refused the read".into())),
+                    Err(error) => return Err(error),
+                };
+            // 404 for a missing issue, 410 for a deleted one and a redirect for one moved to
+            // another repository; but GitHub also answers 410 when the repository's issues are
+            // disabled, and 404 when they are not readable. Only a successful issue listing of
+            // the same repository tells that this issue itself is gone.
+            match reader.get::<Vec<serde_json::Value>>(&format!(
+                "/repos/{remote}/issues?state=all&per_page=1&page=1"
+            )) {
+                Ok(_) => Ok(IssueLookup::Gone),
+                Err(error)
+                    if not_found_or_moved(&error)
+                        || matches!(
+                            error,
+                            ForgeError::RetryAfter {
+                                cause: RetryCause::Refused,
+                                ..
+                            }
+                        ) =>
+                {
+                    Ok(IssueLookup::Inaccessible(format!(
+                        "the issue read answered {not_found} and the repository's issue listing \
+                         {error}, so its issues are not readable"
+                    )))
+                }
+                Err(error) => Err(error),
+            }
+        })
     }
     fn find_own_issues_with_marker(
         &self,
@@ -894,8 +992,22 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
         marker: &str,
         since: Timestamp,
     ) -> Result<Vec<Issue>> {
-        self.forge
-            .find_own_issues_with_marker(remote, marker, since)
+        // `since` compares the update time, which is never before the creation time.
+        let path = format!(
+            "/repos/{remote}/issues?state=all&since={}&sort=created&direction=asc",
+            crate::query_time(since)
+        );
+        self.forge.issue_read(remote, self.deadline, |reader| {
+            Ok(self
+                .forge
+                .issue_pages(reader, &path)?
+                .into_iter()
+                .filter(|issue| {
+                    issue.author.login == self.forge.identity.bot_login
+                        && issue.body.contains(marker)
+                })
+                .collect())
+        })
     }
     fn list_issue_comments(
         &self,
@@ -903,16 +1015,92 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
         number: u64,
         since: Option<Timestamp>,
     ) -> Result<Vec<IssueComment>> {
-        self.forge.list_issue_comments(remote, number, since)
+        let query = since
+            .map(|since| format!("since={}&", crate::query_time(since)))
+            .unwrap_or_default();
+        self.forge.issue_read(remote, self.deadline, |reader| {
+            let batch: Vec<IssueCommentRecord> = stable_pages(
+                reader,
+                |page| {
+                    format!(
+                        "/repos/{remote}/issues/{number}/comments?{query}per_page=100&page={page}"
+                    )
+                },
+                "comment",
+            )?;
+            let mut seen = BTreeSet::new();
+            Ok(batch
+                .into_iter()
+                .filter(|comment| comment.id != 0 && seen.insert(comment.id))
+                .map(|comment| comment.into_comment(number))
+                .collect())
+        })
     }
     fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
-        self.forge.create_issue(remote, issue)
+        self.forge.remote(remote)?;
+        self.forge.issue_repositories.require(remote)?;
+        // GitHub creates a missing label along with the issue.
+        let record: IssueRecord = self.forge.issue_mutate(
+            remote,
+            "POST",
+            &format!("/repos/{remote}/issues"),
+            &json!({"title": issue.title, "body": issue.body, "labels": [issue.label]}),
+            201,
+            self.deadline,
+        )?;
+        let created = record.into_issue()?;
+        // GitHub silently drops labels a token may not set, so the receipt is checked.
+        if created.author.login != self.forge.identity.bot_login
+            || created.title != issue.title
+            || created.state != IssueState::Open
+            || !created.has_label(&issue.label)
+        {
+            return Err(invalid(
+                "GitHub issue receipt differs from the requested issue",
+            ));
+        }
+        Ok(created)
     }
     fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment> {
-        self.forge.comment_on_issue(remote, number, body)
+        self.forge.remote(remote)?;
+        self.forge.issue_repositories.require(remote)?;
+        self.own_issue(remote, number)?;
+        let record: IssueCommentRecord = self.forge.issue_mutate(
+            remote,
+            "POST",
+            &format!("/repos/{remote}/issues/{number}/comments"),
+            &json!({ "body": body }),
+            201,
+            self.deadline,
+        )?;
+        let comment = record.into_comment(number);
+        if comment.id == 0 || comment.author.login != self.forge.identity.bot_login {
+            return Err(invalid(
+                "GitHub comment receipt differs from the requested comment",
+            ));
+        }
+        Ok(comment)
     }
     fn close_issue(&self, remote: &str, number: u64) -> Result<Issue> {
-        self.forge.close_issue(remote, number)
+        self.forge.remote(remote)?;
+        self.forge.issue_repositories.require(remote)?;
+        let current = self.own_issue(remote, number)?;
+        if current.state != IssueState::Open {
+            return Ok(current);
+        }
+        let record: IssueRecord = self.forge.issue_mutate(
+            remote,
+            "PATCH",
+            &format!("/repos/{remote}/issues/{number}"),
+            &json!({"state": "closed"}),
+            200,
+            self.deadline,
+        )?;
+        let closed = record.into_issue()?;
+        if closed.number != number || !matches!(closed.state, IssueState::Closed { .. }) {
+            return Err(invalid("GitHub did not confirm closing the issue"));
+        }
+        Ok(closed)
     }
 }
 
@@ -948,8 +1136,11 @@ impl ForgeAdapter for GithubForge {
     fn issue_retry_after(&self) -> Option<Timestamp> {
         self.issue_http.retry_after()
     }
-    fn improvement_client(&self) -> Option<Box<dyn crate::ImprovementClient + '_>> {
-        Some(Box::new(ImprovementLane { forge: self }))
+    fn improvement_client(
+        &self,
+        deadline: Deadline,
+    ) -> Option<Box<dyn crate::ImprovementClient + '_>> {
+        Some(Box::new(self.lane(deadline)))
     }
     fn clone_url(&self, remote: &str) -> String {
         format!("https://github.com/{remote}.git")
@@ -1097,6 +1288,7 @@ impl ForgeAdapter for GithubForge {
             token: Some(self.token(remote)?),
             http: self.http.clone(),
             conditional: true,
+            deadline: Deadline::NONE,
         };
         let result = (|| {
             #[derive(Deserialize)]
@@ -1181,7 +1373,7 @@ impl ForgeAdapter for GithubForge {
         })
     }
     fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>> {
-        self.proposals_for_branch_on(Lane::Shared, remote, branch, true)
+        self.proposals_for_branch_on(Lane::Shared, Deadline::NONE, remote, branch, true)
     }
     fn create_merge_request(
         &self,
@@ -1297,7 +1489,7 @@ impl ForgeAdapter for GithubForge {
         Ok(())
     }
     fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<crate::MergeRequestReview>> {
-        self.list_reviews_on(Lane::Shared, remote, number)
+        self.list_reviews_on(Lane::Shared, Deadline::NONE, remote, number)
     }
     fn create_comment_review(
         &self,
@@ -1440,63 +1632,11 @@ impl ForgeAdapter for GithubForge {
         self.issue_repositories.permits(remote)
     }
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
-        // Oldest first: an issue opened during pagination is appended, so none is skipped.
-        let path = format!(
-            "/repos/{remote}/issues?state=open&labels={}&sort=created&direction=asc",
-            crate::encode_component(label)
-        );
-        self.issue_read(remote, |reader| {
-            Ok(self
-                .issue_pages(reader, &path)?
-                .into_iter()
-                .filter(|issue| issue.state == IssueState::Open && issue.has_label(label))
-                .collect())
-        })
+        self.lane(Deadline::NONE)
+            .list_open_issues_with_label(remote, label)
     }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
-        if number == 0 {
-            return Err(invalid("issue number must be positive"));
-        }
-        self.issue_read(remote, |reader| {
-            let not_found =
-                match reader.get::<IssueRecord>(&format!("/repos/{remote}/issues/{number}")) {
-                    Ok(record) if record.number == number => {
-                        return Ok(IssueLookup::Found(record.into_issue()?));
-                    }
-                    Ok(_) => return Err(invalid("GitHub returned another issue")),
-                    Err(error) if not_found_or_moved(&error) => error,
-                    Err(ForgeError::RetryAfter {
-                        cause: RetryCause::Refused,
-                        ..
-                    }) => return Ok(IssueLookup::Inaccessible("GitHub refused the read".into())),
-                    Err(error) => return Err(error),
-                };
-            // 404 for a missing issue, 410 for a deleted one and a redirect for one moved to
-            // another repository; but GitHub also answers 410 when the repository's issues are
-            // disabled, and 404 when they are not readable. Only a successful issue listing of
-            // the same repository tells that this issue itself is gone.
-            match reader.get::<Vec<serde_json::Value>>(&format!(
-                "/repos/{remote}/issues?state=all&per_page=1&page=1"
-            )) {
-                Ok(_) => Ok(IssueLookup::Gone),
-                Err(error)
-                    if not_found_or_moved(&error)
-                        || matches!(
-                            error,
-                            ForgeError::RetryAfter {
-                                cause: RetryCause::Refused,
-                                ..
-                            }
-                        ) =>
-                {
-                    Ok(IssueLookup::Inaccessible(format!(
-                        "the issue read answered {not_found} and the repository's issue listing \
-                         {error}, so its issues are not readable"
-                    )))
-                }
-                Err(error) => Err(error),
-            }
-        })
+        self.lane(Deadline::NONE).get_issue(remote, number)
     }
     fn find_own_issues_with_marker(
         &self,
@@ -1504,20 +1644,8 @@ impl ForgeAdapter for GithubForge {
         marker: &str,
         since: Timestamp,
     ) -> Result<Vec<Issue>> {
-        // `since` compares the update time, which is never before the creation time.
-        let path = format!(
-            "/repos/{remote}/issues?state=all&since={}&sort=created&direction=asc",
-            crate::query_time(since)
-        );
-        self.issue_read(remote, |reader| {
-            Ok(self
-                .issue_pages(reader, &path)?
-                .into_iter()
-                .filter(|issue| {
-                    issue.author.login == self.identity.bot_login && issue.body.contains(marker)
-                })
-                .collect())
-        })
+        self.lane(Deadline::NONE)
+            .find_own_issues_with_marker(remote, marker, since)
     }
     fn list_issue_comments(
         &self,
@@ -1525,89 +1653,18 @@ impl ForgeAdapter for GithubForge {
         number: u64,
         since: Option<Timestamp>,
     ) -> Result<Vec<IssueComment>> {
-        let query = since
-            .map(|since| format!("since={}&", crate::query_time(since)))
-            .unwrap_or_default();
-        self.issue_read(remote, |reader| {
-            let batch: Vec<IssueCommentRecord> = stable_pages(
-                reader,
-                |page| {
-                    format!(
-                        "/repos/{remote}/issues/{number}/comments?{query}per_page=100&page={page}"
-                    )
-                },
-                "comment",
-            )?;
-            let mut seen = BTreeSet::new();
-            Ok(batch
-                .into_iter()
-                .filter(|comment| comment.id != 0 && seen.insert(comment.id))
-                .map(|comment| comment.into_comment(number))
-                .collect())
-        })
+        self.lane(Deadline::NONE)
+            .list_issue_comments(remote, number, since)
     }
     fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
-        self.remote(remote)?;
-        self.issue_repositories.require(remote)?;
-        // GitHub creates a missing label along with the issue.
-        let record: IssueRecord = self.issue_mutate(
-            remote,
-            "POST",
-            &format!("/repos/{remote}/issues"),
-            &json!({"title": issue.title, "body": issue.body, "labels": [issue.label]}),
-            201,
-        )?;
-        let created = record.into_issue()?;
-        // GitHub silently drops labels a token may not set, so the receipt is checked.
-        if created.author.login != self.identity.bot_login
-            || created.title != issue.title
-            || created.state != IssueState::Open
-            || !created.has_label(&issue.label)
-        {
-            return Err(invalid(
-                "GitHub issue receipt differs from the requested issue",
-            ));
-        }
-        Ok(created)
+        self.lane(Deadline::NONE).create_issue(remote, issue)
     }
     fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment> {
-        self.remote(remote)?;
-        self.issue_repositories.require(remote)?;
-        self.own_issue(remote, number)?;
-        let record: IssueCommentRecord = self.issue_mutate(
-            remote,
-            "POST",
-            &format!("/repos/{remote}/issues/{number}/comments"),
-            &json!({ "body": body }),
-            201,
-        )?;
-        let comment = record.into_comment(number);
-        if comment.id == 0 || comment.author.login != self.identity.bot_login {
-            return Err(invalid(
-                "GitHub comment receipt differs from the requested comment",
-            ));
-        }
-        Ok(comment)
+        self.lane(Deadline::NONE)
+            .comment_on_issue(remote, number, body)
     }
     fn close_issue(&self, remote: &str, number: u64) -> Result<Issue> {
-        self.remote(remote)?;
-        self.issue_repositories.require(remote)?;
-        let current = self.own_issue(remote, number)?;
-        if current.state != IssueState::Open {
-            return Ok(current);
-        }
-        let record: IssueRecord = self.issue_mutate(
-            remote,
-            "PATCH",
-            &format!("/repos/{remote}/issues/{number}"),
-            &json!({"state": "closed"}),
-            200,
-        )?;
-        let closed = record.into_issue()?;
-        if closed.number != number || !matches!(closed.state, IssueState::Closed { .. }) {
-            return Err(invalid("GitHub did not confirm closing the issue"));
-        }
-        Ok(closed)
+        self.lane(Deadline::NONE).close_issue(remote, number)
     }
 }
 
