@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use artidezi_config::ResolvedProjectPolicy;
 use artidezi_config::resolve::{PullRequestSource, ResolvedRepository};
+use artidezi_contract::common::RepositoryAccess;
 use artidezi_contract::improvements::{
     CoveredFinding, Finding, ImprovementsDocument, JobImprovements, NewFinding, TEXT_MAX_BYTES,
     TITLE_MAX_CHARS, decode_improvements,
@@ -414,6 +415,14 @@ impl Pass<'_> {
                 continue;
             }
             if matches!(verdict, Verdict::Retired) {
+                // Its reads would find nothing of the delivery on another instance: the rows wait
+                // until the forges point at the instances the assessment froze again.
+                if let Some(reason) = self.delivery_instance_changed(&task)? {
+                    for row in db.reportable_improvement_issues_of(&attempt_id, now, u32::MAX)? {
+                        self.leave_for_instance(&row, &reason, true, now)?;
+                    }
+                    continue;
+                }
                 // A delivery may have reached the forge just before a crash lost its receipt.
                 // Its read-only checks take a row's place.
                 remaining -= 1;
@@ -561,6 +570,13 @@ impl Pass<'_> {
         row: &ImprovementIssue,
         now: Timestamp,
     ) -> Result<()> {
+        // On another instance the issue would be opened or commented on where the assessment's
+        // findings do not apply: the row waits for its instance.
+        if matches!(verdict, Verdict::Delivered)
+            && let Some(reason) = self.foreign_instance(row)?
+        {
+            return self.leave_for_instance(row, &reason, true, now);
+        }
         let change = match verdict {
             Verdict::Undelivered => return Ok(()),
             Verdict::Retired => settle(
@@ -591,6 +607,31 @@ impl Pass<'_> {
                 .request_improvement_issue_snapshot_refresh(&row.forge, &row.remote)?;
         }
         Ok(())
+    }
+
+    /// Why a forge of the assessment's source or of a repository it may publish to is no longer
+    /// the instance the assessment froze, if one is not.
+    fn delivery_instance_changed(&self, task: &Task) -> Result<Option<String>> {
+        let policy: ResolvedProjectPolicy =
+            serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
+        let source = policy
+            .source_pull_request
+            .as_ref()
+            .map(|source| source.repository_id.as_str());
+        Ok(policy
+            .repositories
+            .iter()
+            .filter(|(id, repository)| {
+                Some(id.as_str()) == source || repository.access == RepositoryAccess::ReadWrite
+            })
+            .find_map(|(id, repository)| {
+                crate::fix_tasks::repository_instance_changed(
+                    &self.state.config,
+                    &policy,
+                    id,
+                    &repository.forge,
+                )
+            }))
     }
 
     /// Whether the attempt's verdict reached the forge: a published review, an accepted or

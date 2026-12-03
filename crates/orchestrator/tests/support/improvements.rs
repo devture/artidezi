@@ -948,7 +948,7 @@ fn writes_need_current_authority_and_the_frozen_forge_identity() {
     assert!(issues_titled(&w, "org/playbook", "Stop passing the legacy option").is_empty());
 
     // Every retry checks again: after a temporary failure, the assessments stop publishing, or
-    // the forge acts as someone else.
+    // the repositories move to other remotes.
     type Change = fn(&mut artidezi_config::Config);
     let changes: [(Change, &str); 2] = [
         (
@@ -959,8 +959,13 @@ fn writes_need_current_authority_and_the_frozen_forge_identity() {
             "does not grant issue writes to role",
         ),
         (
-            |config| config.forges.get_mut("fake").unwrap().bot_login = "other[bot]".into(),
-            "bot login changed",
+            |config| {
+                let project = config.projects.get_mut("roles").unwrap();
+                for repository in project.repositories.values_mut() {
+                    repository.remote = format!("{}-moved", repository.remote);
+                }
+            },
+            "forge or remote changed",
         ),
     ];
     for (change, reason) in changes {
@@ -993,6 +998,42 @@ fn writes_need_current_authority_and_the_frozen_forge_identity() {
         assert_eq!(events_of(&w, &task, "improvement.write_refused").len(), 2);
         assert!(issues_titled(&w, "org/role", "Drop the ignored legacy option").is_empty());
     }
+
+    // A forge that acts as someone else now is another instance: the rows wait for theirs.
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = undelivered(&mut w, FINDINGS);
+    w.forge.fail_next_issue_write("org/role");
+    w.forge.fail_next_issue_write("org/playbook");
+    pass(&mut w.orchestrator, later(60));
+    let bot_login = w.orchestrator.config.forges["fake"].bot_login.clone();
+    w.orchestrator
+        .config
+        .forges
+        .get_mut("fake")
+        .unwrap()
+        .bot_login = "other[bot]".into();
+    pass(&mut w.orchestrator, later(120));
+    assert_eq!(
+        states(&w, &task),
+        vec![
+            ImprovementIssueState::Pending,
+            ImprovementIssueState::Pending
+        ]
+    );
+    assert!(events_of(&w, &task, "improvement.write_refused").is_empty());
+    w.orchestrator
+        .config
+        .forges
+        .get_mut("fake")
+        .unwrap()
+        .bot_login = bot_login;
+    pass(&mut w.orchestrator, later(240));
+    assert_eq!(
+        states(&w, &task),
+        vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
+    );
 }
 
 #[test]

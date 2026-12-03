@@ -278,7 +278,8 @@ impl ConnectionDb {
                  SET state = ?3, issue_number = COALESCE(?4, issue_number),
                      issue_url = COALESCE(?5, issue_url), retry_count = COALESCE(?6, retry_count),
                      next_attempt_at = ?7, updated_at = ?8,
-                     close_comment = CASE WHEN ?3 = 'open' THEN close_comment END
+                     close_comment = CASE WHEN ?3 = 'open' THEN close_comment END,
+                     observation = CASE WHEN ?3 = ?2 THEN observation END
                  WHERE finding_id = ?1 AND state = ?2 RETURNING task_id, attempt_id",
                 params![
                     finding_id,
@@ -686,6 +687,33 @@ impl ConnectionDb {
             params![finding_id, ts(now), observation],
         )?;
         Ok(())
+    }
+
+    /// Notes on a row in `state` why it was left as it is, without an event, a read or a retry:
+    /// with `defer_until`, its next delivery or close also waits until then. Returns false when
+    /// the row was no longer in `state`.
+    pub fn leave_improvement_issue(
+        &self,
+        finding_id: &str,
+        state: ImprovementIssueState,
+        observation: &str,
+        defer_until: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE improvement_issues
+             SET observation = ?3, next_attempt_at = COALESCE(?4, next_attempt_at),
+                 updated_at = CASE WHEN ?4 IS NULL THEN updated_at ELSE ?5 END
+             WHERE finding_id = ?1 AND state = ?2",
+            params![
+                finding_id,
+                enum_to_str(&state),
+                observation,
+                defer_until.map(ts),
+                ts(now)
+            ],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Rows whose fix task still holds their slot, whatever their state: those whose fix tasks,

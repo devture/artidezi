@@ -221,16 +221,27 @@ pub(crate) fn instance_changed(
     assessed: &ResolvedProjectPolicy,
     row: &ImprovementIssue,
 ) -> Option<String> {
-    let changed = || Some(format!("{} is now another forge instance", row.forge));
+    repository_instance_changed(config, assessed, &row.repository_id, &row.forge)
+}
+
+/// Why the forge configured now is not the instance `assessed` froze for a repository on `forge`,
+/// if it is not.
+pub(crate) fn repository_instance_changed(
+    config: &artidezi_config::Config,
+    assessed: &ResolvedProjectPolicy,
+    repository_id: &str,
+    forge: &str,
+) -> Option<String> {
+    let changed = || Some(format!("{forge} is now another forge instance"));
     let frozen = assessed
         .repositories
-        .get(&row.repository_id)
-        .filter(|repository| repository.forge == row.forge)
+        .get(repository_id)
+        .filter(|repository| repository.forge == forge)
         .and_then(|repository| ForgeInstance::frozen(repository, config));
-    let (Some(frozen), Some(forge)) = (frozen, config.forges.get(&row.forge)) else {
+    let (Some(frozen), Some(configured)) = (frozen, config.forges.get(forge)) else {
         return changed();
     };
-    ForgeInstance::configured(forge)
+    ForgeInstance::configured(configured)
         .mismatch(&frozen)
         .and_then(|_| changed())
 }

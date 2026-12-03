@@ -53,6 +53,44 @@ fn invalid(message: impl Into<String>) -> OrchestratorError {
     OrchestratorError::Invalid(message.into())
 }
 
+/// How soon the delivery or close of a row left for another forge instance is looked at again.
+const INSTANCE_RECHECK: SignedDuration = SignedDuration::from_mins(5);
+
+impl Pass<'_> {
+    /// Why the forge configured now is not the instance the row's assessment froze, if it is not:
+    /// the row's issue number would name another issue there, or none, so nothing is read or
+    /// written for the row until the forge points at its instance again.
+    pub(crate) fn foreign_instance(&self, row: &ImprovementIssue) -> Result<Option<String>> {
+        let assessment = self.state.db.get_task(&row.task_id)?;
+        let assessed: ResolvedProjectPolicy = serde_json::from_str(&assessment.policy_snapshot)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(crate::fix_tasks::instance_changed(
+            &self.state.config,
+            &assessed,
+            row,
+        ))
+    }
+
+    /// Leaves a row of another forge instance as it is, in its state, with why noted on it; with
+    /// `defer`, its delivery or close waits for [`INSTANCE_RECHECK`] before it is looked at again.
+    pub(crate) fn leave_for_instance(
+        &self,
+        row: &ImprovementIssue,
+        reason: &str,
+        defer: bool,
+        now: Timestamp,
+    ) -> Result<()> {
+        self.state.db.leave_improvement_issue(
+            &row.finding_id,
+            row.state,
+            &format!("left as it is: {reason}"),
+            defer.then(|| now + INSTANCE_RECHECK),
+            now,
+        )?;
+        Ok(())
+    }
+}
+
 impl Pass<'_> {
     /// The fix checks of every project whose discovery interval has passed since its last check.
     /// A project whose checks were cut short by the deadline is checked again by the next pass.
@@ -258,6 +296,11 @@ impl Pass<'_> {
             else {
                 continue;
             };
+            // On another instance the row's number names another issue: the close waits.
+            if let Some(reason) = self.foreign_instance(&row)? {
+                self.leave_for_instance(&row, &reason, true, now)?;
+                continue;
+            }
             match self.close_issue(&row) {
                 Ok(()) => {}
                 Err(error @ OrchestratorError::Store(_)) => return Err(error),
@@ -481,6 +524,12 @@ impl Pass<'_> {
         for (project, _) in crate::fix_tasks::fix_projects(&self.state.config) {
             let waiting = db.waiting_fix_rows(&project)?;
             for row in crate::fix_tasks::head_batch(&waiting) {
+                // On another instance the row's number names another issue: nothing is read
+                // there, the row's last read stays, and admission leaves the row out.
+                if let Some(reason) = self.foreign_instance(row)? {
+                    self.leave_for_instance(row, &reason, false, now)?;
+                    continue;
+                }
                 if db
                     .fix_context(&row.finding_id)?
                     .is_some_and(|(_, read_at)| read_at > now - CONTEXT_REFRESH && read_at <= now)
@@ -530,24 +579,6 @@ impl Pass<'_> {
             .get(&row.forge)
             .map(|forge| forge.bot_login.clone())
             .ok_or_else(|| invalid("the forge is no longer configured"))?;
-        // On another instance the row's number names another issue: nothing is read there, and
-        // admission leaves the row out.
-        let assessment = db.get_task(&row.task_id)?;
-        let assessed: ResolvedProjectPolicy = serde_json::from_str(&assessment.policy_snapshot)
-            .map_err(|e| invalid(e.to_string()))?;
-        if let Some(reason) = crate::fix_tasks::instance_changed(&self.state.config, &assessed, row)
-        {
-            let context = FixContext {
-                url: String::new(),
-                title: String::new(),
-                body: String::new(),
-                comments: Vec::new(),
-                total_comments: 0,
-                foreign: Some(reason),
-            };
-            db.store_fix_context(&row.finding_id, &context, now)?;
-            return Ok(());
-        }
         let lookup = self.client(&row.forge)?.get_issue(&row.remote, number)?;
         // Forges also answer "not found" when the repository's issues are not readable: an issue
         // counts as gone only when a listing of the same repository succeeds.
@@ -620,6 +651,12 @@ impl Pass<'_> {
             let Some(task_id) = &row.fix_task_id else {
                 continue;
             };
+            // On another instance the row's number names another issue: nothing is read there
+            // and nothing confirmed, so the task's effects wait.
+            if let Some(reason) = self.foreign_instance(&row)? {
+                self.leave_for_instance(&row, &reason, false, now)?;
+                continue;
+            }
             let task = db.get_task(task_id)?;
             let waiting = match task.state {
                 TaskState::WaitingToRetry => true,
@@ -693,16 +730,6 @@ impl Pass<'_> {
             .get(&row.forge)
             .map(|forge| forge.bot_login.clone())
             .ok_or_else(|| invalid("the forge is no longer configured"))?;
-        // On another instance the row's number names another issue: nothing is read there.
-        let assessment = db.get_task(&row.task_id)?;
-        let assessed: ResolvedProjectPolicy = serde_json::from_str(&assessment.policy_snapshot)
-            .map_err(|e| invalid(e.to_string()))?;
-        if let Some(reason) = crate::fix_tasks::instance_changed(&self.state.config, &assessed, row)
-        {
-            confirmation.foreign = Some(reason);
-            db.store_fix_confirmation(&row.finding_id, &confirmation, now)?;
-            return Ok(());
-        }
         let lookup = self.client(&row.forge)?.get_issue(&row.remote, number)?;
         // Forges also answer "not found" when the repository's issues are not readable: an issue
         // counts as gone only when a listing of the same repository succeeds.
@@ -752,12 +779,19 @@ impl Pass<'_> {
         let mut repositories: std::collections::BTreeMap<(String, String), Vec<ImprovementIssue>> =
             Default::default();
         for row in db.open_improvement_issues()? {
-            if row.project == project {
-                repositories
-                    .entry((row.forge.clone(), row.remote.to_lowercase()))
-                    .or_default()
-                    .push(row);
+            if row.project != project {
+                continue;
             }
+            // On another instance the row's number names another issue, or none: nothing is
+            // read there, and the row keeps its state.
+            if let Some(reason) = self.foreign_instance(&row)? {
+                self.leave_for_instance(&row, &reason, false, now)?;
+                continue;
+            }
+            repositories
+                .entry((row.forge.clone(), row.remote.to_lowercase()))
+                .or_default()
+                .push(row);
         }
         for ((forge, _), rows) in repositories {
             if self.stopped() {

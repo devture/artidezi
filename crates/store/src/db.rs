@@ -304,6 +304,18 @@ impl Db {
             .observe_improvement_issue(finding_id, observation, now)
     }
 
+    pub fn leave_improvement_issue(
+        &self,
+        finding_id: &str,
+        state: ImprovementIssueState,
+        observation: &str,
+        defer_until: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .leave_improvement_issue(finding_id, state, observation, defer_until, now)
+    }
+
     pub fn improvement_issues_with_fixes(&self) -> Result<Vec<ImprovementIssue>> {
         self.connection().improvement_issues_with_fixes()
     }

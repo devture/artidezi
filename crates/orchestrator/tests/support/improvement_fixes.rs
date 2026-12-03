@@ -1174,56 +1174,166 @@ fn admission_uses_the_reporters_recent_read_of_the_issue_and_waits_without_one()
 }
 
 #[test]
-fn issue_reads_and_admission_need_the_forge_instance_the_issue_was_opened_on() {
-    let repoint = |w: &mut World, url: &str| {
-        w.orchestrator
-            .config
-            .forges
-            .get_mut("fake")
-            .unwrap()
-            .api_base_url = url.into();
-    };
+fn issue_reads_reconciliation_and_admission_leave_rows_of_another_instance_alone() {
     let mut w = World::new();
     let task = reported(&mut w, ONE_FINDING);
-    let finding = rows(&w, &task)[0].finding_id.clone();
+    let row = rows(&w, &task)[0].clone();
+    let number = row.issue_number.unwrap();
     let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
     let source = source_pull(&w, &task);
     merge_as_person(&w, "org/role", source.number);
-    // Read on the right instance, then the forge points at another one with the same bot login:
-    // the row's issue number names another issue there, so admission leaves it out.
+    // Read on the right instance, then the forge points at another one with the same bot login,
+    // where the repository exists but the issue does not.
     pass(&mut w.orchestrator, later(5));
-    assert!(
-        w.orchestrator
-            .db
-            .fix_context(&finding)
-            .unwrap()
-            .unwrap()
-            .0
-            .foreign
-            .is_none()
-    );
+    let (read, read_at) = w
+        .orchestrator
+        .db
+        .fix_context(&row.finding_id)
+        .unwrap()
+        .unwrap();
+    assert!(read.foreign.is_none());
+    let issue = w.forge.issue("org/role", number).unwrap();
     repoint(&mut w, "https://forge.example.org/api/v1");
+    w.forge.delete_issue("org/role", number);
     w.orchestrator.tick_at(later(6)).unwrap();
     assert!(fix_tasks(&w, &task)[0].is_none());
-    // The reporter's next read reads nothing there and records why.
-    pass(&mut w.orchestrator, later(20));
-    let (context, _) = w.orchestrator.db.fix_context(&finding).unwrap().unwrap();
+    // Neither reconciliation nor the issue read reads there: the row keeps its state and its
+    // last read, noted as left for its instance, and admission leaves it out.
+    let report = pass(&mut w.orchestrator, later(20));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let left = rows(&w, &task)[0].clone();
+    assert_eq!(left.state, ImprovementIssueState::Open);
     assert!(
-        context
-            .foreign
+        left.observation
             .as_deref()
-            .is_some_and(|reason| reason.contains("another forge instance")),
-        "{context:?}"
+            .is_some_and(|note| note.contains("another forge instance")),
+        "{left:?}"
     );
-    assert!(context.title.is_empty() && context.body.is_empty());
+    assert!(events_of(&w, &task, "improvement.issue_gone").is_empty());
+    let (kept, kept_at) = w
+        .orchestrator
+        .db
+        .fix_context(&row.finding_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (kept.foreign, kept.title, kept_at),
+        (None, read.title, read_at)
+    );
     w.orchestrator.tick_at(later(21)).unwrap();
     assert!(fix_tasks(&w, &task)[0].is_none());
 
-    // Pointed back, read again and admitted.
+    // Pointed back: reconciled, read again and admitted.
     repoint(&mut w, &original);
-    pass(&mut w.orchestrator, later(35));
+    w.forge.put_issue("org/role", issue);
+    let report = pass(&mut w.orchestrator, later(35));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let row = rows(&w, &task)[0].clone();
+    assert_eq!(row.state, ImprovementIssueState::Open);
+    assert!(row.observation.is_none(), "{row:?}");
     w.orchestrator.tick_at(later(36)).unwrap();
     assert!(fix_tasks(&w, &task)[0].is_some());
+}
+
+/// Points the fake forge at another API base URL, with the same bot login.
+fn repoint(w: &mut World, url: &str) {
+    w.orchestrator
+        .config
+        .forges
+        .get_mut("fake")
+        .unwrap()
+        .api_base_url = url.into();
+}
+
+#[test]
+fn a_fix_waits_for_its_issues_instance_instead_of_retiring() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let script = fix_agent(&w, "fix.sh");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, "https://forge.example.org/api/v1");
+    // Nothing is confirmed on another instance, so the result keeps waiting.
+    let requests = w.forge.issue_requests();
+    confirm(&w, Timestamp::now());
+    assert_eq!(w.forge.issue_requests(), requests);
+    w.orchestrator.tick_at(later(11)).unwrap();
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::WaitingToRetry
+    );
+    assert!(events_of(&w, &fix, "fix.retired").is_empty());
+    assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Open);
+    // Pointed back, confirmed and published.
+    repoint(&mut w, &original);
+    confirm(&w, Timestamp::now());
+    w.orchestrator.tick_at(later(12)).unwrap();
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
+}
+
+#[test]
+fn an_issue_close_waits_for_its_instance_instead_of_being_dropped() {
+    let mut w = World::new();
+    let (task, _, mr, number) = published_fix(&mut w);
+    merge_as_person(&w, "org/role", mr.number);
+    w.forge.fail_next_issue_write("org/role");
+    let report = pass(&mut w.orchestrator, later(20));
+    assert!(
+        report.errors.iter().any(|e| e.contains("issue close of")),
+        "{:?}",
+        report.errors
+    );
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, "https://forge.example.org/api/v1");
+    let report = pass(&mut w.orchestrator, later(60));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let row = rows(&w, &task)[0].clone();
+    assert_eq!(row.state, ImprovementIssueState::Open);
+    assert!(row.close_comment.is_some(), "{row:?}");
+    assert!(events_of(&w, &task, "improvement.write_refused").is_empty());
+    assert!(issue_open(&w, number));
+    repoint(&mut w, &original);
+    let report = pass(&mut w.orchestrator, later(120));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
+    assert!(!issue_open(&w, number));
+}
+
+#[test]
+fn issues_wait_for_the_instance_their_assessment_was_resolved_against() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = assess(&mut w);
+    let script = agent(&w, "approve_untouched", Some(ONE_FINDING));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, "https://forge.example.org/api/v1");
+    let report = pass(&mut w.orchestrator, Timestamp::now());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let row = rows(&w, &task)[0].clone();
+    assert_eq!(row.state, ImprovementIssueState::Pending);
+    assert!(row.issue_number.is_none());
+    assert!(
+        row.observation
+            .as_deref()
+            .is_some_and(|note| note.contains("another forge instance")),
+        "{row:?}"
+    );
+    repoint(&mut w, &original);
+    let report = pass(&mut w.orchestrator, later(10));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let row = rows(&w, &task)[0].clone();
+    assert_eq!(row.state, ImprovementIssueState::Open);
+    assert!(
+        row.issue_number.is_some() && row.observation.is_none(),
+        "{row:?}"
+    );
 }
 
 #[test]

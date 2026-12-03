@@ -94,7 +94,9 @@ Every issue write, including each retry, repeats these checks immediately before
 current configuration still grants issue writes for that repository, at least one of the project's
 handlers is still `publish`, and the frozen forge, API base URL, bot login and remote equal the
 current ones. A failed check records `improvement.write_refused` and drops that write without a
-retry; it is shown on the task and the Improvements page. Existing tasks keep their frozen policy,
+retry; it is shown on the task and the Improvements page. A forge that now points at another
+instance (provider, API base URL or bot login) is the exception: the row waits for its instance
+instead, as [below](#rows-of-another-forge-instance). Existing tasks keep their frozen policy,
 but frozen policy never authorizes a write that current configuration no longer allows.
 
 ## Assessment
@@ -310,6 +312,19 @@ without new evidence, or naming someone else's issue, becomes `covered` without 
 The label must exist or be creatable: Forgejo and Gitea need its ID, so the adapter looks it up and
 creates it if missing; GitHub creates it with the issue.
 
+### Rows of another forge instance
+
+A row's issue number and ArtiDezi's ownership mean something
+only on the forge instance (provider, API base URL and bot login) its assessment was resolved
+against. While the forge is configured with another instance, every step of the job leaves the row
+as it is: no request is sent for it, not even a read, and its state, stored reads and queued
+writes stay. The row only notes why ("left as it is: … is now another forge instance"). The
+delivery of a pending row and a queued issue close are looked at again five minutes later;
+reconciliation, issue reads for admission and confirmations skip the row on each pass. The
+read-only checks of a retired assessment's unreceipted delivery wait likewise while the forge of
+its source or of a repository it may publish to is another instance. Once the forge points at
+the row's instance again, everything continues where it stopped.
+
 ## Fix tasks
 
 A new task kind, `improvement`, fixes one issue. Fix tasks exist only for rows ArtiDezi opened in a
@@ -365,8 +380,9 @@ pages holding those; Forgejo and Gitea do not page an issue's comments, so they 
 issue that ended ends its row as reconciliation does; one that is no longer ArtiDezi's is stored as
 such. When the forge's configured instance (provider, API base URL or bot login) is no longer the
 one the assessment froze for the row, nothing is read: the row's issue number would name another
-issue there, so the row is stored as no longer ArtiDezi's, and admission checks the same before it
-uses an older read. Admission builds each task from that stored read when it is at most 30 minutes old, and
+issue there, so the row and its last read are
+[left as they are](#rows-of-another-forge-instance), and admission checks the same before it uses
+that read. Admission builds each task from that stored read when it is at most 30 minutes old, and
 otherwise lets the batch wait for the next pass; a row whose issue is no longer ArtiDezi's is left
 out until a person acts. The transaction that admits the batch checks again that every row still
 waits and that its issue was not read again since the read its task was built from. **Try again**
@@ -395,7 +411,8 @@ pass: first tasks whose accepted result waits for a confirmation, then tasks who
 running, so that their result usually finds one, again once a confirmation is five minutes old. It
 stores the confirmation on the row with the fix task and attempt it was read for and the time
 (`fix_confirmation`); an issue that ended ends the row as reconciliation does, and one that is no
-longer ArtiDezi's (or a forge that is now another instance) is stored as such. The effect goes ahead
+longer ArtiDezi's is stored as such; for a forge that is now another instance nothing is read or
+stored, and the result keeps waiting. The effect goes ahead
 only on a confirmation for the same task and attempt that is at most ten minutes old; a row that
 ended or an issue that is no longer ArtiDezi's retires the task as below. Without one, the accepted
 result waits (`fix.confirmation_awaited`, `waiting_to_retry` under a delivery hold that uses none of
@@ -474,7 +491,8 @@ inaccessible. Closed, unlabelled and deleted rows
 end as `closed`, `unlabelled` and `gone`; an inaccessible read keeps the last state and is retried on
 the next scan, shown on the row. The reporting job does this reconciliation, at most once per
 discovery interval per project, together with the gate checks; a row whose issue close is queued is
-left to that close.
+left to that close, and a row of another instance is
+[left as it is](#rows-of-another-forge-instance).
 
 When a row ends, its fix task (if not terminal) is retired: queued or leased attempts are cancelled
 with their leases revoked and a result arriving later is not published. Before that, and before a
