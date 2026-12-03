@@ -883,3 +883,186 @@ fn forgejo_observation_contract() {
     );
     assert!(forge.pull_request_target(&remote, number).is_err());
 }
+
+/// Improvement issues: the label created on first use, complete paged listings without pull
+/// requests, reads of every state, recovery by marker, and writes only where granted and only to
+/// ArtiDezi's own issues.
+#[test]
+fn forgejo_improvement_issue_contract() {
+    let (Some(url), Some(token), Some(user)) = (
+        env("ARTIDEZI_FORGEJO_URL"),
+        env("ARTIDEZI_FORGEJO_TOKEN"),
+        env("ARTIDEZI_FORGEJO_USER"),
+    ) else {
+        eprintln!("skipping: ARTIDEZI_FORGEJO_* not set");
+        return;
+    };
+    use artidezi_contract::time::{SignedDuration, Timestamp};
+    let plain = ForgejoForge::new(&url, &token, &user);
+    let name = format!("artidezi-issues-{}", std::process::id());
+    let remote = plain.create_repository(&name, "main").unwrap();
+    let label = "artidezi-improvement";
+    let new_issue = |n: usize| NewIssue {
+        title: format!("Replace deprecated setting {n}"),
+        body: format!("Details {n}\n\n<!-- artidezi:improvement:attempt:{n} -->"),
+        label: label.into(),
+    };
+    let labels = || -> Vec<serde_json::Value> {
+        let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
+        agent
+            .get(format!("{url}/api/v1/repos/{remote}/labels"))
+            .header("Authorization", &format!("token {token}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+
+    // Without a grant nothing is written, not even the label.
+    assert!(!plain.issue_writes_allowed_for(&remote));
+    assert!(plain.create_issue(&remote, &new_issue(0)).is_err());
+    assert!(labels().is_empty());
+    assert!(
+        plain
+            .list_open_issues_with_label(&remote, label)
+            .unwrap()
+            .is_empty()
+    );
+
+    let forge = ForgejoForge::new(&url, &token, &user)
+        .with_issue_writes([remote.clone()].into_iter().collect());
+    assert!(forge.issue_writes_allowed_for(&remote));
+    let planned = Timestamp::now() - SignedDuration::from_secs(2);
+    let first = forge.create_issue(&remote, &new_issue(1)).unwrap();
+    assert_eq!(first.author.login, user);
+    assert_eq!(first.state, IssueState::Open);
+    assert!(first.has_label(label) && first.url.starts_with(&url));
+    assert_eq!(labels().len(), 1, "the label is created once");
+
+    // Enough issues for a second page; the label is reused.
+    let mut opened = vec![first.number];
+    for n in 2..=52 {
+        opened.push(forge.create_issue(&remote, &new_issue(n)).unwrap().number);
+    }
+    assert_eq!(labels().len(), 1);
+    let label_id = labels()[0]["id"].as_u64().unwrap();
+
+    // Not listed: a pull request and an issue without the label. Listed: a person's issue.
+    let (maintainer, maintainer_token) = other_user("MAINTAINER");
+    forge.add_collaborator(&remote, &maintainer).unwrap();
+    api_as(
+        &url,
+        &maintainer_token,
+        "POST",
+        &format!("/repos/{remote}/contents/fix.md"),
+        serde_json::json!({"content": "eA==", "message": "Fix", "new_branch": "fix", "branch": "main"}),
+    );
+    api_as(
+        &url,
+        &maintainer_token,
+        "POST",
+        &format!("/repos/{remote}/pulls"),
+        serde_json::json!({"head": "fix", "base": "main", "title": "Fix", "labels": [label_id]}),
+    );
+    api_as(
+        &url,
+        &maintainer_token,
+        "POST",
+        &format!("/repos/{remote}/issues"),
+        serde_json::json!({"title": "Unrelated", "body": "x"}),
+    );
+    let theirs: serde_json::Value = serde_json::from_str(&api_as(
+        &url,
+        &maintainer_token,
+        "POST",
+        &format!("/repos/{remote}/issues"),
+        serde_json::json!({"title": "A person's debt", "body": "x", "labels": [label_id]}),
+    ))
+    .unwrap();
+    let theirs = theirs["number"].as_u64().unwrap();
+    let listed = forge.list_open_issues_with_label(&remote, label).unwrap();
+    let mut numbers: Vec<u64> = listed.iter().map(|issue| issue.number).collect();
+    numbers.sort_unstable();
+    let mut expected = opened.clone();
+    expected.push(theirs);
+    expected.sort_unstable();
+    assert_eq!(numbers, expected);
+    let person = listed.iter().find(|issue| issue.number == theirs).unwrap();
+    assert_eq!(person.author.login, maintainer);
+
+    // ArtiDezi writes only to its own issues.
+    assert!(forge.comment_on_issue(&remote, theirs, "Hi").is_err());
+    assert!(forge.close_issue(&remote, theirs).is_err());
+
+    let comment = forge
+        .comment_on_issue(&remote, first.number, "New evidence <!-- marker -->")
+        .unwrap();
+    assert_eq!(comment.author.login, user);
+    let comments = forge
+        .list_issue_comments(&remote, first.number, None)
+        .unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].body, "New evidence <!-- marker -->");
+    assert_eq!(comments[0].id, comment.id);
+
+    // Reads tell open, closed, unlabelled and gone apart.
+    let closed = forge.close_issue(&remote, first.number).unwrap();
+    assert!(matches!(closed.state, IssueState::Closed { .. }));
+    assert_eq!(forge.close_issue(&remote, first.number).unwrap(), closed);
+    let IssueLookup::Found(read) = forge.get_issue(&remote, first.number).unwrap() else {
+        panic!("closed issue unreadable");
+    };
+    assert!(matches!(read.state, IssueState::Closed { .. }) && read.has_label(label));
+    api_as(
+        &url,
+        &token,
+        "DELETE",
+        &format!("/repos/{remote}/issues/{}/labels/{label_id}", opened[1]),
+        serde_json::Value::Null,
+    );
+    let IssueLookup::Found(unlabelled) = forge.get_issue(&remote, opened[1]).unwrap() else {
+        panic!("unlabelled issue unreadable");
+    };
+    assert!(unlabelled.state == IssueState::Open && !unlabelled.has_label(label));
+    api_as(
+        &url,
+        &token,
+        "DELETE",
+        &format!("/repos/{remote}/issues/{}", opened[2]),
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        forge.get_issue(&remote, opened[2]).unwrap(),
+        IssueLookup::Gone
+    );
+    let listed = forge.list_open_issues_with_label(&remote, label).unwrap();
+    assert_eq!(listed.len(), opened.len() - 3 + 1);
+
+    // Recovery after a lost response finds the issue by its marker in any state.
+    let found = forge
+        .find_own_issues_with_marker(&remote, "<!-- artidezi:improvement:attempt:1 -->", planned)
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].number, found[0].title.as_str()),
+        (first.number, "Replace deprecated setting 1")
+    );
+    assert!(
+        forge
+            .find_own_issues_with_marker(
+                &remote,
+                "<!-- artidezi:improvement:attempt:99 -->",
+                planned
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let later = Timestamp::now() + SignedDuration::from_secs(120);
+    assert!(
+        forge
+            .find_own_issues_with_marker(&remote, "<!-- artidezi:improvement:attempt:1 -->", later)
+            .unwrap()
+            .is_empty()
+    );
+}

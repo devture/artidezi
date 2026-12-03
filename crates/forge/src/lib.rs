@@ -407,6 +407,20 @@ pub(crate) fn require_own_issue(issue: &Issue, bot_login: &str) -> Result<()> {
     }
 }
 
+/// Percent-encodes everything but unreserved characters, for one path segment or query value.
+pub(crate) fn encode_component(value: &str) -> String {
+    value
+        .bytes()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) {
+                (c as char).to_string()
+            } else {
+                format!("%{c:02X}")
+            }
+        })
+        .collect()
+}
+
 /// What an adapter can observe for attention. Providers differ, so each adapter declares it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ObservationSupport {

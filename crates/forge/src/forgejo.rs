@@ -29,6 +29,8 @@ pub struct ForgejoForge {
     merge_authors: SourceMergeAuthors,
     /// Narrower still: authors whose pull requests may be approved or merged with no checks.
     without_checks: SourceActionsWithoutChecks,
+    /// Repositories where this adapter may open, comment on and close improvement issues.
+    issue_writes: IssueWriteRepositories,
 }
 
 /// Pages of commit statuses read before refusing an incomplete listing.
@@ -144,6 +146,102 @@ impl CommentResponse {
     }
 }
 
+/// An issue as the issue endpoints report it, labels included.
+#[derive(Deserialize)]
+struct IssueRecord {
+    number: u64,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    user: UserRef,
+    state: String,
+    #[serde(default)]
+    labels: Option<Vec<LabelRecord>>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    #[serde(default)]
+    closed_at: Option<Timestamp>,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+impl IssueRecord {
+    /// The issue, refusing a pull request that the issue endpoints also report.
+    fn into_issue(self) -> Result<Issue> {
+        if self.pull_request.is_some() {
+            return Err(ForgeError::Other(format!(
+                "#{} is a pull request, not an issue",
+                self.number
+            )));
+        }
+        let state = match self.state.as_str() {
+            "open" => IssueState::Open,
+            "closed" => IssueState::Closed {
+                at: self.closed_at.unwrap_or(self.updated_at),
+            },
+            other => {
+                return Err(ForgeError::Other(format!(
+                    "Forgejo issue #{} has an unknown state {other:?}",
+                    self.number
+                )));
+            }
+        };
+        Ok(Issue {
+            number: self.number,
+            url: self.html_url,
+            title: self.title,
+            body: self.body.unwrap_or_default(),
+            author: self.user.actor(),
+            labels: self
+                .labels
+                .unwrap_or_default()
+                .into_iter()
+                .map(|label| label.name)
+                .collect(),
+            state,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct LabelRecord {
+    #[serde(default)]
+    id: u64,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct IssueCommentRecord {
+    id: u64,
+    #[serde(default)]
+    html_url: String,
+    user: UserRef,
+    #[serde(default)]
+    body: String,
+    created_at: Timestamp,
+}
+
+impl IssueCommentRecord {
+    fn into_comment(self, number: u64) -> IssueComment {
+        IssueComment {
+            id: self.id,
+            number,
+            url: self.html_url,
+            author: self.user.actor(),
+            body: self.body,
+            created_at: self.created_at,
+        }
+    }
+}
+
+/// Color of the improvement label when ArtiDezi creates it.
+const LABEL_COLOR: &str = "#1d76db";
+
 /// Pages of a listing read before refusing it as too large for one observation pass.
 const MAX_OBSERVATION_PAGES: u32 = 40;
 
@@ -223,7 +321,15 @@ impl ForgejoForge {
             approval_repositories: BTreeSet::new(),
             merge_authors: SourceMergeAuthors::default(),
             without_checks: SourceActionsWithoutChecks::default(),
+            issue_writes: IssueWriteRepositories::default(),
         }
+    }
+
+    /// Issue writes, derived from configuration like the source action sets. Without it the
+    /// adapter opens, comments on and closes no issue, and creates no label.
+    pub fn with_issue_writes(mut self, repositories: IssueWriteRepositories) -> Self {
+        self.issue_writes = repositories;
+        self
     }
 
     /// Source approval and merge authority, narrower than ordinary publication. Merges of other
@@ -473,6 +579,83 @@ impl ForgejoForge {
             checks,
             check_results: Some(check_results),
         })
+    }
+
+    /// A GET whose status the caller interprets.
+    fn get_status(&self, path: &str) -> Result<(u16, String)> {
+        let mut response = self
+            .agent
+            .get(self.api(path))
+            .header("Authorization", &self.auth())
+            .call()
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(transport_error)?;
+        Ok((status, body))
+    }
+
+    /// The ID of the repository's label named `label`, preferring an exact match over one that
+    /// differs only in case.
+    fn label_id(&self, owner: &str, repo: &str, label: &str) -> Result<Option<u64>> {
+        let labels: Vec<LabelRecord> = self.get_all(&format!("/repos/{owner}/{repo}/labels"))?;
+        Ok(labels
+            .iter()
+            .find(|l| l.name == label)
+            .or_else(|| {
+                labels
+                    .iter()
+                    .find(|l| l.name.to_lowercase() == label.to_lowercase())
+            })
+            .map(|l| l.id)
+            .filter(|id| *id != 0))
+    }
+
+    /// The label's ID, creating the label if the repository has none of that name. Forgejo and
+    /// Gitea attach labels to new issues by ID only.
+    fn ensure_label(&self, owner: &str, repo: &str, label: &str) -> Result<u64> {
+        if let Some(id) = self.label_id(owner, repo, label)? {
+            return Ok(id);
+        }
+        let created = self.send_json(
+            "POST",
+            &format!("/repos/{owner}/{repo}/labels"),
+            &json!({"name": label, "color": LABEL_COLOR,
+                "description": "Debt found by ArtiDezi during an assessment"}),
+        );
+        match created {
+            Ok(body) => {
+                let created: LabelRecord = serde_json::from_str(&body)
+                    .map_err(|e| ForgeError::Other(format!("label: bad JSON: {e}")))?;
+                if created.id == 0 || created.name != label {
+                    return Err(ForgeError::Other(
+                        "Forgejo did not confirm creating the label".into(),
+                    ));
+                }
+                Ok(created.id)
+            }
+            // Someone else may have created it in the meantime.
+            Err(error) => self.label_id(owner, repo, label)?.ok_or(error),
+        }
+    }
+
+    /// ArtiDezi's own issue, for a write to it.
+    fn own_issue(&self, remote: &str, number: u64) -> Result<Issue> {
+        match self.get_issue(remote, number)? {
+            IssueLookup::Found(issue) => {
+                crate::require_own_issue(&issue, &self.bot_login)?;
+                Ok(issue)
+            }
+            IssueLookup::Gone => Err(ForgeError::NotFound {
+                entity: "issue",
+                id: number.to_string(),
+            }),
+            IssueLookup::Inaccessible(reason) => Err(ForgeError::Other(format!(
+                "issue #{number} is inaccessible: {reason}"
+            ))),
+        }
     }
 
     /// Creates a private, initialized repository for the token's user. Test tooling only.
@@ -938,6 +1121,181 @@ impl ForgeAdapter for ForgejoForge {
             ));
         }
         Ok(pull.base.name)
+    }
+
+    fn issue_writes_allowed_for(&self, remote: &str) -> bool {
+        self.issue_writes.permits(remote)
+    }
+
+    fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
+        let (owner, repo) = Self::split(remote)?;
+        // Forgejo ignores a label filter naming no existing label and lists every issue instead.
+        if self.label_id(owner, repo, label)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let records: Vec<IssueRecord> = self.get_all(&format!(
+            "/repos/{owner}/{repo}/issues?state=open&type=issues&labels={}",
+            crate::encode_component(label)
+        ))?;
+        let mut seen = BTreeSet::new();
+        let mut issues = Vec::new();
+        for record in records {
+            if record.pull_request.is_some() || !seen.insert(record.number) {
+                continue;
+            }
+            let issue = record.into_issue()?;
+            if issue.state == IssueState::Open && issue.has_label(label) {
+                issues.push(issue);
+            }
+        }
+        Ok(issues)
+    }
+
+    fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
+        let (owner, repo) = Self::split(remote)?;
+        let path = format!("/repos/{owner}/{repo}/issues/{number}");
+        let (status, body) = self.get_status(&path)?;
+        match status {
+            200..=299 => {
+                let record: IssueRecord = serde_json::from_str(&body)
+                    .map_err(|e| ForgeError::Other(format!("{path}: bad JSON: {e}")))?;
+                if record.number != number {
+                    return Err(ForgeError::Other(format!(
+                        "{path}: Forgejo returned another issue"
+                    )));
+                }
+                Ok(IssueLookup::Found(record.into_issue()?))
+            }
+            401 | 403 => Ok(IssueLookup::Inaccessible(format!(
+                "Forgejo refused the read with HTTP {status}"
+            ))),
+            404 | 410 => {
+                // Only a readable repository tells that the issue itself is gone.
+                let _: serde_json::Value = self.get_json(&format!("/repos/{owner}/{repo}"))?;
+                Ok(IssueLookup::Gone)
+            }
+            _ => {
+                self.check(status, &body, &path)?;
+                Err(ForgeError::Other(format!(
+                    "{path}: unexpected HTTP {status}"
+                )))
+            }
+        }
+    }
+
+    fn find_own_issues_with_marker(
+        &self,
+        remote: &str,
+        marker: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        let (owner, repo) = Self::split(remote)?;
+        // `since` compares the update time, which is never before the creation time.
+        let records: Vec<IssueRecord> = self.get_all(&format!(
+            "/repos/{owner}/{repo}/issues?state=all&type=issues&created_by={}&since={}",
+            crate::encode_component(&self.bot_login),
+            crate::query_time(since)
+        ))?;
+        let mut seen = BTreeSet::new();
+        let mut issues = Vec::new();
+        for record in records {
+            if record.pull_request.is_some() || !seen.insert(record.number) {
+                continue;
+            }
+            let issue = record.into_issue()?;
+            if issue.author.login.eq_ignore_ascii_case(&self.bot_login)
+                && issue.body.contains(marker)
+            {
+                issues.push(issue);
+            }
+        }
+        Ok(issues)
+    }
+
+    fn list_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<IssueComment>> {
+        let (owner, repo) = Self::split(remote)?;
+        // This endpoint has no pages: it returns every comment, oldest first.
+        let path = match since {
+            Some(since) => format!(
+                "/repos/{owner}/{repo}/issues/{number}/comments?since={}",
+                crate::query_time(since)
+            ),
+            None => format!("/repos/{owner}/{repo}/issues/{number}/comments"),
+        };
+        let comments: Vec<IssueCommentRecord> = self.get_json(&path)?;
+        Ok(comments
+            .into_iter()
+            .map(|comment| comment.into_comment(number))
+            .collect())
+    }
+
+    fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
+        self.issue_writes.require(remote)?;
+        let (owner, repo) = Self::split(remote)?;
+        let label = self.ensure_label(owner, repo, &issue.label)?;
+        let record: IssueRecord = serde_json::from_str(&self.send_json(
+            "POST",
+            &format!("/repos/{owner}/{repo}/issues"),
+            &json!({"title": issue.title, "body": issue.body, "labels": [label]}),
+        )?)
+        .map_err(|e| ForgeError::Other(format!("issue receipt: bad JSON: {e}")))?;
+        let created = record.into_issue()?;
+        if !created.author.login.eq_ignore_ascii_case(&self.bot_login)
+            || created.title != issue.title
+            || created.state != IssueState::Open
+            || !created.has_label(&issue.label)
+        {
+            return Err(ForgeError::Other(
+                "Forgejo issue receipt differs from the requested issue".into(),
+            ));
+        }
+        Ok(created)
+    }
+
+    fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment> {
+        self.issue_writes.require(remote)?;
+        let (owner, repo) = Self::split(remote)?;
+        self.own_issue(remote, number)?;
+        let record: IssueCommentRecord = serde_json::from_str(&self.send_json(
+            "POST",
+            &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
+            &json!({ "body": body }),
+        )?)
+        .map_err(|e| ForgeError::Other(format!("comment receipt: bad JSON: {e}")))?;
+        let comment = record.into_comment(number);
+        if comment.id == 0 || !comment.author.login.eq_ignore_ascii_case(&self.bot_login) {
+            return Err(ForgeError::Other(
+                "Forgejo comment receipt differs from the requested comment".into(),
+            ));
+        }
+        Ok(comment)
+    }
+
+    fn close_issue(&self, remote: &str, number: u64) -> Result<Issue> {
+        self.issue_writes.require(remote)?;
+        let (owner, repo) = Self::split(remote)?;
+        let current = self.own_issue(remote, number)?;
+        if current.state != IssueState::Open {
+            return Ok(current);
+        }
+        let record: IssueRecord = serde_json::from_str(&self.send_json(
+            "PATCH",
+            &format!("/repos/{owner}/{repo}/issues/{number}"),
+            &json!({"state": "closed"}),
+        )?)
+        .map_err(|e| ForgeError::Other(format!("issue receipt: bad JSON: {e}")))?;
+        let closed = record.into_issue()?;
+        if closed.number != number || !matches!(closed.state, IssueState::Closed { .. }) {
+            return Err(ForgeError::Other(
+                "Forgejo did not confirm closing the issue".into(),
+            ));
+        }
+        Ok(closed)
     }
 
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
@@ -1407,5 +1765,140 @@ mod tests {
                 assert_eq!(stub.state, "open");
             }
         }
+    }
+
+    /// Loopback API answering each `(method, path)` with a fixed status and body.
+    fn serve_routes(routes: Vec<(&'static str, String, u16, Value)>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut parts = line.split_whitespace();
+                let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let (status, reply) = routes
+                    .iter()
+                    .find(|(m, p, ..)| *m == method && *p == path)
+                    .map(|(_, _, status, reply)| (*status, reply.to_string()))
+                    .unwrap_or_else(|| panic!("unexpected stub request: {method} {path}"));
+                write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nX-Total-Count: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        url
+    }
+
+    fn issue_record(number: u64, login: &str, state: &str, labels: &[&str]) -> Value {
+        json!({"number": number, "html_url": format!("http://forge.invalid/o/r/issues/{number}"),
+            "title": "Debt", "body": "text", "user": {"login": login, "id": 3}, "state": state,
+            "labels": labels.iter().map(|name| json!({"id": 1, "name": name})).collect::<Vec<_>>(),
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z",
+            "closed_at": if state == "closed" { json!("2026-01-02T00:00:00Z") } else { Value::Null }})
+    }
+
+    #[test]
+    fn issue_reads_tell_closed_gone_and_inaccessible_apart() {
+        let url = serve_routes(vec![
+            (
+                "GET",
+                "/api/v1/repos/o/r/issues/1".into(),
+                200,
+                issue_record(1, "artidezi", "closed", &["Artidezi-Improvement"]),
+            ),
+            (
+                "GET",
+                "/api/v1/repos/o/r/issues/2".into(),
+                404,
+                json!({"message": "not found"}),
+            ),
+            (
+                "GET",
+                "/api/v1/repos/o/r/issues/3".into(),
+                403,
+                json!({"message": "forbidden"}),
+            ),
+            (
+                "GET",
+                "/api/v1/repos/o/r".into(),
+                200,
+                json!({"full_name": "o/r"}),
+            ),
+            (
+                "GET",
+                "/api/v1/repos/o/gone/issues/2".into(),
+                404,
+                json!({"message": "not found"}),
+            ),
+            (
+                "GET",
+                "/api/v1/repos/o/gone".into(),
+                404,
+                json!({"message": "not found"}),
+            ),
+        ]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        let IssueLookup::Found(closed) = forge.get_issue("o/r", 1).unwrap() else {
+            panic!("expected the issue");
+        };
+        assert_eq!(
+            closed.state,
+            IssueState::Closed {
+                at: "2026-01-02T00:00:00Z".parse().unwrap()
+            }
+        );
+        assert!(closed.has_label("artidezi-improvement"));
+        assert_eq!(forge.get_issue("o/r", 2).unwrap(), IssueLookup::Gone);
+        assert!(matches!(
+            forge.get_issue("o/r", 3).unwrap(),
+            IssueLookup::Inaccessible(_)
+        ));
+        // A repository that is not readable says nothing about its issues.
+        assert!(forge.get_issue("o/gone", 2).is_err());
+    }
+
+    #[test]
+    fn issue_writes_are_refused_without_a_grant_before_any_request() {
+        // Nothing listens: a request would fail as an outage, not as a refusal.
+        let forge = ForgejoForge::new("http://127.0.0.1:1", "token", "artidezi")
+            .with_issue_writes(["o/granted".to_owned()].into_iter().collect());
+        let issue = NewIssue {
+            title: "Debt".into(),
+            body: "text".into(),
+            label: "artidezi-improvement".into(),
+        };
+        for result in [
+            forge.create_issue("o/r", &issue).map(|_| ()),
+            forge.comment_on_issue("o/r", 1, "text").map(|_| ()),
+            forge.close_issue("o/r", 1).map(|_| ()),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("not granted"), "{error}");
+        }
+        assert!(forge.issue_writes_allowed_for("O/Granted"));
+        assert!(!forge.issue_writes_allowed_for("o/r"));
+    }
+
+    #[test]
+    fn issue_writes_refuse_issues_artidezi_did_not_open() {
+        let url = serve_routes(vec![(
+            "GET",
+            "/api/v1/repos/o/r/issues/4".into(),
+            200,
+            issue_record(4, "ann", "open", &["artidezi-improvement"]),
+        )]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi")
+            .with_issue_writes(["o/r".to_owned()].into_iter().collect());
+        // The stub panics on any write, so a refusal must come before one.
+        assert!(forge.comment_on_issue("o/r", 4, "text").is_err());
+        assert!(forge.close_issue("o/r", 4).is_err());
     }
 }
