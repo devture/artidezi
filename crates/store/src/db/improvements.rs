@@ -784,6 +784,21 @@ impl ConnectionDb {
             .collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Findings documents rejected as a whole or missing since `since`, oldest first.
+    pub fn troubled_improvement_findings(
+        &self,
+        since: Timestamp,
+    ) -> Result<Vec<ImprovementFindings>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {FINDINGS_COLUMNS} FROM improvement_findings
+             WHERE state IN ('rejected', 'missing') AND updated_at >= ?1
+             ORDER BY updated_at, attempt_id"
+        ))?;
+        Ok(stmt
+            .query_map([ts(since)], findings_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn list_improvement_issues(&self, task_id: &str) -> Result<Vec<ImprovementIssue>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {ISSUE_COLUMNS} FROM improvement_issues WHERE task_id = ?1

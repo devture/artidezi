@@ -26,6 +26,8 @@ use git2::{Oid, Repository};
 mod discovery;
 #[path = "support/github.rs"]
 mod github;
+#[path = "support/improvement_attention.rs"]
+mod improvement_attention;
 #[path = "support/improvement_fixes.rs"]
 mod improvement_fixes;
 #[path = "support/improvements.rs"]

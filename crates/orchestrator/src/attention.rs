@@ -155,6 +155,31 @@ pub fn classify_manual_task(task: &Task, hold: Option<&Hold>) -> Option<Classifi
     }
 }
 
+/// Classifies a fix task like a manual task, naming its decisions for fixes: an open fix PR is
+/// **Fix ready for review** and anything else a person must do is **Fix needs attention**.
+/// `problem` is when a problem its state does not show began, such as a conflict it gave up on.
+pub fn classify_fix_task(
+    task: &Task,
+    hold: Option<&Hold>,
+    problem: Option<Timestamp>,
+) -> Option<Classification> {
+    if let Some(since) = problem {
+        return decision("fix_needs_attention", since);
+    }
+    let found = classify_manual_task(task, hold)?;
+    Some(match (found.kind, found.reason) {
+        (AttentionKind::Decision, "review_needed") => Classification {
+            reason: "fix_review_needed",
+            ..found
+        },
+        (AttentionKind::Decision, _) => Classification {
+            reason: "fix_needs_attention",
+            ..found
+        },
+        _ => found,
+    })
+}
+
 /// Whether a worker can take work from its pool now.
 pub fn worker_available(worker: &Worker, now: Timestamp) -> bool {
     !worker.quarantined
@@ -311,6 +336,40 @@ impl Orchestrator {
                 found,
                 details,
             );
+        }
+        let (row_items, fix_problems) =
+            crate::improvement_view::row_items(&self.db, &self.config, &tasks, now)?;
+        for task in tasks
+            .values()
+            .filter(|task| task.kind == TaskKind::Improvement)
+        {
+            let problem = fix_problems.get(&task.id).copied();
+            let Some(found) = classify_fix_task(task, holds.get(&task.id), problem) else {
+                continue;
+            };
+            let fix = serde_json::from_str::<artidezi_config::ResolvedProjectPolicy>(
+                &task.policy_snapshot,
+            )
+            .ok()
+            .and_then(|policy| policy.improvement_fix);
+            let details = AttentionDetails {
+                label: format!("Task #{}", task.number),
+                task_number: Some(task.number),
+                untrusted_title: fix.map_or_else(
+                    || first_line(&task.instructions),
+                    |fix| format!("Fix #{}: {}", fix.issue_number, fix.issue_title),
+                ),
+                ..AttentionDetails::default()
+            };
+            observe(
+                format!("task:{}", task.id),
+                Some(task.project.clone()),
+                found,
+                details,
+            );
+        }
+        for (subject, project, found, details) in row_items {
+            observe(subject, Some(project), found, details);
         }
         let workers = self.db.list_workers()?;
         let queued = self.db.attempts_in_state(AttemptState::Queued)?;
@@ -653,6 +712,38 @@ mod tests {
         assert_eq!(kind(&manual, None), Some((Decision, "needs_human")));
         manual.state = TaskState::Working;
         assert_eq!(kind(&manual, Some(&hold(HoldReason::Delivery))), None);
+    }
+
+    #[test]
+    fn fix_tasks_name_their_decisions_for_fixes() {
+        use AttentionKind::*;
+        let mut fix = task(TaskState::AwaitingReview, serde_json::json!({}));
+        fix.kind = TaskKind::Improvement;
+        let kind = |task: &Task, hold: Option<&Hold>, problem: Option<Timestamp>| {
+            classify_fix_task(task, hold, problem).map(|found| (found.kind, found.reason))
+        };
+        assert_eq!(
+            kind(&fix, None, None),
+            Some((Decision, "fix_review_needed"))
+        );
+        // A problem its state does not show, such as a conflict it gave up on, wins.
+        assert_eq!(
+            classify_fix_task(&fix, None, Some(at(5))),
+            Some(Classification::new(Decision, "fix_needs_attention", at(5)))
+        );
+        fix.state = TaskState::NeedsHuman;
+        assert_eq!(
+            kind(&fix, Some(&hold(HoldReason::Question)), None),
+            Some((Decision, "fix_needs_attention"))
+        );
+        // Waits stay waits.
+        fix.state = TaskState::WaitingToRetry;
+        assert_eq!(
+            kind(&fix, Some(&hold(HoldReason::Delivery)), None),
+            Some((Stuck, "delivery_retry"))
+        );
+        fix.state = TaskState::Working;
+        assert_eq!(kind(&fix, None, None), None);
     }
 
     #[test]

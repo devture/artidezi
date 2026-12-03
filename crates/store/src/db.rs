@@ -187,6 +187,13 @@ impl Db {
         self.connection().task_improvement_findings(task_id)
     }
 
+    pub fn troubled_improvement_findings(
+        &self,
+        since: Timestamp,
+    ) -> Result<Vec<ImprovementFindings>> {
+        self.connection().troubled_improvement_findings(since)
+    }
+
     pub fn list_improvement_issues(&self, task_id: &str) -> Result<Vec<ImprovementIssue>> {
         self.connection().list_improvement_issues(task_id)
     }

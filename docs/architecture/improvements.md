@@ -18,9 +18,9 @@ publication of fix PRs ([`fix_tasks.rs`](../../crates/orchestrator/src/fix_tasks
 outcomes, closing issues after a fix, reconciliation of issue state with the retirement of fixes
 whose issue ended, **Try again** as an admin API operation and on the Improvements page, conflict
 revisions, the task page's Improvements panel with the links between fix tasks and their
-assessments, and the Improvements page
+assessments, the Improvements page and attention items
 ([`improvement_view.rs`](../../crates/orchestrator/src/improvement_view.rs) derives each row's
-standing from stored state). Not yet: attention items.
+standing from stored state). Not yet: observation of people's replies on improvement issues.
 
 ## Goal
 
@@ -581,7 +581,8 @@ all of kind Decision:
   task, labelled for fixes.
 - **Report only**: an open report-only issue, subject `improvement:<row id>`, until it is closed.
 - **Fix needs attention**: a fix task needing a person, a declined fix, a conflicting or failed
-  write, or rejected findings.
+  write, or rejected findings. Problems that leave nothing to act on (a write that never opened an
+  issue, findings rejected or missing) resolve after 14 days.
 
 Opening an issue notifies nobody by itself: its fix PR follows, and the PRs of one batch usually
 reach the same digest.

@@ -154,7 +154,10 @@ fn unsnooze_control(
 /// decisions are stopped work that needs intervention.
 fn pill_class(item: &AttentionItem) -> String {
     match (item.kind, item.reason.as_str()) {
-        (AttentionKind::Decision, "review_needed" | "merge_needed") => "decision review".into(),
+        (
+            AttentionKind::Decision,
+            "review_needed" | "merge_needed" | "fix_review_needed" | "report_only",
+        ) => "decision review".into(),
         (kind, _) => kind.as_str().into(),
     }
 }

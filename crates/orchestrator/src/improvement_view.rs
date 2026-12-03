@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use artidezi_config::Config;
-use artidezi_contract::time::Timestamp;
+use artidezi_contract::time::{SignedDuration, Timestamp};
 use artidezi_store::Db;
 use artidezi_store::model::*;
 
@@ -539,6 +539,128 @@ impl<'a> Standings<'a> {
             fix_task,
         })
     }
+}
+
+/// How long a problem that leaves nothing to act on stays an attention item: findings that were
+/// rejected or never arrived, and findings whose issue could not be opened. A digest reports it
+/// well within this time.
+pub const NOTICE_SECONDS: i64 = 14 * 86_400;
+
+/// An attention item: its subject, project, classification and details.
+pub type RowItem = (
+    String,
+    String,
+    crate::attention::Classification,
+    AttentionDetails,
+);
+
+/// The attention items of improvement rows and findings, from stored state only: open
+/// report-only issues and rows that need a person. Fix tasks' own items come from their task;
+/// the second value names the fix tasks with a problem their state does not show, and since when.
+pub fn row_items(
+    db: &Db,
+    config: &Config,
+    tasks: &BTreeMap<String, Task>,
+    now: Timestamp,
+) -> Result<(Vec<RowItem>, BTreeMap<String, Timestamp>)> {
+    use crate::attention::Classification;
+    let notice = SignedDuration::from_secs(NOTICE_SECONDS);
+    let mut standings = Standings::new(db, config).with_tasks(tasks.values().cloned());
+    let mut items = Vec::new();
+    let mut fix_problems = BTreeMap::new();
+    for row in db.all_improvement_issues()? {
+        let candidate = match row.state {
+            ImprovementIssueState::Open => true,
+            ImprovementIssueState::Refused
+            | ImprovementIssueState::Failed
+            | ImprovementIssueState::Conflict => now - row.updated_at < notice,
+            // Only a fix PR left open after its issue ended still needs a person; leaving it open
+            // records an observation, which keeps ended rows cheap on every pass.
+            state if state.issue_ended() => row.fix_task_id.is_some() && row.observation.is_some(),
+            _ => false,
+        };
+        if !candidate {
+            continue;
+        }
+        let view = standings.view(&row)?;
+        let (reason, since) = match &view.badge {
+            Badge::ReportOnly => (
+                "report_only",
+                standings.events[&row.task_id]
+                    .iter()
+                    .find(|event| {
+                        event.kind == "improvement.issue_opened"
+                            && event.payload["finding_id"] == row.finding_id.as_str()
+                    })
+                    .map_or(row.created_at, |event| event.at),
+            ),
+            Badge::NeedsAttention(problem) if !problem.on_fix_task => {
+                ("fix_needs_attention", problem.since)
+            }
+            Badge::NeedsAttention(problem) => {
+                if let Some(task) = &view.fix_task {
+                    fix_problems.insert(task.id.clone(), problem.since.min(now));
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let forge = config.forges.get(&row.forge);
+        let label = match (row.issue_number, row.covered_issue) {
+            (Some(number), _) | (None, Some(number)) => format!("{} #{number}", row.remote),
+            (None, None) => format!("{} · improvement", row.remote),
+        };
+        // A report-only issue is read on the forge; problems are resolved in ArtiDezi.
+        let forge_url = (reason == "report_only")
+            .then(|| row.issue_number.zip(forge))
+            .flatten()
+            .map(|(number, forge)| forge.thread_web_url(&row.remote, number, false));
+        let task_number = view
+            .fix_task
+            .as_ref()
+            .filter(|_| forge_url.is_none())
+            .map(|task| task.number)
+            .or(view.task_number);
+        items.push((
+            format!("improvement:{}", row.finding_id),
+            row.project.clone(),
+            Classification {
+                kind: AttentionKind::Decision,
+                reason,
+                since: since.min(now),
+            },
+            AttentionDetails {
+                label,
+                task_number,
+                untrusted_title: row.title.clone().unwrap_or_default(),
+                forge_issue: forge_url.is_some(),
+                forge_url,
+                ..AttentionDetails::default()
+            },
+        ));
+    }
+    // Findings that were dropped as a whole or never arrived: a notice on the assessing task.
+    for findings in db.troubled_improvement_findings(now - notice)? {
+        let Some(task) = tasks.get(&findings.task_id) else {
+            continue;
+        };
+        items.push((
+            format!("findings:{}", findings.attempt_id),
+            task.project.clone(),
+            Classification {
+                kind: AttentionKind::Decision,
+                reason: "fix_needs_attention",
+                since: findings.updated_at.min(now),
+            },
+            AttentionDetails {
+                label: format!("Task #{} · findings", task.number),
+                task_number: Some(task.number),
+                untrusted_title: findings.reason.clone().unwrap_or_default(),
+                ..AttentionDetails::default()
+            },
+        ));
+    }
+    Ok((items, fix_problems))
 }
 
 #[cfg(test)]

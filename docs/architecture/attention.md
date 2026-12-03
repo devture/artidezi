@@ -84,9 +84,11 @@ before [`tick_at`](../../crates/orchestrator/src/maintenance.rs) returns early f
 It reads only SQLite and the configuration: tracked sources with their holds and reevaluations,
 tasks, task holds, merge-request states, merge events of done source tasks, queued attempts and
 workers, and the [observation](#observation) inventory. It makes no forge request. Subjects are
-`source:<tracking id>` for an incoming change, `task:<id>` for a manual task, `pool:<name>` for a
-worker pool, and `people:…` and `renovate:…` for observed subjects; a superseded source task is not a
-subject of its own, so its source's item continues.
+`source:<tracking id>` for an incoming change, `task:<id>` for a manual or fix task, `pool:<name>`
+for a worker pool, `improvement:<finding id>` for an [improvement issue](improvements.md),
+`findings:<attempt id>` for a findings document dropped as a whole, and `people:…` and
+`renovate:…` for observed subjects; a superseded source task is not a subject of its own, so its
+source's item continues.
 
 [`apply_attention`](../../crates/store/src/db/attention.rs) replaces the open items in one
 transaction ([`attention_items`](../../crates/store/src/migrations/0017_attention.sql)). A subject
@@ -119,6 +121,15 @@ task whose source is still open needs a merge unless ArtiDezi merged the source
 task gives no review or merge item, since ArtiDezi published nothing; its holds and `needs_human`
 state still count. Manual tasks use their
 `task_holds` entry the same way, and `merge_request_with_automerge` delivery makes review a wait.
+Fix tasks are classified like manual tasks, with their decisions named for fixes: review is **Fix
+ready for review**, and any other decision, or a problem only the fix's events show (a conflict it
+gave up revising), is **Fix needs attention**. Improvement rows add **Report only** for an open
+issue in a repository ArtiDezi does not change, and **Fix needs attention** for a declined fix, a
+fix task closed without a PR, a failed issue close or a fix PR left open after its issue ended.
+Rows whose issue was never opened (refused, failed or conflicting writes) and rejected or missing
+findings leave nothing to act on, so their items resolve after 14 days, well after a digest
+reported them. All of them are decisions; [`improvement_view.rs`](../../crates/orchestrator/src/improvement_view.rs)
+derives them from the same standing as the Improvements page.
 Decisions and system items have severity `action`; stuck items are `info`, since automation still
 owns them.
 
