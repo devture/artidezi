@@ -16,8 +16,8 @@ settled-delivery gate ([`improvement_fixes.rs`](../../crates/orchestrator/src/im
 admission of fix tasks in batches, their input and prompt (template version 18) and the
 publication of fix PRs ([`fix_tasks.rs`](../../crates/orchestrator/src/fix_tasks.rs)), their
 outcomes, closing issues after a fix, reconciliation of issue state with the retirement of fixes
-whose issue ended, and **Try again** as an admin API operation. Not yet: conflicts, attention
-items and the UI.
+whose issue ended, **Try again** as an admin API operation, and conflict revisions. Not yet:
+attention items and the UI.
 
 ## Goal
 
@@ -377,6 +377,13 @@ agent redoes the fix and the existing PR is updated with a lease on its recorded
 revision does today. A revision that answers "no longer applies" closes the PR and the issue as
 above. Each fix task gets at most two such revisions; after that, or when someone else pushed to
 the branch, the PR waits for a person (**Fix needs attention**).
+
+The check runs only when the target moved past the fix's recorded base, and once per pair of
+target and PR head (remembered in memory, so a restart repeats it once). A revision records
+`fix.conflict_revision` with the conflicting paths and is queued like a person's revision request,
+with feedback naming the new target and paths. A PR that waits for a person records
+`fix.needs_attention` once per head and target; its task stays `awaiting_review`, so a merge or
+close of the PR is still observed. A failed check is logged and repeated on the next tick.
 
 ### Closing, declining and retiring
 

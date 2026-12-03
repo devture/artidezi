@@ -51,6 +51,8 @@ it does not resume the prior conversation or checkout, and does not receive ever
 A lost/unreported attempt has no previous artifacts: job version 2 allows their absence while still
 carrying feedback in `task.md`. It retains the task and existing proposal identity. Terminal manual
 tasks cannot be reopened through revision.
+[Fix tasks](improvements.md#fix-tasks) (kind `improvement`) revise the same way, and maintenance
+also revises an open fix PR that no longer merges cleanly into its moved target, at most twice.
 
 Accepted commits are recreated with the controller's bot identity in its bare Git cache. Before
 updating a proposal, the controller checks forge ownership and expected branch head. Changed foreign
@@ -66,8 +68,8 @@ safe. Reconciliation and ownership checks matter before any retry of a forge sid
 
 ## Holds
 
-A stuck change carries one `Hold` in its tracking record; a manual task waiting to retry carries it
-in `task_holds`. It says why (`reason`), what can release it (`releases`: a time, green checks, a new
+A stuck change carries one `Hold` in its tracking record; a manual or fix task waiting to retry
+carries it in `task_holds`. It says why (`reason`), what can release it (`releases`: a time, green checks, a new
 head, a moved target, or only a person when empty), the assessed head and target, retries used and when to look again.
 `TrackedPullRequest::place_hold` and `release_hold` change it together with `paused`. An operator's
 pause is a reason of its own that no other hold replaces and no automation releases. `hold_task`

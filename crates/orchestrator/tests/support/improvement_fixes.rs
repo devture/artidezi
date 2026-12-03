@@ -796,3 +796,107 @@ fn a_declined_fix_can_be_tried_again_once_its_pr_is_closed() {
     assert_eq!(again.state, TaskState::Working);
     assert!(w.orchestrator.try_fix_again(&finding, "operator").is_err());
 }
+
+/// Moves the role's `main` with a change to CHANGES.md that conflicts with any fix.
+fn move_main_conflicting(w: &World, content: &str) {
+    let repo = git2::Repository::open(w.forge.repo_path("org/role")).unwrap();
+    let head = repo.refname_to_id("refs/heads/main").unwrap();
+    seed(
+        &repo,
+        Some(head),
+        "CHANGES.md",
+        content,
+        "Rewrite the changelog",
+    );
+}
+
+#[test]
+fn a_conflicting_fix_pr_is_revised_on_the_new_base_twice_then_waits_for_a_person() {
+    let mut w = World::new();
+    let (task, fix, mr, _) = published_fix(&mut w);
+    // The target moved without touching the fix: nothing to do.
+    let repo = git2::Repository::open(w.forge.repo_path("org/role")).unwrap();
+    let head = repo.refname_to_id("refs/heads/main").unwrap();
+    seed(
+        &repo,
+        Some(head),
+        "OTHER.md",
+        "unrelated\n",
+        "Unrelated change",
+    );
+    pass(&mut w.orchestrator, later(20));
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
+    for round in 1..=2 {
+        move_main_conflicting(&w, &format!("rewritten {round}\n"));
+        let report = pass(&mut w.orchestrator, later(20 + round * 10));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            w.orchestrator.db.get_task(&fix.id).unwrap().state,
+            TaskState::Working
+        );
+        let revised = {
+            let script = fix_agent(&w, &format!("fix-{round}.sh"));
+            work_fix(&mut w, &script)
+        };
+        assert_eq!(revised.state, TaskState::AwaitingReview);
+        // The same PR, updated on the new base.
+        let mrs = w.orchestrator.db.list_merge_requests(&fix.id).unwrap();
+        assert_eq!(mrs.len(), 1);
+        assert_eq!(mrs[0].number, mr.number);
+        assert_ne!(mrs[0].head_commit, mr.head_commit);
+        let pull = w.forge.get_merge_request("org/role", mr.number).unwrap();
+        assert_eq!(pull.head_commit.as_str(), mrs[0].head_commit);
+    }
+    assert_eq!(events_of(&w, &fix, "fix.conflict_revision").len(), 2);
+    // A third conflict waits for a person, once.
+    move_main_conflicting(&w, "rewritten 3\n");
+    pass(&mut w.orchestrator, later(60));
+    pass(&mut w.orchestrator, later(70));
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
+    assert_eq!(events_of(&w, &fix, "fix.conflict_revision").len(), 2);
+    let attention = events_of(&w, &fix, "fix.needs_attention");
+    assert_eq!(attention.len(), 1);
+    assert!(
+        attention[0].payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("after 2 revisions")
+    );
+    // The PR is still observed: closing it declines the fix.
+    w.forge.close_as_person("org/role", mr.number);
+    pass(&mut w.orchestrator, later(80));
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::Closed
+    );
+    assert!(rows(&w, &task)[0].declined);
+}
+
+#[test]
+fn a_fix_pr_someone_else_pushed_to_is_not_revised() {
+    let mut w = World::new();
+    let (_, fix, mr, _) = published_fix(&mut w);
+    w.forge.push_to_merge_request("org/role", mr.number);
+    move_main_conflicting(&w, "rewritten\n");
+    pass(&mut w.orchestrator, later(20));
+    pass(&mut w.orchestrator, later(30));
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
+    assert!(events_of(&w, &fix, "fix.conflict_revision").is_empty());
+    let attention = events_of(&w, &fix, "fix.needs_attention");
+    assert_eq!(attention.len(), 1);
+    assert!(
+        attention[0].payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("someone else pushed")
+    );
+}

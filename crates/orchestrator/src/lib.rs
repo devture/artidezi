@@ -116,6 +116,9 @@ pub struct Orchestrator {
     improvement_reporting: Arc<std::sync::Mutex<()>>,
     /// When the reporter last checked each project's improvement rows against the forge.
     improvement_checks: Arc<std::sync::Mutex<BTreeMap<String, Timestamp>>>,
+    /// The (target, head) pair at which each open fix PR, by task and number, last merged cleanly,
+    /// so that maintenance repeats the conflict check only when one of them moves.
+    fix_conflict_checks: BTreeMap<(String, u64), (String, String)>,
     /// The deadline of each improvement reporting pass; see [`ImprovementReporter::deadline`].
     pub improvement_reporting_deadline: std::time::Duration,
 }
@@ -178,6 +181,7 @@ impl Orchestrator {
             last_snapshot: None,
             improvement_reporting: Arc::default(),
             improvement_checks: Arc::default(),
+            fix_conflict_checks: BTreeMap::new(),
             improvement_reporting_deadline: improvement_issues::REPORTING_DEADLINE,
         };
         orchestrator.adopt_untyped_holds()?;

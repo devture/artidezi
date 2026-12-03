@@ -827,7 +827,18 @@ impl Orchestrator {
                 .forge(&repo.forge)?
                 .get_merge_request(&repo.remote, mr.number)?;
             match info.state {
-                RemoteState::Open => {}
+                RemoteState::Open => {
+                    let repo = repo.clone();
+                    match self.check_fix_conflict(task, &repo, &mr, &info) {
+                        Ok(Some(state)) => return Ok(state),
+                        Ok(None) => {}
+                        Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                        // The check only decides whether to revise; the PR stays as it is.
+                        Err(error) => {
+                            tracing::warn!(task = %task.id, number = mr.number, %error, "fix PR conflict check failed");
+                        }
+                    }
+                }
                 RemoteState::Merged => {
                     self.record_fix_pr_state(task, None, &policy, &mr, &FixClose::Merged)?;
                     self.fix_merged(task, &mr)?;
@@ -1023,5 +1034,146 @@ impl Orchestrator {
         self.db
             .get_improvement_issue(finding_id)?
             .ok_or_else(|| invalid("the row is gone"))
+    }
+}
+
+/// How many revisions a fix task gets for conflicts with its target before it waits for a person.
+const CONFLICT_REVISIONS: usize = 2;
+
+impl Orchestrator {
+    /// Runs the in-memory merge check of an open fix PR against its current target. On a conflict
+    /// it revises the fix on the new base, which updates the PR with a lease on its recorded head;
+    /// after [`CONFLICT_REVISIONS`], or when someone else pushed to the branch, the PR waits for a
+    /// person (`fix.needs_attention`) and the task keeps observing it.
+    fn check_fix_conflict(
+        &mut self,
+        task: &Task,
+        repo: &artidezi_config::resolve::ResolvedRepository,
+        mr: &PublishedMergeRequest,
+        info: &artidezi_forge::MergeRequestInfo,
+    ) -> Result<Option<TaskState>> {
+        let forge = self.forge(&repo.forge)?;
+        let target = forge.branch_head(&repo.remote, &repo.branch)?;
+        let base = task
+            .repositories
+            .iter()
+            .find(|base| base.repository_id == mr.repository_id)
+            .map(|base| base.base_commit.as_str());
+        if base == Some(target.as_str()) {
+            return Ok(None);
+        }
+        let key = (task.id.clone(), mr.number);
+        let checked = (target.0.clone(), info.head_commit.0.clone());
+        if self.fix_conflict_checks.get(&key) == Some(&checked) {
+            return Ok(None);
+        }
+        if info.head_commit.as_str() != mr.head_commit {
+            self.fix_needs_attention(
+                task,
+                mr,
+                &target,
+                &info.head_commit,
+                "someone else pushed to the fix PR's branch",
+            )?;
+            self.fix_conflict_checks.insert(key, checked);
+            return Ok(None);
+        }
+        let cache = self.cache(&repo.forge, &repo.remote)?;
+        let local_ref = format!("refs/artidezi/fix/{}/{}", task.id, mr.number);
+        cache.fetch(
+            &forge.clone_url(&repo.remote),
+            &[
+                &format!("+refs/heads/{0}:refs/heads/{0}", repo.branch),
+                &format!(
+                    "+{}:{local_ref}",
+                    forge.merge_request_ref(&repo.remote, mr.number)?
+                ),
+            ],
+            forge.git_credentials(&repo.remote)?.as_ref(),
+        )?;
+        let git = git2::Repository::open_bare(cache.path())?;
+        let oid = |sha: &str| git2::Oid::from_str(sha).map_err(|e| invalid(e.to_string()));
+        let (target_oid, head_oid) = (oid(target.as_str())?, oid(&mr.head_commit)?);
+        if git.refname_to_id(&format!("refs/heads/{}", repo.branch))? != target_oid
+            || git.refname_to_id(&local_ref)? != head_oid
+        {
+            return Err(artidezi_forge::ForgeError::Temporary(
+                "the fix PR or its target moved while it was checked".into(),
+            )
+            .into());
+        }
+        let paths = artidezi_git::conflicts::conflicting_paths(&git, target_oid, head_oid)?;
+        if paths.is_empty() {
+            self.fix_conflict_checks.insert(key, checked);
+            return Ok(None);
+        }
+        let paths: Vec<String> = paths.into_iter().take(20).collect();
+        let revisions = self
+            .db
+            .list_events(&task.id)?
+            .iter()
+            .filter(|event| event.kind == "fix.conflict_revision")
+            .count();
+        if revisions >= CONFLICT_REVISIONS {
+            self.fix_needs_attention(
+                task,
+                mr,
+                &target,
+                &info.head_commit,
+                &format!(
+                    "the fix PR conflicts with `{}` again after {CONFLICT_REVISIONS} revisions",
+                    repo.branch
+                ),
+            )?;
+            self.fix_conflict_checks.insert(key, checked);
+            return Ok(None);
+        }
+        self.db.record_event(
+            Some(&task.id),
+            None,
+            "orchestrator",
+            "fix.conflict_revision",
+            serde_json::json!({"repository": mr.repository_id, "number": mr.number, "head": mr.head_commit, "target": target, "paths": paths}),
+        )?;
+        let mut feedback = format!(
+            "The fix PR #{} no longer merges cleanly into `{}`, which is now at `{}`. Redo the fix on \
+             the current base. Conflicting paths:\n",
+            mr.number,
+            repo.branch,
+            &target.as_str()[..12.min(target.as_str().len())]
+        );
+        for path in &paths {
+            let _ = writeln!(feedback, "- {path}");
+        }
+        self.request_revision(&task.id, &feedback, "orchestrator")?;
+        self.fix_conflict_checks.remove(&key);
+        Ok(Some(TaskState::Working))
+    }
+
+    /// Records once per observed head and target that a fix PR waits for a person.
+    fn fix_needs_attention(
+        &mut self,
+        task: &Task,
+        mr: &PublishedMergeRequest,
+        target: &CommitSha,
+        head: &CommitSha,
+        reason: &str,
+    ) -> Result<()> {
+        let recorded = self.db.list_events(&task.id)?.iter().any(|event| {
+            event.kind == "fix.needs_attention"
+                && event.payload["number"] == mr.number
+                && event.payload["head"] == head.as_str()
+                && event.payload["target"] == target.as_str()
+        });
+        if !recorded {
+            self.db.record_event(
+                Some(&task.id),
+                None,
+                "orchestrator",
+                "fix.needs_attention",
+                serde_json::json!({"repository": mr.repository_id, "number": mr.number, "head": head, "target": target, "reason": reason}),
+            )?;
+        }
+        Ok(())
     }
 }
