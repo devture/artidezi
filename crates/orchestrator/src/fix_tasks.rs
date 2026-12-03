@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 
 use artidezi_config::ResolvedProjectPolicy;
-use artidezi_config::model::{DeliveryMode, Effects, same_api_base_url};
+use artidezi_config::model::{DeliveryMode, Effects, same_bot_login};
 use artidezi_config::resolve::{ImprovementFix, TaskSelection};
 use artidezi_contract::common::{Outcome, RepositoryAccess};
 use artidezi_contract::improvements::Finding;
@@ -193,7 +193,7 @@ pub(crate) fn standing(
                 serde_json::json!({"issue": number, "label": label}),
             ))),
             IssueState::Open
-                if !issue.author.login.eq_ignore_ascii_case(bot_login)
+                if !same_bot_login(&issue.author.login, bot_login)
                     || standalone_marker(&issue.body)
                         != Some(finding_marker(&row.finding_id).as_str()) =>
             {
@@ -528,17 +528,14 @@ impl Orchestrator {
                                 && current.agent_access == RepositoryAccess::ReadWrite
                                 && current.allowed_paths == frozen.allowed_paths
                         })
-                    && self.config.forges.get(&frozen.forge).is_some_and(|forge| {
-                        forge.provider == frozen.forge_provider
-                            && frozen
-                                .forge_api_base_url
-                                .as_ref()
-                                .is_none_or(|url| same_api_base_url(url, &forge.api_base_url))
-                            && frozen
-                                .forge_bot_login
-                                .as_ref()
-                                .is_none_or(|login| *login == forge.bot_login)
-                    })
+                    // The instance guard's own comparison, so the two never disagree.
+                    && crate::instance_guard::instance_changed(
+                        &self.config,
+                        &policy,
+                        &fix.repository_id,
+                        &frozen.forge,
+                    )
+                    .is_none()
             });
         if permitted {
             Ok(())
@@ -968,7 +965,7 @@ impl Orchestrator {
         };
         let ours = mr.forge == repo.forge
             && mr.source_branch == format!("artidezi/{}", task.id)
-            && info.author_login == bot_login
+            && same_bot_login(&info.author_login, &bot_login)
             && info.source_branch == mr.source_branch
             && info.target_branch == repo.branch
             && info.head_commit == head;
@@ -1302,7 +1299,7 @@ impl Orchestrator {
             .proposals_for_branch(&repo.remote, &branch)?
             .into_iter()
             .filter(|info| {
-                info.author_login == bot_login
+                same_bot_login(&info.author_login, &bot_login)
                     && info.source_branch == branch
                     && info.target_branch == repo.branch
             })

@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use artidezi_config::ResolvedProjectPolicy;
-use artidezi_config::model::same_api_base_url;
+use artidezi_config::model::{same_api_base_url, same_bot_login};
 use artidezi_config::resolve::{PullRequestSource, ResolvedRepository};
 use artidezi_contract::improvements::{
     CoveredFinding, Finding, ImprovementsDocument, JobImprovements, NewFinding, TEXT_MAX_BYTES,
@@ -810,7 +810,7 @@ impl Pass<'_> {
         if !row
             .forge_bot_login
             .as_deref()
-            .is_some_and(|login| login.eq_ignore_ascii_case(&forge.bot_login))
+            .is_some_and(|login| same_bot_login(login, &forge.bot_login))
         {
             return Err("the forge's bot login changed".into());
         }
@@ -983,7 +983,7 @@ impl Pass<'_> {
                 .filter(|issue| standalone_marker(&issue.body) == Some(marker.as_str()))
                 .collect();
             if let Some(issue) = marked.iter().find(|issue| {
-                issue.title == title && issue.author.login.eq_ignore_ascii_case(&bot_login)
+                issue.title == title && same_bot_login(&issue.author.login, &bot_login)
             }) {
                 return Ok(opened(issue));
             }
@@ -1092,7 +1092,7 @@ impl Pass<'_> {
                 .collect();
             if let Some(comment) = marked
                 .iter()
-                .find(|comment| comment.author.login.eq_ignore_ascii_case(&bot_login))
+                .find(|comment| same_bot_login(&comment.author.login, &bot_login))
             {
                 return Ok(posted(comment));
             }

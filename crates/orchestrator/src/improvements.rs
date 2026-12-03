@@ -9,7 +9,9 @@
 use std::collections::VecDeque;
 
 use artidezi_config::ResolvedProjectPolicy;
-use artidezi_config::model::{DeliveryMode, canonical_api_base_url, same_api_base_url};
+use artidezi_config::model::{
+    DeliveryMode, canonical_api_base_url, same_api_base_url, same_bot_login,
+};
 use artidezi_config::resolve::ResolvedRepository;
 use artidezi_contract::common::{Outcome, RepositoryAccess, RepositoryId};
 use artidezi_contract::improvements::{
@@ -68,8 +70,8 @@ fn prefix(text: &str, limit: usize) -> (String, bool) {
 }
 
 fn snapshot_issue(issue: artidezi_forge::Issue, bot_login: &str) -> SnapshotIssue {
-    let opened_by_artidezi = issue.author.login.eq_ignore_ascii_case(bot_login)
-        && standalone_marker(&issue.body).is_some();
+    let opened_by_artidezi =
+        same_bot_login(&issue.author.login, bot_login) && standalone_marker(&issue.body).is_some();
     let (body, body_truncated) = prefix(&issue.body, SNAPSHOT_MAX_BODY_BYTES);
     SnapshotIssue {
         number: issue.number,
@@ -147,7 +149,7 @@ impl ForgeInstance {
             || !same_api_base_url(&self.api_base_url, &wanted.api_base_url)
         {
             Some("another forge instance")
-        } else if !self.bot_login.eq_ignore_ascii_case(&wanted.bot_login) {
+        } else if !same_bot_login(&self.bot_login, &wanted.bot_login) {
             Some("another bot login")
         } else {
             None

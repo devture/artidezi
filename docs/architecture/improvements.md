@@ -325,7 +325,9 @@ listings, issue reads, confirmations, rows and their writes): scheme and host lo
 port compared as a number, the default port (443 for `https`, 80 for `http`) and a trailing slash
 dropped, the path's case kept. So `https://Forge.example.org:443/api/v1/` and
 `https://forge.example.org:0443/api/v1` are the same instance as
-`https://forge.example.org/api/v1`, while another port, scheme or path case is another one.
+`https://forge.example.org/api/v1`, while another port, scheme or path case is another one. Bot
+logins compare ignoring case, in the guard and in every check of a fix's authority, of its PR's
+author and of its branch's cleanup alike.
 
 The same holds for an assessment's delivery (its source and adaptation proposals) and for a fix
 task's PR and branch: a fix task's policy froze the instance at admission, which admits a row

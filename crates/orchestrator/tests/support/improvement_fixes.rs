@@ -2431,3 +2431,41 @@ fn a_restart_holds_an_undelivered_fix_for_its_instance() {
     assert!(events_of(&w, &fix, "delivery.retry_scheduled").is_empty());
     assert!(events_of(&w, &fix, "task.needs_human").is_empty());
 }
+
+#[test]
+fn a_fix_keeps_its_authority_when_only_the_bot_logins_case_changes() {
+    let mut w = World::new();
+    let (_, fix, _, _) = published_fix(&mut w);
+    let bot = &mut w
+        .orchestrator
+        .config
+        .forges
+        .get_mut("fake")
+        .unwrap()
+        .bot_login;
+    *bot = bot.to_ascii_uppercase();
+    w.orchestrator
+        .request_revision(&fix.id, "Please revise the explanation.", "operator")
+        .unwrap();
+}
+
+#[test]
+fn a_fix_branch_cleanup_accepts_a_bot_login_case_change() {
+    let mut w = World::new();
+    let fix = github_fix_merged_by_person(&mut w);
+    let bot = &mut w
+        .orchestrator
+        .config
+        .forges
+        .get_mut("fake")
+        .unwrap()
+        .bot_login;
+    *bot = bot.to_ascii_uppercase();
+    assert_eq!(
+        w.orchestrator.reconcile_task(&fix.id).unwrap(),
+        TaskState::Done
+    );
+    let skipped = events_of(&w, &fix, "merge_request.branch_delete_skipped");
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert_eq!(events_of(&w, &fix, "merge_request.branch_deleted").len(), 1);
+}

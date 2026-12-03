@@ -20,6 +20,7 @@
 use std::collections::BTreeSet;
 
 use artidezi_config::ResolvedProjectPolicy;
+use artidezi_config::model::same_bot_login;
 use artidezi_contract::time::{SignedDuration, Timestamp};
 use artidezi_forge::MergeRequestState as RemoteState;
 use artidezi_store::model::*;
@@ -405,7 +406,7 @@ impl Pass<'_> {
                     .into_iter()
                     .find(|comment| {
                         standalone_marker(&comment.body) == Some(marker.as_str())
-                            && comment.author.login.eq_ignore_ascii_case(&bot_login)
+                            && same_bot_login(&comment.author.login, &bot_login)
                     });
             } else {
                 self.before_write()?;

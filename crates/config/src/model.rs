@@ -549,6 +549,12 @@ pub fn canonical_api_base_url(url: &str) -> String {
     canonical
 }
 
+/// Whether two bot logins name the same account. Forge logins ignore case, so a login whose case
+/// changed in the configuration still names the account an instance was resolved with.
+pub fn same_bot_login(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
 /// Whether two API base URLs name the same forge instance; see [`canonical_api_base_url`].
 pub fn same_api_base_url(a: &str, b: &str) -> bool {
     canonical_api_base_url(a) == canonical_api_base_url(b)
@@ -613,7 +619,7 @@ impl Forge {
 
     /// Whether `login` is ArtiDezi itself or a configured automation account.
     pub fn automation_login(&self, login: &str) -> bool {
-        login.eq_ignore_ascii_case(&self.bot_login)
+        same_bot_login(login, &self.bot_login)
             || self
                 .automation_logins
                 .iter()

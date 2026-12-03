@@ -4,7 +4,7 @@
 //! Best-effort cleanup of superseded or merged owned proposals. Merged receipts atomically queue
 //! bounded recovery independent of task state. Every try retains the original deletion lease.
 
-use artidezi_config::model::{canonical_api_base_url, same_api_base_url};
+use artidezi_config::model::{canonical_api_base_url, same_api_base_url, same_bot_login};
 use artidezi_config::{ResolvedProjectPolicy, resolve::ResolvedRepository};
 use artidezi_contract::common::RepositoryAccess;
 use artidezi_contract::time::{SignedDuration, Timestamp};
@@ -208,7 +208,10 @@ impl Orchestrator {
         // turn a fresh observed branch OID into deletion authority.
         let info = forge.get_merge_request(&repo.remote, mr.number)?;
         if info.state != expected_state
-            || info.author_login != self.config.forges[&repo.forge].bot_login
+            || !same_bot_login(
+                &info.author_login,
+                &self.config.forges[&repo.forge].bot_login,
+            )
             || info.source_branch != mr.source_branch
             || info.target_branch != repo.branch
             || info.head_commit.as_str() != mr.head_commit
@@ -279,7 +282,7 @@ impl Orchestrator {
             || repo
                 .forge_bot_login
                 .as_ref()
-                .is_some_and(|bot| bot != &forge.bot_login)
+                .is_some_and(|bot| !same_bot_login(bot, &forge.bot_login))
             || (repo.forge_provider == artidezi_config::model::ForgeProvider::Github
                 && fix.is_none()
                 && (!policy.effects.allow_manual_github_publication
