@@ -290,6 +290,23 @@ impl ImprovementReporter {
     }
 }
 
+impl ImprovementReporter {
+    /// Only the confirmations of fix tasks' issues, as a pass does them; see
+    /// [`Pass::confirm_fix_issues`]. `None` when another pass is running.
+    pub fn confirm_fix_issues_at(&self, now: Timestamp) -> Result<Option<Vec<String>>> {
+        let Ok(_running) = self.running.try_lock() else {
+            return Ok(None);
+        };
+        if self.state.db.discovery_paused()? {
+            return Ok(Some(Vec::new()));
+        }
+        let pass = Pass::new(self);
+        let mut errors = Vec::new();
+        pass.confirm_fix_issues(now, &mut errors)?;
+        Ok(Some(errors))
+    }
+}
+
 /// One reporting pass, with its deadline.
 pub(crate) struct Pass<'a> {
     reporter: &'a ImprovementReporter,
@@ -469,6 +486,10 @@ impl Pass<'_> {
                     Err(error) => errors.push(format!("improvement {}: {error}", row.finding_id)),
                 }
             }
+        }
+        // Before the other fix steps: accepted fix results may be waiting for these.
+        if !self.stopped() {
+            self.confirm_fix_issues(now, &mut errors)?;
         }
         if !self.stopped() {
             self.check_fixes(now, &mut errors)?;

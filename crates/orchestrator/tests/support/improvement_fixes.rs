@@ -6,7 +6,7 @@
 //! and retiring.
 
 use super::improvements::{
-    agent, assess, enable, events_of, grant, issues_titled, later, pass, rows,
+    agent, assess, assess_branch, enable, events_of, grant, issues_titled, later, pass, rows,
 };
 use super::*;
 use artidezi_config::model::PullRequestMode;
@@ -264,7 +264,19 @@ pub(crate) fn unchanged_agent(w: &World, outcome: &str) -> PathBuf {
     )
 }
 
-/// Works the next queued attempt and returns its task.
+/// Lets the reporting job confirm the issues of fix tasks about to act, as its periodic passes do.
+pub(crate) fn confirm(w: &World, at: Timestamp) {
+    let errors = w
+        .orchestrator
+        .improvement_reporter()
+        .confirm_fix_issues_at(at)
+        .unwrap()
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Works the next queued attempt, after the reporting job confirmed the issues of fix tasks
+/// whose attempts run, and returns its task.
 pub(crate) fn work_fix(w: &mut World, script: &Path) -> Task {
     let queued = w
         .orchestrator
@@ -272,6 +284,7 @@ pub(crate) fn work_fix(w: &mut World, script: &Path) -> Task {
         .list_tasks(Some(TaskState::Working))
         .unwrap();
     assert!(!queued.is_empty());
+    confirm(w, Timestamp::now());
     assert_eq!(w.work(script), AttemptState::Valid);
     let attempt = w
         .orchestrator
@@ -437,6 +450,7 @@ fn a_closed_issue_stops_publication_of_its_fix() {
     };
     assert_eq!(worked.id, fix.id);
     assert_eq!(worked.state, TaskState::Closed);
+    assert_eq!(events_of(&w, &fix, "fix.retired").len(), 1);
     assert!(
         w.orchestrator
             .db
@@ -959,6 +973,13 @@ fn a_fix_pr_whose_creation_receipt_was_lost_is_closed_when_its_issue_ends() {
     );
     let number = rows(&w, &task)[0].issue_number.unwrap();
     w.forge.close_issue("org/role", number).unwrap();
+    // The reporter sees the closure before the delivery retry: the retry retires the fix.
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(later(30))
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
     pass(&mut w.orchestrator, later(60));
     pass(&mut w.orchestrator, later(70));
     let pulls = w
@@ -1206,51 +1227,6 @@ fn issue_reads_and_admission_need_the_forge_instance_the_issue_was_opened_on() {
 }
 
 #[test]
-fn a_slow_issue_forge_postpones_a_fix_effect_instead_of_holding_up_the_controller() {
-    let mut w = World::new();
-    let task = landed(&mut w, ONE_FINDING);
-    // Admission uses the stored read, however slow the issue forge is now.
-    let delay = std::time::Duration::from_secs(3);
-    w.forge.delay_issue_requests(delay);
-    let started = std::time::Instant::now();
-    w.orchestrator.tick_at(later(10)).unwrap();
-    assert!(started.elapsed() < delay);
-    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
-    // The reread before publication gives up at its deadline: nothing is published yet.
-    w.orchestrator.fix_issue_read_deadline = std::time::Duration::from_millis(200);
-    let started = std::time::Instant::now();
-    let worked = {
-        let script = fix_agent(&w, "fix.sh");
-        work_fix(&mut w, &script)
-    };
-    assert!(started.elapsed() < delay);
-    assert_eq!(worked.id, fix.id);
-    assert_eq!(worked.state, TaskState::WaitingToRetry);
-    assert!(
-        w.orchestrator
-            .db
-            .list_merge_requests(&fix.id)
-            .unwrap()
-            .is_empty()
-    );
-    // Once the forge answers in time, the retry publishes.
-    w.forge.delay_issue_requests(std::time::Duration::ZERO);
-    w.orchestrator.tick_at(later(60)).unwrap();
-    assert_eq!(
-        w.orchestrator.db.get_task(&fix.id).unwrap().state,
-        TaskState::AwaitingReview
-    );
-    assert_eq!(
-        w.orchestrator
-            .db
-            .list_merge_requests(&fix.id)
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-#[test]
 fn retiring_a_fix_whose_pr_a_person_merged_records_the_fix() {
     let mut w = World::new();
     let (task, fix, mr, number) = published_fix(&mut w);
@@ -1333,4 +1309,98 @@ fn a_revised_fix_whose_pr_a_person_merged_records_the_fix() {
     let row = rows(&w, &task)[0].clone();
     assert!(row.fixed);
     assert!(row.close_comment.is_some());
+}
+
+#[test]
+fn a_fix_result_acts_only_on_a_fresh_confirmation_of_its_issue() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    // Admitted by maintenance alone: the reporting job has not confirmed the issue yet.
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let requests = w.forge.issue_requests();
+    let script = fix_agent(&w, "fix.sh");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    // The accepted result waits, without an issue request in the controller operation.
+    assert_eq!(w.forge.issue_requests(), requests);
+    let waiting = |w: &World| {
+        assert_eq!(
+            w.orchestrator.db.get_task(&fix.id).unwrap().state,
+            TaskState::WaitingToRetry
+        );
+        assert!(
+            w.orchestrator
+                .db
+                .list_merge_requests(&fix.id)
+                .unwrap()
+                .is_empty()
+        );
+    };
+    waiting(&w);
+    assert_eq!(events_of(&w, &fix, "fix.confirmation_awaited").len(), 1);
+    // Maintenance leaves it waiting, and sends no issue request either.
+    w.orchestrator.tick_at(later(11)).unwrap();
+    waiting(&w);
+    assert_eq!(w.forge.issue_requests(), requests);
+    assert!(events_of(&w, &fix, "delivery.retry_started").is_empty());
+    // A confirmation older than ten minutes does not count.
+    confirm(&w, Timestamp::now() - SignedDuration::from_mins(20));
+    assert!(w.forge.issue_requests() > requests);
+    w.orchestrator.tick_at(later(12)).unwrap();
+    waiting(&w);
+    // A fresh one lets the result publish, without using a delivery retry.
+    confirm(&w, Timestamp::now());
+    w.orchestrator.tick_at(later(13)).unwrap();
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
+    assert_eq!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&fix.id)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(events_of(&w, &fix, "delivery.retry_scheduled").is_empty());
+}
+
+#[test]
+fn a_slow_issue_forge_never_holds_up_an_arriving_verdict() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let script = fix_agent(&w, "fix.sh");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    // Another update arrives while the reporting job confirms the fix's issue on a slow forge.
+    let update = assess_branch(&mut w, "renovate/other");
+    let delay = std::time::Duration::from_secs(5);
+    w.forge.delay_issue_requests(delay);
+    w.orchestrator.improvement_reporting_deadline = delay + std::time::Duration::from_secs(1);
+    let reporter = w.orchestrator.improvement_reporter();
+    let started = std::time::Instant::now();
+    let reporting = std::thread::spawn(move || reporter.report_at(Timestamp::now()));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let script = agent(&w, "approve_untouched", None);
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    assert!(started.elapsed() < delay, "{:?}", started.elapsed());
+    let assessed = w.orchestrator.db.get_task(&update.id).unwrap();
+    assert!(
+        !matches!(
+            assessed.state,
+            TaskState::Working | TaskState::WaitingToRetry
+        ),
+        "{:?}",
+        assessed.state
+    );
+    reporting.join().unwrap().unwrap();
+    // The confirmation the reporter gave lets the fix publish on the next maintenance.
+    w.forge.delay_issue_requests(std::time::Duration::ZERO);
+    w.orchestrator.tick_at(later(20)).unwrap();
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
 }

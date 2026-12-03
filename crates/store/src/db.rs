@@ -246,6 +246,23 @@ impl Db {
         self.connection().fix_context(finding_id)
     }
 
+    pub fn store_fix_confirmation(
+        &self,
+        finding_id: &str,
+        confirmation: &FixConfirmation,
+        read_at: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .store_fix_confirmation(finding_id, confirmation, read_at)
+    }
+
+    pub fn fix_confirmation(
+        &self,
+        finding_id: &str,
+    ) -> Result<Option<(FixConfirmation, Timestamp)>> {
+        self.connection().fix_confirmation(finding_id)
+    }
+
     pub fn fix_row_of(&self, fix_task_id: &str) -> Result<Option<ImprovementIssue>> {
         self.connection().fix_row_of(fix_task_id)
     }

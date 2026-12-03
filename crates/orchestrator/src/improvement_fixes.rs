@@ -11,7 +11,9 @@
 //! are not reconciled anywhere else), and reconciles every row whose issue is not known to be
 //! closed: one complete listing of the label's open issues per repository, then an individual read
 //! of each recorded issue missing from it. On every pass it closes the issues whose fix merged or
-//! no longer applies, each comment and close with a plan and a receipt.
+//! no longer applies, each comment and close with a plan and a receipt, and confirms the issues of
+//! fix tasks about to act on their behalf, which the controller requires without a forge request
+//! of its own.
 //!
 //! [`ImprovementReporter`]: crate::ImprovementReporter
 
@@ -586,6 +588,142 @@ impl Pass<'_> {
             }
         };
         db.store_fix_context(&row.finding_id, &context, now)?;
+        Ok(())
+    }
+}
+
+/// Issue confirmations per pass at most; each takes one request, two for an issue not found.
+const CONFIRMATIONS_PER_PASS: usize = 8;
+/// A confirmation is repeated once it is this old, well within
+/// [`crate::fix_tasks::FIX_CONFIRMATION_MAX_AGE`], so that a result arriving finds a recent one.
+const CONFIRMATION_REFRESH: SignedDuration = SignedDuration::from_mins(5);
+
+impl Pass<'_> {
+    /// Confirms the issues of fix tasks that are about to act on their behalf, for the
+    /// controller, which sends no issue request of its own before such an effect: tasks whose
+    /// accepted result waits for a confirmation first, then those whose attempt is still running,
+    /// so that its result finds a recent one. The issue must still be open, labelled and the
+    /// planned issue by the bot with the marker. An issue that ended ends its row, as
+    /// reconciliation does, which retires the task; one that is no longer ArtiDezi's is confirmed
+    /// as such, which retires it too. A failed read stores nothing, and the task keeps waiting.
+    pub(crate) fn confirm_fix_issues(
+        &self,
+        now: Timestamp,
+        errors: &mut Vec<String>,
+    ) -> Result<()> {
+        let db = &self.state.db;
+        let mut due = Vec::new();
+        for row in db.improvement_issues_with_fixes()? {
+            if row.state != ImprovementIssueState::Open || row.issue_number.is_none() {
+                continue;
+            }
+            let Some(task_id) = &row.fix_task_id else {
+                continue;
+            };
+            let task = db.get_task(task_id)?;
+            let waiting = match task.state {
+                TaskState::WaitingToRetry => true,
+                TaskState::Working => false,
+                _ => continue,
+            };
+            let Some(attempt) = db.latest_attempt(task_id)? else {
+                continue;
+            };
+            if db
+                .fix_confirmation(&row.finding_id)?
+                .is_some_and(|(confirmation, read_at)| {
+                    confirmation.task_id == task.id
+                        && confirmation.attempt_id == attempt.id
+                        && read_at > now - CONFIRMATION_REFRESH
+                        && read_at <= now
+                })
+            {
+                continue;
+            }
+            due.push((!waiting, row, task.id, attempt.id));
+        }
+        due.sort_by_key(|(running, ..)| *running);
+        for (_, row, task_id, attempt_id) in due.into_iter().take(CONFIRMATIONS_PER_PASS) {
+            if self.stopped() {
+                errors.push(self.stop_reason().into());
+                return Ok(());
+            }
+            let confirmation = FixConfirmation {
+                task_id,
+                attempt_id,
+                foreign: None,
+            };
+            match self.confirm_fix_issue(&row, confirmation, now) {
+                Ok(()) => {}
+                Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                Err(error) if self.stopped() => {
+                    errors.push(format!("issue of {}: {error}", row.finding_id));
+                    errors.push(self.stop_reason().into());
+                    return Ok(());
+                }
+                Err(error) => errors.push(format!("issue of {}: {error}", row.finding_id)),
+            }
+        }
+        Ok(())
+    }
+
+    fn confirm_fix_issue(
+        &self,
+        row: &ImprovementIssue,
+        mut confirmation: FixConfirmation,
+        now: Timestamp,
+    ) -> Result<()> {
+        let db = &self.state.db;
+        let number = row
+            .issue_number
+            .ok_or_else(|| invalid("the row has no issue"))?;
+        let task = db.get_task(&confirmation.task_id)?;
+        let fix = crate::fix_tasks::fix_of(&task)?.ok_or_else(|| invalid("not a fix task"))?;
+        let label = self
+            .state
+            .config
+            .projects
+            .get(&row.project)
+            .and_then(|project| project.improvements.as_ref())
+            .map_or(fix.label, |improvements| improvements.label.clone());
+        let bot_login = self
+            .state
+            .config
+            .forges
+            .get(&row.forge)
+            .map(|forge| forge.bot_login.clone())
+            .ok_or_else(|| invalid("the forge is no longer configured"))?;
+        // On another instance the row's number names another issue: nothing is read there.
+        let assessment = db.get_task(&row.task_id)?;
+        let assessed: ResolvedProjectPolicy = serde_json::from_str(&assessment.policy_snapshot)
+            .map_err(|e| invalid(e.to_string()))?;
+        if let Some(reason) = crate::fix_tasks::instance_changed(&self.state.config, &assessed, row)
+        {
+            confirmation.foreign = Some(reason);
+            db.store_fix_confirmation(&row.finding_id, &confirmation, now)?;
+            return Ok(());
+        }
+        let lookup = self.client(&row.forge)?.get_issue(&row.remote, number)?;
+        // Forges also answer "not found" when the repository's issues are not readable: an issue
+        // counts as gone only when a listing of the same repository succeeds.
+        if matches!(lookup, artidezi_forge::IssueLookup::Gone) {
+            self.client(&row.forge)?
+                .list_open_issues_with_label(&row.remote, &label)?;
+        }
+        match standing(row, lookup, &label, &bot_login)? {
+            IssueStanding::Ended(change) => {
+                db.change_improvement_issue(
+                    &row.finding_id,
+                    ImprovementIssueState::Open,
+                    &change,
+                    now,
+                )?;
+                return Ok(());
+            }
+            IssueStanding::Foreign(reason) => confirmation.foreign = Some(reason),
+            IssueStanding::Current => {}
+        }
+        db.store_fix_confirmation(&row.finding_id, &confirmation, now)?;
         Ok(())
     }
 }

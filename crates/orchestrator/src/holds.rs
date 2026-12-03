@@ -21,6 +21,11 @@ use crate::{Orchestrator, OrchestratorError, Result, discovery::source_of};
 
 pub(crate) const RETRY_SCHEDULED: &str = "delivery.retry_scheduled";
 pub(crate) const RETRY_STARTED: &str = "delivery.retry_started";
+
+/// Whether a delivery hold is a fix's wait for its issue's confirmation.
+fn awaits_confirmation(hold: &Hold) -> bool {
+    hold.reason == HoldReason::Delivery && hold.message == crate::fix_tasks::AWAITING_CONFIRMATION
+}
 pub(crate) const RESTARTED: &str = "a restart interrupted delivery";
 /// Actors of `publication.retry_requested` that are not people.
 const AUTOMATIC_ACTORS: [&str; 2] = ["orchestrator", "recovery"];
@@ -342,6 +347,12 @@ impl Orchestrator {
         let mut due: Vec<(Task, Option<Hold>)> = Vec::new();
         for task in self.db.list_tasks(Some(TaskState::WaitingToRetry))? {
             let hold = holds.remove(&task.id).filter(Hold::waits);
+            // A fix waiting for its issue's confirmation goes on only once the reporter gave one.
+            if hold.as_ref().is_some_and(awaits_confirmation)
+                && !self.fix_confirmation_ready(&task)?
+            {
+                continue;
+            }
             if hold.as_ref().is_none_or(|hold| {
                 hold.next_at.is_none() || hold.due(now) || reconsider.contains(&task.id)
             }) {
@@ -368,7 +379,9 @@ impl Orchestrator {
                 Some(hold) if hold.reason == HoldReason::FailedChecks => {
                     self.recheck_failed_source_checks(&task, now)
                 }
-                Some(hold) if hold.reason == HoldReason::Delivery => self.retry_delivery(&task),
+                Some(hold) if hold.reason == HoldReason::Delivery => {
+                    self.retry_delivery(&task, awaits_confirmation(&hold))
+                }
                 Some(_) => self.reconsider(&task, now),
                 None => self.stop_orphaned_retry(&task),
             };
@@ -388,7 +401,9 @@ impl Orchestrator {
 
     /// Deliver the validated result again. The task leaves its waiting state first: a crash from
     /// here on is an interrupted delivery, which startup schedules as the next retry.
-    fn retry_delivery(&mut self, task: &Task) -> Result<()> {
+    /// A fix waiting for its issue's confirmation used no retry, so it resumes also when delivery
+    /// retries are used up or turned off.
+    fn retry_delivery(&mut self, task: &Task, awaited_confirmation: bool) -> Result<()> {
         let attempt = self
             .db
             .latest_attempt(&task.id)?
@@ -401,7 +416,7 @@ impl Orchestrator {
         }
         let used = self.delivery_retries_used(task, &attempt)?;
         let max = self.delivery_retries(task).max;
-        if max == 0 || used > max {
+        if !awaited_confirmation && (max == 0 || used > max) {
             let releases = match task.kind {
                 TaskKind::PullRequest => vec![HoldRelease::NewHead, HoldRelease::TargetMoved],
                 _ => vec![],

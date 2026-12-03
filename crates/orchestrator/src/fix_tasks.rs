@@ -235,9 +235,23 @@ pub(crate) fn instance_changed(
         .and_then(|_| changed())
 }
 
-/// How long the reread of a fix task's issue before an effect may take; see
-/// [`Orchestrator::fix_issue_read_deadline`].
-pub(crate) const FIX_ISSUE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+/// How old the reporter's confirmation of a fix task's issue may be when an effect on the issue's
+/// behalf relies on it.
+pub(crate) const FIX_CONFIRMATION_MAX_AGE: SignedDuration = SignedDuration::from_mins(10);
+
+/// The message of the hold under which a fix task's accepted result waits for the reporter to
+/// confirm its issue.
+pub(crate) const AWAITING_CONFIRMATION: &str =
+    "waiting for a fresh read of the fix's issue by the improvement reporting job";
+
+/// How soon a fix task waiting for its issue's confirmation is looked at again; it resumes only
+/// once a confirmation exists.
+const CONFIRMATION_POLL: SignedDuration = SignedDuration::from_secs(30);
+
+/// The reason a row's ended state gives for retiring its fix task.
+fn ended_reason(state: ImprovementIssueState) -> String {
+    issue_ended(state, serde_json::Value::Null).event
+}
 
 /// How long a stored read of an issue may be when admission builds a fix task from it.
 pub(crate) const FIX_CONTEXT_MAX_AGE: SignedDuration = SignedDuration::from_mins(30);
@@ -548,42 +562,50 @@ impl Orchestrator {
         }
     }
 
-    /// Rereads a fix task's issue before an effect on its behalf, on the improvement lane. It runs
-    /// in the controller operation, so its requests end by [`Self::fix_issue_read_deadline`]:
-    /// past it the read fails as temporary and the effect waits for a retry, never acting
-    /// without a fresh confirmation.
-    pub(crate) fn fix_issue_standing(
+    /// The reporter's confirmation of a fix row's issue for this attempt of its fix task, if one is
+    /// recent enough to act on: read for this task and attempt, at most
+    /// [`FIX_CONFIRMATION_MAX_AGE`] ago. Sends no forge request.
+    pub(crate) fn fresh_fix_confirmation(
         &self,
-        task: &Task,
         row: &ImprovementIssue,
-    ) -> Result<IssueStanding> {
-        let fix = fix_of(task)?.ok_or_else(|| invalid("not a fix task"))?;
-        let label = self
-            .config
-            .projects
-            .get(&task.project)
-            .and_then(|project| project.improvements.as_ref())
-            .map_or(fix.label.clone(), |improvements| improvements.label.clone());
-        let bot_login = self
-            .config
-            .forges
-            .get(&row.forge)
-            .map(|forge| forge.bot_login.clone())
-            .ok_or_else(|| invalid("the forge is no longer configured"))?;
-        let deadline =
-            artidezi_forge::Deadline::at(std::time::Instant::now() + self.fix_issue_read_deadline);
-        let client = self.improvement_forge(&row.forge, deadline)?;
-        let lookup = client.get_issue(&row.remote, fix.issue_number)?;
-        // Forges also answer "not found" when the repository's issues are not readable: an issue
-        // counts as gone only when a listing of the same repository succeeds.
-        if matches!(lookup, IssueLookup::Gone) {
-            client.list_open_issues_with_label(&row.remote, &label)?;
-        }
-        standing(row, lookup, &label, &bot_login)
+        task_id: &str,
+        attempt_id: &str,
+        now: Timestamp,
+    ) -> Result<Option<FixConfirmation>> {
+        Ok(self
+            .db
+            .fix_confirmation(&row.finding_id)?
+            .filter(|(confirmation, read_at)| {
+                confirmation.task_id == task_id
+                    && confirmation.attempt_id == attempt_id
+                    && *read_at >= now - FIX_CONFIRMATION_MAX_AGE
+                    // Tolerates clock steps like admission's reads do.
+                    && *read_at <= now + FIX_CONTEXT_MAX_AGE
+            })
+            .map(|(confirmation, _)| confirmation))
     }
 
-    /// Applies a fix task's accepted outcome. Effects on the issue's behalf first reread the
-    /// issue; one that ended retires the task instead.
+    /// Whether a fix task that waits for its issue's confirmation can go on: its row ended, or
+    /// the reporter confirmed the issue for its latest attempt recently enough. Judged by the
+    /// clock the effect itself checks it with.
+    pub(crate) fn fix_confirmation_ready(&self, task: &Task) -> Result<bool> {
+        let now = Timestamp::now();
+        let Some(row) = self.db.fix_row_of(&task.id)? else {
+            return Ok(true);
+        };
+        if row.state != ImprovementIssueState::Open {
+            return Ok(true);
+        }
+        let Some(attempt) = self.db.latest_attempt(&task.id)? else {
+            return Ok(true);
+        };
+        Ok(self
+            .fresh_fix_confirmation(&row, &task.id, &attempt.id, now)?
+            .is_some())
+    }
+
+    /// Applies a fix task's accepted outcome. Effects on the issue's behalf need the reporter's
+    /// fresh confirmation of the issue; one that ended retires the task instead.
     pub(crate) fn apply_fix_outcome(
         &mut self,
         task: &Task,
@@ -595,14 +617,14 @@ impl Orchestrator {
         match result.outcome {
             Outcome::Proposal => {
                 self.require_fix_authority(task)?;
-                if self.retire_for_issue(task)? {
+                if !self.issue_confirmed(task, attempt)? {
                     return Ok(());
                 }
                 self.publish_proposal(task, attempt, job, record, result)
             }
             Outcome::ApproveUntouched => {
                 self.require_fix_authority(task)?;
-                if self.retire_for_issue(task)? {
+                if !self.issue_confirmed(task, attempt)? {
                     return Ok(());
                 }
                 self.no_longer_applies(task, attempt, job, result)
@@ -627,29 +649,58 @@ impl Orchestrator {
         }
     }
 
-    /// Rereads the fix task's issue and, when it ended or is no longer ArtiDezi's, ends the row
-    /// accordingly and retires the task. Returns whether it retired the task.
-    pub(crate) fn retire_for_issue(&mut self, task: &Task) -> Result<bool> {
+    /// Whether an effect on the fix's issue's behalf may go ahead, without a forge request: the
+    /// improvement reporter confirmed the issue for this attempt recently. Its row having ended,
+    /// or the issue no longer being ArtiDezi's, retires the task; without a fresh confirmation the
+    /// accepted result waits for one (see [`Self::await_fix_confirmation`]). The reporter reads
+    /// the issue under its lane, deadline and pause rules, so a slow issue forge never holds up
+    /// the controller operation.
+    pub(crate) fn issue_confirmed(&mut self, task: &Task, attempt: &Attempt) -> Result<bool> {
         let row = self
             .db
             .fix_row_of(&task.id)?
             .ok_or_else(|| invalid("the fix task's row is gone"))?;
-        let reason = match self.fix_issue_standing(task, &row)? {
-            IssueStanding::Current => return Ok(false),
-            IssueStanding::Ended(change) => {
-                let reason = change.event.clone();
-                self.db.change_improvement_issue(
-                    &row.finding_id,
-                    ImprovementIssueState::Open,
-                    &change,
-                    Timestamp::now(),
-                )?;
-                reason
+        let reason = if row.state != ImprovementIssueState::Open {
+            ended_reason(row.state)
+        } else {
+            match self.fresh_fix_confirmation(&row, &task.id, &attempt.id, Timestamp::now())? {
+                Some(FixConfirmation {
+                    foreign: Some(reason),
+                    ..
+                }) => reason,
+                Some(_) => return Ok(true),
+                None => {
+                    self.await_fix_confirmation(task, attempt, &row)?;
+                    return Ok(false);
+                }
             }
-            IssueStanding::Foreign(reason) => reason,
         };
         self.retire_fix_task(task, &reason)?;
-        Ok(true)
+        Ok(false)
+    }
+
+    /// Lets the accepted result wait for the reporter's confirmation of the issue: the task waits
+    /// to retry under a delivery hold that uses none of its delivery retries, and maintenance
+    /// resumes it once a confirmation exists or the row ended.
+    fn await_fix_confirmation(
+        &mut self,
+        task: &Task,
+        attempt: &Attempt,
+        row: &ImprovementIssue,
+    ) -> Result<()> {
+        let mut hold = self.new_hold(task, HoldReason::Delivery, AWAITING_CONFIRMATION)?;
+        hold.releases = vec![HoldRelease::Time];
+        hold.retries = self.delivery_retries_used(task, attempt)?;
+        hold.max_retries = self.delivery_retries(task).max;
+        hold.next_at = Some(Timestamp::now() + CONFIRMATION_POLL);
+        self.record_hold(
+            task,
+            attempt,
+            TaskState::WaitingToRetry,
+            "fix.confirmation_awaited",
+            serde_json::json!({"finding_id": row.finding_id, "issue": row.issue_number}),
+            &hold,
+        )
     }
 
     /// Retires a fix task that is not terminal: cancels its queued or leased attempt, which revokes

@@ -1548,6 +1548,17 @@ pub struct FixContext {
     pub foreign: Option<String>,
 }
 
+/// The improvement reporter's confirmation of a fix row's issue for one attempt of its fix task:
+/// the issue was still open, labelled and the planned issue by the bot with the marker, or why it
+/// no longer is ArtiDezi's. An issue that ended ends the row instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixConfirmation {
+    pub task_id: String,
+    pub attempt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixContextComment {
     pub author: String,

@@ -241,7 +241,8 @@ deadline (below): the row stays as it was, without counting as a retry, and a pl
 a write that a pause refused is resolved by its marker like any other.
 Before acting on a row, the step reads it again and changes it only from the state it was read in,
 so a change made meanwhile by maintenance, such as its task retiring, wins. Later steps that send
-forge requests for these rows (fix scheduling, issue reconciliation) belong to the same job and
+forge requests for these rows (fix scheduling, confirming issues before fix effects, issue
+reconciliation) belong to the same job and
 follow the same rules.
 
 A pass is bounded: at most 8 rows, and a deadline of five minutes. No request starts after the
@@ -385,13 +386,21 @@ the reporting job's read that admission used. People can add context in comments
 change and to re-locate the anchors on the current base.
 
 Before a fix task's effects that act on the issue's behalf (publishing or updating its PR,
-commenting on or closing the issue as "no longer applies") the controller rereads the issue: it must
-still be open, carry the label and be the planned issue by the bot with the marker. Otherwise the
-task is retired as below. This reread runs inside the controller operation, so its requests end
-within 15 seconds (on GitHub each request's timeout is shortened to what is left; Forgejo and Gitea
-check before each request): a read that does not finish in time fails as temporary, and the effect
-waits for the [delivery retry](lifecycle.md#delivery-retries) like after any temporary failure. No
-effect acts without a fresh confirmation. Retirement and recovery have gates of their own: a confirmed closure of the
+commenting on or closing the issue as "no longer applies") the issue must be confirmed: still open,
+labelled and the planned issue by the bot with the marker. The controller sends no issue request for
+this, since it acts inside the controller operation, where a slow issue forge would keep worker
+results and verdicts waiting. The [reporting job](#reporting-is-its-own-delivery) confirms the
+issues of fix tasks about to act instead, under its lane, deadline and pause rules, at most 8 per
+pass: first tasks whose accepted result waits for a confirmation, then tasks whose attempt is still
+running, so that their result usually finds one, again once a confirmation is five minutes old. It
+stores the confirmation on the row with the fix task and attempt it was read for and the time
+(`fix_confirmation`); an issue that ended ends the row as reconciliation does, and one that is no
+longer ArtiDezi's (or a forge that is now another instance) is stored as such. The effect goes ahead
+only on a confirmation for the same task and attempt that is at most ten minutes old; a row that
+ended or an issue that is no longer ArtiDezi's retires the task as below. Without one, the accepted
+result waits (`fix.confirmation_awaited`, `waiting_to_retry` under a delivery hold that uses none of
+the [delivery retries](lifecycle.md#delivery-retries)) and maintenance resumes it once a
+confirmation exists or the row ended. No effect acts without a fresh confirmation. Retirement and recovery have gates of their own: a confirmed closure of the
 issue permits closing the task's own PR under the ownership checks below, and a recorded issue-close
 plan is completed by reading the issue: closed by the bot after the plan records the receipt and
 finishes the task without another write.
@@ -421,7 +430,7 @@ Outcomes:
   the issue. Forges do not say who closed an issue, so a closure after the plan counts as the
   receipt. Temporary failures retry on the delivery-retry schedule; other failures, and used-up
   retries, record `fix.issue_close_failed` (**Fix needs attention**).
-- `approve_untouched` means "no longer applies": after the issue reread, the controller closes the
+- `approve_untouched` means "no longer applies": once the issue is confirmed, the controller closes the
   task's own open fix PR if it has one (below, with `fix.close_planned` and its receipt), queues the
   issue's close with a comment carrying the agent's summary and the base commit
   (`fix.no_longer_applies`), and the task is `done`. A PR found merged instead counts as the fix,
@@ -549,7 +558,8 @@ flag, current fix task, last observation and its result. Migration
 (`improvement_issue_snapshots`, per forge, repository and label);
 `0029_improvement_issue_snapshot_identity.sql` adds the instance each was taken from. Migration
 `0028_improvement_fix_contexts.sql` adds the reporting job's read of a waiting fix row's issue to
-its row (`fix_context`, `fix_context_read_at`). Events remain the
+its row (`fix_context`, `fix_context_read_at`). Migration `0030_improvement_fix_confirmations.sql` adds its
+confirmation of a fix task's issue (`fix_confirmation`, `fix_confirmed_at`). Events remain the
 audit trail; the table is the index the reporting step, scheduler, page and attention projection
 read. Every state change and its event are written in one transaction.
 

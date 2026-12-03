@@ -419,6 +419,49 @@ impl ConnectionDb {
         Ok(Some((serde_json::from_str(&context)?, parse_ts(&read_at)?)))
     }
 
+    /// Stores the reporter's confirmation of a fix row's issue, unless the row is no longer open
+    /// or has another fix task now. Returns whether it stored it.
+    pub fn store_fix_confirmation(
+        &self,
+        finding_id: &str,
+        confirmation: &FixConfirmation,
+        read_at: Timestamp,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE improvement_issues SET fix_confirmation = ?3, fix_confirmed_at = ?4
+             WHERE finding_id = ?1 AND kind = 'fix' AND state = 'open' AND fix_task_id = ?2",
+            params![
+                finding_id,
+                confirmation.task_id,
+                serde_json::to_string(confirmation)?,
+                ts(read_at)
+            ],
+        )? == 1)
+    }
+
+    /// The reporter's last confirmation of a fix row's issue, with the time its read started.
+    pub fn fix_confirmation(
+        &self,
+        finding_id: &str,
+    ) -> Result<Option<(FixConfirmation, Timestamp)>> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT fix_confirmation, fix_confirmed_at FROM improvement_issues
+                 WHERE finding_id = ?1",
+                [finding_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(confirmation), Some(read_at))) = row else {
+            return Ok(None);
+        };
+        Ok(Some((
+            serde_json::from_str(&confirmation)?,
+            parse_ts(&read_at)?,
+        )))
+    }
+
     /// Admits one batch: creates each fix task with its first attempt and links it to its row, all
     /// in one transaction. Each entry names the time of the issue read its task was built from;
     /// nothing is stored when any row is no longer waiting or its issue was read again since.
