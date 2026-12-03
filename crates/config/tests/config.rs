@@ -1659,6 +1659,28 @@ fn improvements_have_defaults_and_validate_repositories_and_handlers() {
             .any(|p| p.0.contains("improvements require"))
     );
 
+    // Fix PRs need publish_adaptation_merge_requests. A publishing handler is rejected without
+    // it, so no project opens issues whose fixes could never start.
+    let mut publishing = config.clone();
+    let project = publishing.projects.get_mut(&name).unwrap();
+    project.pull_requests.as_mut().unwrap().handlers[0].mode =
+        artidezi_config::model::PullRequestMode::Publish;
+    project.effects.publish_adaptation_merge_requests = false;
+    assert!(
+        artidezi_config::validate(&publishing).iter().any(|p| p
+            .0
+            .contains("publish mode requires assess and publish_adaptation_merge_requests")),
+        "{:?}",
+        artidezi_config::validate(&publishing)
+    );
+    let project = publishing.projects.get_mut(&name).unwrap();
+    project.effects.publish_adaptation_merge_requests = true;
+    assert!(
+        artidezi_config::validate(&publishing).is_empty(),
+        "{:?}",
+        artidezi_config::validate(&publishing)
+    );
+
     // Manual tasks never carry the block; discovery freezes it for assessments.
     let policy = config
         .resolve_project(&name, &TaskSelection::default(), vec![Outcome::Proposal])

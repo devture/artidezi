@@ -65,6 +65,12 @@ Validation rejects `report_repositories` that are not `read_only` repositories o
 repository that may receive issues on a forge whose adapter cannot write issues, a label with a
 comma (forge label filters split on commas), and the block on a project without `assess` handlers.
 
+Fix PRs need the project effect `publish_adaptation_merge_requests`, so a project that opened
+issues in its `read_write` repositories without it would never start their fixes. That cannot be
+configured: every `publish` handler already requires the effect, and only a `publish` handler opens
+issues. Issues without fixes are what `report_repositories` are for: the design has no report-only
+mode for `read_write` repositories, so validation needs no rule of its own for it.
+
 ### Authority
 
 The block is the opt-in for both new kinds of forge write, and grants nothing beyond them:
