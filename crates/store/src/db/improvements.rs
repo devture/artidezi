@@ -189,20 +189,35 @@ impl ConnectionDb {
         Ok(true)
     }
 
-    /// Pending rows whose retry time, if any, has come, oldest first. Whether their verdict was
-    /// delivered is for the caller to decide.
-    pub fn reportable_improvement_issues(
+    /// The attempts with pending rows whose retry time, if any, has come, by their oldest such
+    /// row. The caller decides per attempt whether its verdict was delivered, so that rows still
+    /// waiting for it never take the place of later attempts' rows.
+    pub fn reportable_improvement_attempts(&self, now: Timestamp) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT attempt_id FROM improvement_issues
+             WHERE state = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
+             GROUP BY attempt_id ORDER BY MIN(created_at), MIN(id)",
+        )?;
+        Ok(stmt
+            .query_map([ts(now)], |row| row.get(0))?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// One attempt's pending rows whose retry time, if any, has come, in finding order.
+    pub fn reportable_improvement_issues_of(
         &self,
+        attempt_id: &str,
         now: Timestamp,
         limit: u32,
     ) -> Result<Vec<ImprovementIssue>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {ISSUE_COLUMNS} FROM improvement_issues
-             WHERE state = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
-             ORDER BY created_at, id LIMIT ?2"
+             WHERE attempt_id = ?1 AND state = 'pending'
+                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?2)
+             ORDER BY entry_index LIMIT ?3"
         ))?;
         Ok(stmt
-            .query_map(params![ts(now), limit], issue_from_row)?
+            .query_map(params![attempt_id, ts(now), limit], issue_from_row)?
             .collect::<std::result::Result<_, _>>()?)
     }
 

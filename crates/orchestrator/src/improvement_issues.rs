@@ -181,17 +181,34 @@ impl Orchestrator {
     /// leave a row for the next pass.
     pub fn report_improvement_issues_at(&mut self, now: Timestamp) -> Result<Vec<String>> {
         let started = std::time::Instant::now();
+        let budget = self.improvement_reporting_budget;
+        let spent = || started.elapsed() >= budget;
         let mut errors = Vec::new();
-        for row in self
-            .db
-            .reportable_improvement_issues(now, ISSUES_PER_PASS)?
-        {
-            // The rest waits for the next pass, oldest first.
-            if started.elapsed() >= self.improvement_reporting_budget {
+        let mut remaining = ISSUES_PER_PASS;
+        // Attempts by their oldest due row. Those whose verdict is not delivered yet are skipped
+        // without taking a place, so they never hold up later attempts' rows.
+        'attempts: for attempt_id in self.db.reportable_improvement_attempts(now)? {
+            if remaining == 0 || spent() {
                 break;
             }
-            if let Err(error) = self.report_improvement_issue(&row, now) {
-                errors.push(format!("improvement {}: {error}", row.finding_id));
+            let attempt = self.db.get_attempt(&attempt_id)?;
+            let task = self.db.get_task(&attempt.task_id)?;
+            let verdict = self.assessment_verdict(&task, &attempt_id)?;
+            if matches!(verdict, Verdict::Undelivered) {
+                continue;
+            }
+            for row in self
+                .db
+                .reportable_improvement_issues_of(&attempt_id, now, remaining)?
+            {
+                // The rest waits for the next pass, oldest first.
+                if spent() {
+                    break 'attempts;
+                }
+                remaining -= 1;
+                if let Err(error) = self.report_improvement_issue(&task, &verdict, &row, now) {
+                    errors.push(format!("improvement {}: {error}", row.finding_id));
+                }
             }
         }
         // Only issue requests ran here, so this records only their own backoff.
@@ -199,20 +216,25 @@ impl Orchestrator {
         Ok(errors)
     }
 
-    fn report_improvement_issue(&mut self, row: &ImprovementIssue, now: Timestamp) -> Result<()> {
-        let task = self.db.get_task(&row.task_id)?;
-        let change = match self.assessment_verdict(&task, &row.attempt_id)? {
+    fn report_improvement_issue(
+        &mut self,
+        task: &Task,
+        verdict: &Verdict,
+        row: &ImprovementIssue,
+        now: Timestamp,
+    ) -> Result<()> {
+        let change = match verdict {
             Verdict::Undelivered => return Ok(()),
             Verdict::Retired => settle(
                 ImprovementIssueState::Superseded,
                 "improvement.superseded",
                 serde_json::json!({"task_state": task.state.as_str()}),
             ),
-            Verdict::Delivered => match self.deliver_improvement(&task, row) {
+            Verdict::Delivered => match self.deliver_improvement(task, row) {
                 Ok(change) => change,
                 // ArtiDezi's own storage failed, not the write: try again on the next pass.
                 Err(error @ OrchestratorError::Store(_)) => return Err(error),
-                Err(error) => self.improvement_write_failed(&task, row, &error, now),
+                Err(error) => self.improvement_write_failed(task, row, &error, now),
             },
         };
         self.db.change_improvement_issue(

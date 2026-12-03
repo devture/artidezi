@@ -199,6 +199,10 @@ until a person closes it) drops its pending rows as `superseded`; the next asses
 again, and the snapshot deduplicates. Dry-run tasks record their rows as `would_open` and are never
 due.
 
+Each pass goes through the attempts with pending rows by their oldest row and decides once per
+attempt whether its verdict was delivered. An attempt still waiting for it is skipped without
+taking any of the pass's rows, so held assessments never keep later assessments' findings waiting.
+
 For each due row, after the [authority checks](#authority):
 
 1. The controller rereads the label's open issues in that repository and records the row as

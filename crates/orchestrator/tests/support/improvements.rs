@@ -1073,3 +1073,60 @@ fn a_slow_issue_forge_reports_within_its_budget_and_after_deliveries() {
     assert_eq!(opened.len(), 2);
     assert!(opened[1].id > published);
 }
+
+#[test]
+fn rows_waiting_for_their_verdict_never_hold_up_later_findings() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
+    project.pull_requests.as_mut().unwrap().max_active_tasks = 3;
+    project.improvements.as_mut().unwrap().max_issues_per_review = 20;
+    let many = |name: &str| {
+        let entries: Vec<String> = (0..20)
+            .map(|n| {
+                format!(
+                    r#"{{"kind": "new", "repository": "role", "title": "{name} debt {n}",
+                      "what": "w", "why": "y", "where": [{{"path": "defaults.yml", "anchor": "a"}}],
+                      "suggested_fix": "f"}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"schema_version": 1, "improvements": [{}]}}"#,
+            entries.join(",")
+        )
+    };
+    // Two assessments whose verdicts wait for a delivery retry hold 40 rows between them.
+    let mut held = Vec::new();
+    for branch in ["renovate/first", "renovate/second"] {
+        let task = assess_branch(&mut w, branch);
+        w.forge.fail_next_reviews("org/role");
+        let script = agent(&w, "approve_untouched", Some(&many(branch)));
+        assert_eq!(w.work(&script), AttemptState::Valid);
+        assert_eq!(
+            w.orchestrator.db.get_task(&task.id).unwrap().state,
+            TaskState::WaitingToRetry
+        );
+        held.push(task);
+    }
+    // A later assessment delivers its verdict.
+    let delivered = assess_branch(&mut w, "renovate/third");
+    let script = agent(&w, "approve_untouched", Some(FINDINGS));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    assert_eq!(
+        w.orchestrator.db.get_task(&delivered.id).unwrap().state,
+        TaskState::Done
+    );
+    let report = w.orchestrator.tick().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    for task in &held {
+        let states = states(&w, task);
+        assert_eq!(states.len(), 20);
+        assert!(states.iter().all(|s| *s == ImprovementIssueState::Pending));
+    }
+    assert_eq!(
+        states(&w, &delivered),
+        vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
+    );
+}

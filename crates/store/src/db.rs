@@ -144,12 +144,18 @@ impl Db {
         self.connection().list_improvement_issues(task_id)
     }
 
-    pub fn reportable_improvement_issues(
+    pub fn reportable_improvement_attempts(&self, now: Timestamp) -> Result<Vec<String>> {
+        self.connection().reportable_improvement_attempts(now)
+    }
+
+    pub fn reportable_improvement_issues_of(
         &self,
+        attempt_id: &str,
         now: Timestamp,
         limit: u32,
     ) -> Result<Vec<ImprovementIssue>> {
-        self.connection().reportable_improvement_issues(now, limit)
+        self.connection()
+            .reportable_improvement_issues_of(attempt_id, now, limit)
     }
 
     pub fn change_improvement_issue(

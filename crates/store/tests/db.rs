@@ -1282,12 +1282,14 @@ fn accepted_findings_settle_once_with_each_finding_id_once() {
         db.change_improvement_issue(finding_id, ImprovementIssueState::Pending, &retry, now)
             .unwrap()
     );
-    assert!(
-        db.reportable_improvement_issues(now, 10)
-            .unwrap()
-            .is_empty()
+    assert!(db.reportable_improvement_attempts(now).unwrap().is_empty());
+    assert_eq!(
+        db.reportable_improvement_attempts(later).unwrap(),
+        vec![a.id.clone()]
     );
-    let due = db.reportable_improvement_issues(later, 10).unwrap();
+    let due = db
+        .reportable_improvement_issues_of(&a.id, later, 10)
+        .unwrap();
     assert_eq!(due[0].retry_count, 1);
     assert!(due[0].next_attempt_at.is_some());
     let opened = ImprovementIssueChange {
@@ -1313,7 +1315,7 @@ fn accepted_findings_settle_once_with_each_finding_id_once() {
     assert_eq!(issue.retry_count, 1);
     assert_eq!(issue.next_attempt_at, None);
     assert!(
-        db.reportable_improvement_issues(later, 10)
+        db.reportable_improvement_attempts(later)
             .unwrap()
             .is_empty()
     );
