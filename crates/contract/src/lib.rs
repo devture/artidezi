@@ -4,12 +4,14 @@
 
 //! The versioned documents that cross ArtiDezi's trust boundaries.
 //!
-//! Four documents exist:
+//! Five documents exist:
 //!
 //! - [`job::Job`] (`job.json`): orchestrator → worker supervisor, non-secret attempt description;
 //! - `task.md`: orchestrator → agent, rendered prompt (plain Markdown, not typed here);
 //! - [`result::AgentResult`] (`result.json`): agent → supervisor → orchestrator;
-//! - [`attempt::AttemptRecord`] (`attempt.json`): supervisor → orchestrator.
+//! - [`attempt::AttemptRecord`] (`attempt.json`): supervisor → orchestrator;
+//! - [`improvements::ImprovementsDocument`] (`improvements.json`): agent → supervisor →
+//!   orchestrator, only for jobs that offer improvements.
 //!
 //! Every document carries `schema_version`. The orchestrator re-validates every document it receives,
 //! regardless of what the supervisor already checked, because a full-access job can steal the
@@ -17,6 +19,7 @@
 
 pub mod attempt;
 pub mod common;
+pub mod improvements;
 pub mod job;
 pub mod result;
 pub mod schema;

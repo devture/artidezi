@@ -407,6 +407,7 @@ not json
                 size: 1,
             },
             previous_attempt: None,
+            improvements: None,
         }
     }
 

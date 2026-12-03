@@ -62,7 +62,10 @@ fn slowly_blocked(w: &World) -> PathBuf {
 fn prompt(w: &World, id: &str) -> String {
     let attempt = w.orchestrator.db.latest_attempt(id).unwrap().unwrap();
     let job = w.orchestrator.load_job(&attempt).unwrap();
-    assert_eq!(job.schema_version, 4);
+    assert_eq!(
+        job.schema_version,
+        artidezi_contract::job::JOB_SCHEMA_VERSION
+    );
     String::from_utf8(w.orchestrator.artifacts.get(&job.task_document).unwrap()).unwrap()
 }
 /// A published assessment that asks for a decision.

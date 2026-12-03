@@ -361,6 +361,7 @@ impl Orchestrator {
                 size: 0,
             },
             previous_attempt: previous_input,
+            improvements: None,
         };
 
         let previous_summary = previous_summary_storage

@@ -7,6 +7,7 @@
 
 use schemars::{Schema, schema_for};
 
+use crate::improvements::ImprovementsDocument;
 use crate::{AgentResult, AttemptRecord, Job};
 
 pub fn job_schema() -> Schema {
@@ -19,4 +20,8 @@ pub fn result_schema() -> Schema {
 
 pub fn attempt_schema() -> Schema {
     schema_for!(AttemptRecord)
+}
+
+pub fn improvements_schema() -> Schema {
+    schema_for!(ImprovementsDocument)
 }

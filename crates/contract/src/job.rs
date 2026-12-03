@@ -19,9 +19,10 @@ use crate::common::{
 /// Version 2 permits revision jobs without previous artifacts after an unreported attempt.
 /// Version 3 permits the `retry_later` outcome.
 /// Version 4 requires its `retry_hint`.
+/// Version 5 permits the `improvements` section.
 /// Existing jobs of earlier versions remain readable and retain their original validation rules.
-pub const JOB_SCHEMA_VERSION: u32 = 4;
-pub const SUPPORTED_JOB_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3, JOB_SCHEMA_VERSION];
+pub const JOB_SCHEMA_VERSION: u32 = 5;
+pub const SUPPORTED_JOB_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3, 4, JOB_SCHEMA_VERSION];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +47,9 @@ pub struct Job {
     /// since version 2 absent when the last attempt returned no execution record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
+    /// Offers improvement findings in `improvements.json`. Since version 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improvements: Option<crate::improvements::JobImprovements>,
 }
 
 /// The fully resolved, non-secret agent profile used for this attempt.

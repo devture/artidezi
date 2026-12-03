@@ -174,6 +174,7 @@ fn make_job(f: &Fixture, attempt_id: &str, wall_clock: u64) -> (Job, Vec<u8>) {
         ],
         task_document: digest(b"task"),
         previous_attempt: None,
+        improvements: None,
     };
     let bytes = serde_json::to_vec_pretty(&job).unwrap();
     (job, bytes)

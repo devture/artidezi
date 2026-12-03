@@ -80,6 +80,15 @@ pub fn validate_job(job: &Job) -> Vec<Problem> {
     if !job.task_document.is_well_formed() {
         problems.push(problem("task_document digest is malformed"));
     }
+    if let Some(section) = &job.improvements {
+        if job.schema_version < 5 {
+            problems.push(problem("improvements require job schema_version 5"));
+        }
+        let ids = job.repositories.iter().map(|r| &r.id).collect();
+        problems.extend(crate::improvements::validate_job_improvements(
+            section, &ids,
+        ));
+    }
 
     validate_network(job, &mut problems);
 
@@ -441,6 +450,7 @@ mod tests {
             ],
             task_document: digest('b'),
             previous_attempt: None,
+            improvements: None,
         }
     }
 
@@ -480,6 +490,35 @@ mod tests {
             validate_job(&revision)
                 .iter()
                 .any(|p| p.0.contains("unsupported"))
+        );
+    }
+
+    #[test]
+    fn improvements_need_job_version_five_and_job_repositories() {
+        use crate::improvements::{ImprovementLevel, JobImprovements};
+        let mut j = job();
+        j.schema_version = crate::job::JOB_SCHEMA_VERSION;
+        j.improvements = Some(JobImprovements {
+            level: ImprovementLevel::Important,
+            instructions: String::new(),
+            max_issues: 20,
+            repositories: vec!["rw".into(), "ro".into()],
+            snapshot: None,
+        });
+        assert!(validate_job(&j).is_empty());
+        let mut stored: Job = serde_json::from_value(serde_json::to_value(&j).unwrap()).unwrap();
+        assert_eq!(stored, j);
+        stored.schema_version = 4;
+        assert!(
+            validate_job(&stored)
+                .iter()
+                .any(|p| p.0.contains("schema_version 5"))
+        );
+        j.improvements.as_mut().unwrap().repositories = vec!["other".into()];
+        assert!(
+            validate_job(&j)
+                .iter()
+                .any(|p| p.0.contains("not part of the job"))
         );
     }
 

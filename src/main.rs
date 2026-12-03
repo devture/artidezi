@@ -184,6 +184,7 @@ enum SchemaDocument {
     Job,
     Result,
     Attempt,
+    Improvements,
     Config,
 }
 
@@ -268,6 +269,7 @@ fn main() -> anyhow::Result<()> {
                 SchemaDocument::Job => artidezi_contract::schema::job_schema(),
                 SchemaDocument::Result => artidezi_contract::schema::result_schema(),
                 SchemaDocument::Attempt => artidezi_contract::schema::attempt_schema(),
+                SchemaDocument::Improvements => artidezi_contract::schema::improvements_schema(),
                 SchemaDocument::Config => schemars::schema_for!(artidezi_config::Config),
             };
             println!("{}", serde_json::to_string_pretty(&schema)?);

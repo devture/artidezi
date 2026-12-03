@@ -13,6 +13,7 @@ The controller sends immutable data; the worker returns immutable data and Git o
 artidezi schema job
 artidezi schema result
 artidezi schema attempt
+artidezi schema improvements
 ```
 
 | Artifact | Producer → consumer | Purpose |
@@ -23,13 +24,18 @@ artidezi schema attempt
 | `result.json` | Agent → controller through supervisor | Advisory verdict, summary, evidence, questions and changed-repository declarations |
 | `attempt.json` | Supervisor → controller | Harness facts, collections, checks, logs and artifact index |
 | Series bundles/patches/logs | Supervisor → controller | Candidate changes and supporting evidence |
+| `improvements.json` | Agent → controller through supervisor | Optional [improvement findings](improvements.md), only for jobs that offer them |
 
-New jobs carry schema version 4; stored jobs of versions 1 to 3 remain supported. Version 2 permits a
+New jobs carry schema version 5; stored jobs of versions 1 to 4 remain supported. Version 2 permits a
 revision without `previous_attempt` artifacts when the prior execution returned no record; version 1
 retains its requirement for them. Version 3 permits the `retry_later` outcome, whose result carries a
 `retry_reason`. Version 4 also requires a `retry_hint` of `soon` or `slow` there; without one, as in
-version 3, `soon` applies. Result and attempt records still use version 1: a result can only use what its job
-allows. Workers advertise the job versions they support; the controller rejects workers that lack one
+version 3, `soon` applies. Version 5 permits the optional `improvements` section: the level, trusted
+instructions, the runaway limit, the repositories that may receive issues and an optional bounded
+snapshot of the label's open issues (at most 100 per repository, 2 KiB of each body and 64 KiB in
+total). Result and attempt records still use version 1: a result can only use what its job
+allows. The findings document `improvements.json` (version 1) holds `new` and `covered` entries and
+is limited to 256 KiB, the job's runaway limit, its repositories and, for `covered`, its snapshot. Workers advertise the job versions they support; the controller rejects workers that lack one
 before leasing work. Upgrade workers alongside the controller.
 
 The prompt template version is recorded separately in the job. It distinguishes globally enforced
