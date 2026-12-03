@@ -1296,3 +1296,45 @@ pub struct ObservationSignal {
     /// Trusted explanation of the status, such as an error from the forge adapter.
     pub detail: Option<String>,
 }
+
+/// Where an attempt's improvement findings document stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingsState {
+    /// Offered by the worker; the attempt's result is not accepted yet.
+    Received,
+    /// The result was accepted; waiting for processing.
+    Pending,
+    /// The result was accepted without a document.
+    Missing,
+    Processed,
+    /// Dropped as a whole; `reason` says why.
+    Rejected,
+    /// The accepted outcome reports no improvements.
+    Ignored,
+}
+
+impl FindingsState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Received => "received",
+            Self::Pending => "pending",
+            Self::Missing => "missing",
+            Self::Processed => "processed",
+            Self::Rejected => "rejected",
+            Self::Ignored => "ignored",
+        }
+    }
+}
+
+/// The findings document of one attempt whose job offered improvements.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImprovementFindings {
+    pub attempt_id: String,
+    pub task_id: String,
+    pub document: Option<ArtifactRef>,
+    pub state: FindingsState,
+    pub reason: Option<String>,
+    pub received_at: Option<Timestamp>,
+    pub updated_at: Timestamp,
+}

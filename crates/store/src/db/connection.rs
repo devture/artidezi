@@ -17,6 +17,8 @@ use crate::{Result, StoreError};
 mod attention;
 #[path = "digests.rs"]
 pub(super) mod digests;
+#[path = "improvements.rs"]
+mod improvements;
 #[path = "observation.rs"]
 pub(super) mod observation;
 #[path = "sessions.rs"]
@@ -51,6 +53,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0022_observed_thread_overflow.sql"),
     include_str!("../migrations/0023_subscription_destinations.sql"),
     include_str!("../migrations/0024_subscription_only_new.sql"),
+    include_str!("../migrations/0025_improvements.sql"),
 ];
 
 /// Brings the schema up to date in one transaction. `user_version` counts the applied migrations.
@@ -124,9 +127,11 @@ impl ConnectionDb {
         Ok(())
     }
     pub fn retention_metadata(&self) -> Result<Vec<serde_json::Value>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT payload FROM events UNION ALL SELECT data FROM pr_sources")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT payload FROM events UNION ALL SELECT data FROM pr_sources
+                 UNION ALL SELECT json_object('sha256', sha256, 'size', size)
+                 FROM improvement_findings WHERE sha256 IS NOT NULL",
+        )?;
         stmt.query_map([], |row| row.get::<_, String>(0))?
             .map(|row| Ok(serde_json::from_str(&row?)?))
             .collect()

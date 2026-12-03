@@ -16,6 +16,7 @@ use crate::{Result, WorkerError};
 pub struct Client {
     agent: ureq::Agent,
     heartbeat_agent: ureq::Agent,
+    improvements_agent: ureq::Agent,
     base_url: String,
     token: String,
 }
@@ -23,31 +24,29 @@ pub struct Client {
 /// Leaves room for an error response when the artifact itself is tiny.
 const MIN_DOWNLOAD_LIMIT: u64 = 64 * 1024;
 
+/// Overall limit of the single, best-effort offer of `improvements.json`.
+const IMPROVEMENTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn agent_with_timeout(timeout: std::time::Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout))
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
+}
+
 impl Client {
     pub fn new(base_url: &str, token: &str) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(std::time::Duration::from_secs(600)))
-            .tls_config(
-                TlsConfig::builder()
-                    .root_certs(RootCerts::PlatformVerifier)
-                    .build(),
-            )
-            .build()
-            .into();
         Self {
-            agent,
+            agent: agent_with_timeout(std::time::Duration::from_secs(600)),
             // Control requests must not inherit the much longer artifact-transfer timeout.
-            heartbeat_agent: ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .timeout_global(Some(std::time::Duration::from_secs(10)))
-                .tls_config(
-                    TlsConfig::builder()
-                        .root_certs(RootCerts::PlatformVerifier)
-                        .build(),
-                )
-                .build()
-                .into(),
+            heartbeat_agent: agent_with_timeout(std::time::Duration::from_secs(10)),
+            improvements_agent: agent_with_timeout(IMPROVEMENTS_TIMEOUT),
             base_url: base_url.trim_end_matches('/').to_owned(),
             token: token.to_owned(),
         }
@@ -208,6 +207,29 @@ impl Client {
         let parsed: UploadResponse = serde_json::from_str(&body)
             .map_err(|e| WorkerError::Invalid(format!("upload: bad JSON: {e}")))?;
         Ok(parsed.artifact)
+    }
+
+    /// Offers the attempt's findings document in one request, without retrying.
+    pub fn offer_improvements(&self, attempt_id: &str, bytes: &[u8]) -> Result<()> {
+        let what = "improvements";
+        let mut response = self
+            .improvements_agent
+            .post(self.url(&format!("/worker/v1/attempts/{attempt_id}/improvements")))
+            .header("Authorization", &self.auth())
+            .header("Content-Type", "application/json")
+            .send(bytes)
+            .map_err(|e| WorkerError::Unreachable(format!("{what}: {e}")))?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MIN_DOWNLOAD_LIMIT)
+            .read_to_string()
+            .unwrap_or_default();
+        Err(Self::fail(status, &body, what))
     }
 
     pub fn record(&self, attempt_id: &str, request: &RecordRequest) -> Result<RecordResponse> {

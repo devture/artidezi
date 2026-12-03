@@ -717,3 +717,46 @@ fn a_long_log_keeps_its_last_lines() {
     );
     assert!(log.len() < 4096 + 64);
 }
+
+#[test]
+fn only_jobs_offering_improvements_name_a_findings_path_outside_the_artifacts() {
+    use artidezi_contract::improvements::{ImprovementLevel, JobImprovements};
+    let f = fixture();
+    let body = "printf '%s' \"${ARTIDEZI_IMPROVEMENTS_PATH:-unset}\" > \"$ARTIDEZI_WORKSPACE/../seen\"\n\
+                if [ -n \"${ARTIDEZI_IMPROVEMENTS_PATH:-}\" ]; then echo '{}' > \"$ARTIDEZI_IMPROVEMENTS_PATH\"; fi";
+    let harness = FakeHarness {
+        script: script(&f, "agent.sh", body),
+    };
+    let (job, bytes) = make_job(&f, "att_plain", 60);
+    let output = run_attempt(&config(&f), &harness, &inputs(&f, &job, &bytes)).unwrap();
+    assert!(output.improvements.is_none());
+    assert_eq!(
+        fs::read_to_string(f.root.join("workspaces/seen")).unwrap(),
+        "unset"
+    );
+
+    let (mut job, _) = make_job(&f, "att_offered", 60);
+    job.improvements = Some(JobImprovements {
+        level: ImprovementLevel::Thorough,
+        instructions: String::new(),
+        max_issues: 20,
+        repositories: vec!["role".into()],
+        snapshot: None,
+    });
+    let bytes = serde_json::to_vec_pretty(&job).unwrap();
+    let output = run_attempt(&config(&f), &harness, &inputs(&f, &job, &bytes)).unwrap();
+    let path = output.improvements.clone().unwrap();
+    assert_eq!(path, output.workspace.join("out/improvements.json"));
+    assert_eq!(
+        fs::read_to_string(f.root.join("workspaces/seen")).unwrap(),
+        path.display().to_string()
+    );
+    assert!(path.is_file());
+    assert!(
+        output
+            .record
+            .artifacts
+            .iter()
+            .all(|a| a.name != "improvements.json")
+    );
+}

@@ -350,3 +350,56 @@ pub async fn record(
         attempt_state: state_name,
     }))
 }
+
+/// Receives an attempt's optional `improvements.json`. Separate from the attempt's artifacts: the
+/// record never lists it and its absence or rejection never affects the verdict.
+pub async fn improvements(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(attempt_id): Path<String>,
+    body: Body,
+) -> Result<StatusCode, ApiError> {
+    use artidezi_contract::improvements::IMPROVEMENTS_MAX_BYTES;
+    let worker = worker_of(&state, &headers)?.clone();
+    let announced = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    if announced.is_some_and(|size| size > IMPROVEMENTS_MAX_BYTES) {
+        return Err(too_large(format!(
+            "improvements.json is above the {IMPROVEMENTS_MAX_BYTES} byte limit"
+        )));
+    }
+    let bytes = axum::body::to_bytes(body, IMPROVEMENTS_MAX_BYTES as usize)
+        .await
+        .map_err(|_| {
+            too_large(format!(
+                "improvements.json is above the {IMPROVEMENTS_MAX_BYTES} byte limit"
+            ))
+        })?;
+    with_state(&state, move |o| {
+        let _guard = o.artifacts.upload_guard();
+        let (attempt, _) = authorize_attempt(o, &attempt_id, &worker)?;
+        if o.load_job(&attempt)?.improvements.is_none() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "this attempt's job does not offer improvements",
+            ));
+        }
+        let document = o.artifacts.put(&bytes)?;
+        if !o.db.receive_improvement_document(
+            &attempt_id,
+            &attempt.task_id,
+            &document,
+            &worker.worker_id,
+            Timestamp::now(),
+        )? {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "the attempt's findings were already settled",
+            ));
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}

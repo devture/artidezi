@@ -259,6 +259,10 @@ pub fn router(state: SharedState) -> Router {
             get(worker::download).put(worker::upload),
         )
         .route(
+            "/worker/v1/attempts/{attempt_id}/improvements",
+            post(worker::improvements),
+        )
+        .route(
             "/worker/v1/attempts/{attempt_id}/record",
             post(worker::record),
         )

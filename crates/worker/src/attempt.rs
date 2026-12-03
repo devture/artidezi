@@ -79,6 +79,9 @@ pub struct AttemptOutput {
     /// Files the supervisor uploads before the record. The record only references their hashes.
     pub artifacts: Vec<StagedArtifact>,
     pub workspace: PathBuf,
+    /// Where the agent was asked to write `improvements.json`, when the job offered it. The file
+    /// is not an artifact of the attempt; the daemon offers it separately, best effort.
+    pub improvements: Option<PathBuf>,
 }
 
 impl AttemptOutput {
@@ -499,6 +502,7 @@ pub fn run_attempt_cancellable(
         credential_dir: credential_dir.as_deref(),
     };
     let common_env = artidezi_harness::common_env(&ctx);
+    let improvements_path = artidezi_harness::improvements_path(&ctx);
 
     // Setup recipes run before the harness with the same environment; a failure aborts the
     // attempt as a harness error because the agent never got a usable workspace.
@@ -809,5 +813,6 @@ pub fn run_attempt_cancellable(
         record,
         artifacts,
         workspace,
+        improvements: improvements_path,
     })
 }

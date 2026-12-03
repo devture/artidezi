@@ -110,6 +110,22 @@ impl Db {
     pub fn expire_task_inputs(&self, task_id: &str, now: Timestamp) -> Result<()> {
         self.connection().expire_task_inputs(task_id, now)
     }
+    pub fn receive_improvement_document(
+        &self,
+        attempt_id: &str,
+        task_id: &str,
+        document: &ArtifactRef,
+        worker_id: &str,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .receive_improvement_document(attempt_id, task_id, document, worker_id, now)
+    }
+
+    pub fn improvement_findings(&self, attempt_id: &str) -> Result<Option<ImprovementFindings>> {
+        self.connection().improvement_findings(attempt_id)
+    }
+
     pub fn retention_metadata(&self) -> Result<Vec<serde_json::Value>> {
         self.connection().retention_metadata()
     }

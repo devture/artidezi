@@ -62,7 +62,8 @@ Setup recipes, the harness and verification recipes run with a cleared environme
 supervisor, plus `HOME` and the `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_DATA_HOME` directories
 under it, `TMPDIR` set to `tmp/`, `ARTIDEZI_WORKSPACE`, `ARTIDEZI_TASK_DOCUMENT`,
 `ARTIDEZI_RESULT_PATH`, `ARTIDEZI_ATTEMPT_ID`, a fixed Git identity, `GIT_TERMINAL_PROMPT=0` and
-`LC_ALL=C.UTF-8`. Adapters add their own variables, such as `CODEX_HOME`. Temporary files from
+`LC_ALL=C.UTF-8`. Jobs that offer improvements add `ARTIDEZI_IMPROVEMENTS_PATH`
+(`out/improvements.json`). Adapters add their own variables, such as `CODEX_HOME`. Temporary files from
 tools that honor `TMPDIR` therefore land on the workspaces disk rather than in the host's `/tmp`,
 which may be a small `tmpfs`, and disappear with the workspace. `TMP` and `TEMP` are not set; tools
 that ignore `TMPDIR`, such as the JVM's default `java.io.tmpdir`, and commands that name `/tmp`
@@ -191,6 +192,14 @@ attempt status and exit code. It may classify a known Codex refresh-token reject
 integrity-checked stderr artifact, or an HTTP 401 authentication rejection from a bounded,
 integrity-checked Codex JSON stdout stream. It displays only fixed categories, never log text inline.
 This is an operator hint from worker evidence, not an independent proof of the failure cause.
+
+For a job that offers improvements, the supervisor offers `improvements.json` after the harness and
+collection, before the ordinary uploads: one `POST /worker/v1/attempts/{id}/improvements` under the
+attempt's lease, without retries, with a 30-second overall timeout. It sends only a regular file of
+at most 256 KiB. Whatever happens is logged and the supervisor continues with the uploads and the
+record as without the feature. The controller stores the document under its hash until the
+attempt's result is accepted; the document is not an artifact of the attempt and the record never
+lists it.
 
 ## Controller validation
 

@@ -470,6 +470,12 @@ impl Daemon {
         cancellation.check()?;
         self.check_lease(&attempt_id)?;
 
+        // Best effort and before the ordinary uploads, so the verdict waits at most its timeout.
+        if let Some(path) = &output.improvements {
+            self.offer_improvements(&attempt_id, path);
+        }
+        cancellation.check()?;
+
         // Upload, then report; the workspace is destroyed only after the orchestrator accepted.
         let mut artifacts = BTreeMap::new();
         for staged in &output.artifacts {
@@ -494,6 +500,52 @@ impl Daemon {
         })?;
         output.cleanup()?;
         Ok(response.attempt_state)
+    }
+
+    /// Offers `improvements.json` once. Whatever happens is only logged: findings never block
+    /// the attempt's uploads or record.
+    fn offer_improvements(&self, attempt_id: &str, path: &std::path::Path) {
+        use artidezi_contract::improvements::IMPROVEMENTS_MAX_BYTES;
+        // Not following links keeps the offer to a file the agent wrote.
+        let bytes = match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tracing::info!(attempt_id, "the agent wrote no improvements.json");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(attempt_id, %error, "cannot inspect improvements.json");
+                return;
+            }
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                tracing::warn!(attempt_id, "improvements.json is not a regular file");
+                return;
+            }
+            Ok(metadata) if metadata.len() > IMPROVEMENTS_MAX_BYTES => {
+                tracing::warn!(
+                    attempt_id,
+                    size = metadata.len(),
+                    "improvements.json is above the {IMPROVEMENTS_MAX_BYTES} byte limit"
+                );
+                return;
+            }
+            Ok(_) => match std::fs::read(path) {
+                Ok(bytes) if bytes.len() as u64 <= IMPROVEMENTS_MAX_BYTES => bytes,
+                Ok(_) => {
+                    tracing::warn!(attempt_id, "improvements.json grew above its limit");
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(attempt_id, %error, "cannot read improvements.json");
+                    return;
+                }
+            },
+        };
+        match self.client.offer_improvements(attempt_id, &bytes) {
+            Ok(()) => tracing::info!(attempt_id, size = bytes.len(), "offered improvements.json"),
+            Err(error) => {
+                tracing::warn!(attempt_id, %error, "the controller did not take improvements.json")
+            }
+        }
     }
 
     /// Waits out an orchestrator restart instead of giving up on the attempt.
@@ -687,6 +739,7 @@ mod tests {
             record,
             artifacts: vec![],
             workspace: dir.path().to_path_buf(),
+            improvements: None,
         };
         super::negotiate_usage(&mut output, true).unwrap();
         assert!(!dir.path().join("out/attempt.json").exists());

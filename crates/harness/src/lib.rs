@@ -116,9 +116,17 @@ pub trait HarnessAdapter: Send + Sync {
     fn read_transcript(&self, stdout: &[u8]) -> TranscriptFacts;
 }
 
+/// `out/improvements.json` beside the result, for jobs that offer improvement findings.
+pub fn improvements_path(ctx: &InvocationContext<'_>) -> Option<PathBuf> {
+    ctx.job
+        .improvements
+        .as_ref()
+        .map(|_| ctx.result_path.with_file_name("improvements.json"))
+}
+
 /// Environment every harness gets, regardless of adapter.
 pub fn common_env(ctx: &InvocationContext<'_>) -> Vec<(String, String)> {
-    vec![
+    let mut env = vec![
         ("HOME".into(), ctx.home.display().to_string()),
         (
             "XDG_CONFIG_HOME".into(),
@@ -155,5 +163,12 @@ pub fn common_env(ctx: &InvocationContext<'_>) -> Vec<(String, String)> {
         ),
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
         ("LC_ALL".into(), "C.UTF-8".into()),
-    ]
+    ];
+    if let Some(path) = improvements_path(ctx) {
+        env.push((
+            "ARTIDEZI_IMPROVEMENTS_PATH".into(),
+            path.display().to_string(),
+        ));
+    }
+    env
 }

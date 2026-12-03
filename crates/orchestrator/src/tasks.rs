@@ -361,7 +361,7 @@ impl Orchestrator {
                 size: 0,
             },
             previous_attempt: previous_input,
-            improvements: None,
+            improvements: job_improvements(task, policy),
         };
 
         let previous_summary = previous_summary_storage
@@ -493,4 +493,37 @@ fn record_number(_record: &AttemptRecord, job: &Job) -> u32 {
         .as_ref()
         .map(|p| p.attempt_number)
         .unwrap_or(job.attempt_number - 1)
+}
+
+/// The improvements a job offers: only assessments of incoming changes whose frozen policy
+/// carries the block. Issues may go to the read_write repositories and the listed report-only
+/// ones. The snapshot of existing issues is not taken yet.
+fn job_improvements(
+    task: &Task,
+    policy: &ResolvedProjectPolicy,
+) -> Option<artidezi_contract::improvements::JobImprovements> {
+    use artidezi_contract::common::RepositoryAccess;
+    let improvements = policy.improvements.as_ref()?;
+    if task.kind != TaskKind::PullRequest || policy.source_pull_request.is_none() {
+        return None;
+    }
+    let repositories: Vec<RepositoryId> = task
+        .repositories
+        .iter()
+        .map(|r| &r.repository_id)
+        .filter(|id| {
+            policy.repositories.get(*id).is_some_and(|repository| {
+                repository.access == RepositoryAccess::ReadWrite
+                    || improvements.report_repositories.contains(id)
+            })
+        })
+        .map(|id| RepositoryId::new(id.clone()))
+        .collect();
+    (!repositories.is_empty()).then(|| artidezi_contract::improvements::JobImprovements {
+        level: improvements.level,
+        instructions: improvements.instructions.clone(),
+        max_issues: improvements.max_issues_per_review,
+        repositories,
+        snapshot: None,
+    })
 }

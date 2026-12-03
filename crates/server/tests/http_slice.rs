@@ -274,8 +274,12 @@ fn admin(
 }
 
 fn daemon(w: &World, token: &str) -> Daemon {
+    daemon_running(w, token, &proposal_script())
+}
+
+fn daemon_running(w: &World, token: &str, agent: &str) -> Daemon {
     let script = w.root.join("agent.sh");
-    fs::write(&script, proposal_script()).unwrap();
+    fs::write(&script, agent).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     Daemon::new(DaemonConfig {
         orchestrator_url: w.base_url.clone(),
@@ -5054,4 +5058,177 @@ async fn coverage_preview_reports_what_each_user_can_stop_watching() {
     );
     assert!(secret.contains("your account has no email address"));
     assert!(secret.contains(r#"href="/account#notifications">Notifications</a>"#));
+}
+
+/// Assessments of incoming changes in a project with improvements offer `improvements.json`.
+fn enable_improvements(o: &mut Orchestrator) {
+    use artidezi_config::model::{
+        Improvements, PullRequestAction, PullRequestDiscovery, PullRequestHandler,
+    };
+    let project = o.config.projects.get_mut("roles").unwrap();
+    project.pull_requests = Some(PullRequestDiscovery {
+        poll_interval_seconds: 60,
+        settle_seconds: 0,
+        max_runs_per_pull_request: 2,
+        max_active_tasks: 1,
+        repositories: vec!["role".into()],
+        ci_log_context: Default::default(),
+        retries: Default::default(),
+        handlers: vec![PullRequestHandler {
+            adaptation_action: Default::default(),
+            target_conflicts: Default::default(),
+            safe_verdict_action: Default::default(),
+            safe_verdict_checks: Default::default(),
+            mode: Default::default(),
+            id: "renovate".into(),
+            agent_profile: None,
+            authors: Some(vec!["renovate[bot]".into()]),
+            author_regex: None,
+            title_regex: None,
+            catch_all: false,
+            action: PullRequestAction::Assess,
+            wait_for_checks_to_finish: false,
+            require_successful_checks: false,
+            ci_context: Default::default(),
+            instructions: "Assess the update.".into(),
+        }],
+    });
+    project.improvements = Some(Improvements {
+        level: artidezi_contract::improvements::ImprovementLevel::Important,
+        max_open_fix_prs: 3,
+        max_issues_per_review: 20,
+        label: "artidezi-improvement".into(),
+        report_repositories: vec![],
+        instructions: String::new(),
+    });
+}
+
+fn open_update(w: &World) {
+    let repo = w.forge.ensure_repository("org/role").unwrap();
+    let main = repo.refname_to_id("refs/heads/main").unwrap();
+    let update = seed(&repo, Some(main), "defaults.yml", "version: 2\n", "Update");
+    repo.reference("refs/heads/main", main, true, "restore target")
+        .unwrap();
+    repo.reference("refs/heads/renovate/update", update, true, "update")
+        .unwrap();
+    w.forge
+        .open_merge_request_as(
+            "org/role",
+            "renovate[bot]",
+            &artidezi_forge::NewMergeRequest {
+                title: "Update dependency".into(),
+                body: "An upstream update".into(),
+                source_branch: "renovate/update".into(),
+                target_branch: "main".into(),
+                draft: false,
+            },
+        )
+        .unwrap();
+}
+
+const FINDINGS: &str = r#"{"schema_version": 1, "improvements": [{"kind": "new", "repository": "role",
+ "title": "Drop the ignored legacy option", "what": "It has no effect.", "why": "It misleads.",
+ "where": [{"path": "defaults.yml", "anchor": "legacy_option"}], "suggested_fix": "Remove it."}]}"#;
+
+fn assessing_script(findings: Option<&str>) -> String {
+    let mut script = String::from(
+        "#!/bin/sh\nset -e\ntest -n \"$ARTIDEZI_IMPROVEMENTS_PATH\"\n\
+         printf '%s' '{\"schema_version\":1,\"outcome\":\"approve_untouched\",\"summary\":\"Fine.\",\"repositories\":[{\"id\":\"role\",\"changed\":false}]}' > \"$ARTIDEZI_RESULT_PATH\"\n",
+    );
+    if let Some(findings) = findings {
+        script.push_str(&format!(
+            "cat > \"$ARTIDEZI_IMPROVEMENTS_PATH\" <<'JSON'\n{findings}\nJSON\n"
+        ));
+    }
+    script
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn improvement_findings_are_offered_separately_and_stored_by_hash() {
+    use sha2::Digest;
+    let w = world_with_setup(None, enable_improvements).await;
+    open_update(&w);
+    let queued = w
+        .state
+        .orchestrator
+        .lock()
+        .unwrap()
+        .scan_pull_requests(Some("roles"), true)
+        .unwrap()
+        .queued;
+    assert_eq!(queued.len(), 1);
+
+    let d = daemon_running(&w, "worker-secret", &assessing_script(Some(FINDINGS)));
+    assert!(
+        tokio::task::spawn_blocking(move || d.run_once())
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let o = w.state.orchestrator.lock().unwrap();
+    let task = o.db.get_task(&queued[0]).unwrap();
+    let attempt = o.db.latest_attempt(&task.id).unwrap().unwrap();
+    assert_eq!(attempt.state, artidezi_store::model::AttemptState::Valid);
+    let job = o.load_job(&attempt).unwrap();
+    assert_eq!(job.improvements.unwrap().repositories, vec!["role".into()]);
+    let findings = o.db.improvement_findings(&attempt.id).unwrap().unwrap();
+    let document = findings.document.unwrap();
+    assert_eq!(
+        document.sha256,
+        hex::encode(sha2::Sha256::digest(format!("{FINDINGS}\n")))
+    );
+    assert!(o.artifacts.contains(&document));
+    // The record never lists it.
+    let record: artidezi_contract::AttemptRecord = o
+        .artifacts
+        .get_json(attempt.attempt_record.as_ref().unwrap())
+        .unwrap();
+    assert!(record.artifacts.iter().all(|a| a.sha256 != document.sha256));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn improvement_offers_are_authorized_limited_and_need_an_offering_job() {
+    let w = world_with_setup(None, |o| {
+        enable_improvements(o);
+        o.create_manual_task("roles", "Inspect", "test", &Default::default())
+            .unwrap();
+        o.db.lease_next_attempt(
+            "personal",
+            "w1",
+            SignedDuration::from_hours(1),
+            Timestamp::now(),
+        )
+        .unwrap()
+        .unwrap();
+    })
+    .await;
+    let attempt = {
+        let o = w.state.orchestrator.lock().unwrap();
+        let task = o.db.list_tasks(None).unwrap().remove(0);
+        o.db.latest_attempt(&task.id).unwrap().unwrap()
+    };
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let post = |bytes: &[u8], token: &str| {
+        agent
+            .post(format!(
+                "{}/worker/v1/attempts/{}/improvements",
+                w.base_url, attempt.id
+            ))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send(bytes)
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(post(b"{}", "wrong"), 403);
+    assert_eq!(post(b"{}", "worker-2-secret"), 403);
+    let big = vec![b' '; artidezi_contract::improvements::IMPROVEMENTS_MAX_BYTES as usize + 1];
+    assert_eq!(post(&big, "worker-secret"), 413);
+    // A manual task's job offers no improvements.
+    assert_eq!(post(FINDINGS.as_bytes(), "worker-secret"), 409);
+    let o = w.state.orchestrator.lock().unwrap();
+    assert!(o.db.improvement_findings(&attempt.id).unwrap().is_none());
 }

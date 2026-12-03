@@ -1161,3 +1161,31 @@ fn open_sources_left_to_people_by_a_dry_run_are_listed() {
     listed.sort_unstable();
     assert_eq!(listed, [done.number, review.number]);
 }
+
+#[test]
+fn received_findings_documents_are_replaced_until_settled_and_kept_by_retention() {
+    let mut db = Db::open_in_memory().unwrap();
+    let task = task();
+    db.insert_task(&task).unwrap();
+    let a = attempt(&task.id, 1);
+    db.insert_attempt(&a).unwrap();
+    let now = Timestamp::now();
+    assert!(db.improvement_findings(&a.id).unwrap().is_none());
+    assert!(
+        db.receive_improvement_document(&a.id, &task.id, &artifact('c'), "worker-1", now)
+            .unwrap()
+    );
+    assert!(
+        db.receive_improvement_document(&a.id, &task.id, &artifact('d'), "worker-1", now)
+            .unwrap()
+    );
+    let findings = db.improvement_findings(&a.id).unwrap().unwrap();
+    assert_eq!(findings.state, FindingsState::Received);
+    assert_eq!(findings.document, Some(artifact('d')));
+    let metadata = db.retention_metadata().unwrap();
+    assert!(
+        metadata
+            .iter()
+            .any(|value| value == &serde_json::json!({"sha256": artifact('d').sha256, "size": 10}))
+    );
+}
