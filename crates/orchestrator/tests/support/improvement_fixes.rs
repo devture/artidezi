@@ -2274,3 +2274,39 @@ fn confirmation_reads_that_time_out_back_off_and_escalate() {
         "three hours of request timeouts must escalate"
     );
 }
+
+#[test]
+fn a_retry_long_after_an_escalation_gets_a_fresh_confirmation_interval() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let script = unchanged_agent(&w, "approve_untouched");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    w.forge.deny_issue_reads("org/role", number);
+    let state = |w: &World| w.orchestrator.db.get_task(&fix.id).unwrap().state;
+    assert_eq!(confirm_with_errors(&w, later(-500)).len(), 1);
+    w.orchestrator.tick_at(Timestamp::now()).unwrap();
+    assert_eq!(state(&w), TaskState::NeedsHuman);
+    // The escalation happened four hours before a person comes back to retry.
+    rusqlite::Connection::open(w.root.join("data/artidezi.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE events SET at = ?1 WHERE task_id = ?2 AND kind = 'fix.confirmation_escalated'",
+            (
+                (Timestamp::now() - SignedDuration::from_hours(4)).to_string(),
+                &fix.id,
+            ),
+        )
+        .unwrap();
+    w.orchestrator
+        .retry_publication(&fix.id, "operator")
+        .unwrap();
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    w.orchestrator
+        .tick_at(Timestamp::now() + SignedDuration::from_secs(31))
+        .unwrap();
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    assert_eq!(events_of(&w, &fix, "fix.confirmation_escalated").len(), 1);
+}

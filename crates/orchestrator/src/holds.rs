@@ -28,7 +28,7 @@ fn awaits_confirmation(hold: &Hold) -> bool {
 }
 pub(crate) const RESTARTED: &str = "a restart interrupted delivery";
 /// Actors of `publication.retry_requested` that are not people.
-const AUTOMATIC_ACTORS: [&str; 2] = ["orchestrator", "recovery"];
+pub(crate) const AUTOMATIC_ACTORS: [&str; 2] = ["orchestrator", "recovery"];
 
 /// Whether a restart came in the middle of a delivery. Releases that posted comments without a plan
 /// could leave one without any record.

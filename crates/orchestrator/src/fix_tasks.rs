@@ -615,14 +615,19 @@ impl Orchestrator {
         let Some(since) = attempt.failing_since else {
             return Ok(None);
         };
-        let escalated = self
+        // Each escalation, and each retry a person asks for after one, gives another interval.
+        let restarted = self
             .db
             .list_events(&task.id)?
             .into_iter()
-            .filter(|event| event.kind == CONFIRMATION_ESCALATED)
+            .filter(|event| {
+                event.kind == CONFIRMATION_ESCALATED
+                    || (event.kind == "publication.retry_requested"
+                        && !crate::holds::AUTOMATIC_ACTORS.contains(&event.actor.as_str()))
+            })
             .map(|event| event.at)
             .max();
-        let start = escalated.map_or(since, |escalated| escalated.max(since));
+        let start = restarted.map_or(since, |restarted| restarted.max(since));
         if start > now || now.duration_since(start) < FIX_CONFIRMATION_ESCALATION {
             return Ok(None);
         }

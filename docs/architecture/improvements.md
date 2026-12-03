@@ -455,7 +455,8 @@ escalates like one that fails; one stopped by a pause of automatic work does not
 read ends the run of failures. When reads have failed for three hours while the accepted result waits,
 maintenance hands the task to a person (`fix.confirmation_escalated` with the reason, then
 `needs_human`; **Fix needs attention**); a person who retries its publication gives it another three
-hours. The effect goes ahead
+hours, counted from the later of the escalation and the person's latest retry
+(`publication.retry_requested`, also through a workflow authorization). The effect goes ahead
 only on a confirmation for the same task and attempt that is at most ten minutes old; a row that
 ended or an issue that is no longer ArtiDezi's retires the task as below. Without one, the accepted
 result waits (`fix.confirmation_awaited`, `waiting_to_retry` under a delivery hold that uses none of

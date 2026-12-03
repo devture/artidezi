@@ -36,6 +36,7 @@ artidezi-forge = { workspace = true, features = ["test-fixtures"] }
 artidezi-harness.workspace = true
 artidezi-git.workspace = true
 artidezi-worker.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [lints]
