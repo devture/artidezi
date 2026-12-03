@@ -6,22 +6,12 @@ SPDX-License-Identifier: Apache-2.0
 
 # Improvement issues and fix PRs
 
-Status: in progress. Implemented: configuration, the job and findings contract, the findings
-transport and their processing into rows, the forge adapters' issue operations with their
-issue-write authority, the issue snapshot frozen into assessment jobs from the reporting job's
-cached listings (a missing, failed or outdated listing records `improvement.not_offered`), the prompt (template version 17), and the reporting step that opens
-issues and comments on covered ones
-([`improvement_issues.rs`](../../crates/orchestrator/src/improvement_issues.rs)), and the
-settled-delivery gate ([`improvement_fixes.rs`](../../crates/orchestrator/src/improvement_fixes.rs)),
-admission of fix tasks in batches, their input and prompt (template version 18) and the
-publication of fix PRs ([`fix_tasks.rs`](../../crates/orchestrator/src/fix_tasks.rs)), their
-outcomes, closing issues after a fix, reconciliation of issue state with the retirement of fixes
-whose issue ended, **Try again** as an admin API operation and on the Improvements page, conflict
-revisions, the task page's Improvements panel with the links between fix tasks and their
-assessments, the Improvements page and attention items
-([`improvement_view.rs`](../../crates/orchestrator/src/improvement_view.rs) derives each row's
-standing from stored state), and observation of people's replies on improvement issues
-([`observation.rs`](../../crates/orchestrator/src/observation.rs)).
+Using it is described in the [user guide](../user-guide/improvements.md). The main code is in
+[`improvement_issues.rs`](../../crates/orchestrator/src/improvement_issues.rs) (reporting),
+[`improvement_fixes.rs`](../../crates/orchestrator/src/improvement_fixes.rs) (the delivery gate and
+admission of fix tasks), [`fix_tasks.rs`](../../crates/orchestrator/src/fix_tasks.rs) (fix PRs),
+[`instance_guard.rs`](../../crates/orchestrator/src/instance_guard.rs) and
+[`improvement_view.rs`](../../crates/orchestrator/src/improvement_view.rs) (each row's standing).
 
 ## Goal
 
@@ -586,8 +576,8 @@ A fix PR closed without merging, while its issue stays open, sets the row's `dec
 is separate from the issue's state: no new fix task starts for it, and reconciliation continues. A fix task
 closed by a person, by contrast, leaves its PR open; the PR keeps its slot until it is merged or
 closed. The Improvements page offers **Try again** (a new fix task in the next batch);
-closing the issue resolves it. Until that page exists, `POST
-/admin/v1/improvements/{finding_id}/try-again` (body `{"actor": …}`) does the same. It applies to
+closing the issue resolves it. `POST /admin/v1/improvements/{finding_id}/try-again` (body
+`{"actor": …}`) does the same. It applies to
 an open fix row that is not fixed, whose last fix task is terminal (or which is declined) and that
 has no open fix PR; it clears the `declined` flag and records `fix.retry_requested`.
 
