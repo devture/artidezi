@@ -703,6 +703,8 @@ fn matches_filter(task: &Task, filter: &str) -> bool {
     }
 }
 
+/// A list's search form. The placeholder is short enough for phones; `label` names the search for
+/// assistive technology.
 fn search_form(path: &str, label: &str, query: &TaskQuery, projects: Option<Vec<&str>>) -> String {
     let mut out = format!(
         r#"<form class="list-search {}" method="get" action="{path}" role="search">"#,
@@ -730,7 +732,7 @@ fn search_form(path: &str, label: &str, query: &TaskQuery, projects: Option<Vec<
         }
         out.push_str("</select>");
     }
-    write!(out, r#"<label class="search">{}<input type="search" name="q" value="{}" placeholder="{label}" aria-label="{label}"></label><input type="hidden" name="filter" value="{}"><button class="button secondary" type="submit">Search</button></form><p id="search-error" class="form-error" role="alert" hidden>Search failed. Try again.</p>"#, icon("search"), e(&query.q), e(&query.filter)).unwrap();
+    write!(out, r#"<label class="search">{}<input type="search" name="q" value="{}" placeholder="Search" aria-label="{label}"></label><input type="hidden" name="filter" value="{}"><button class="button secondary" type="submit">Search</button></form><p id="search-error" class="form-error" role="alert" hidden>Search failed. Try again.</p>"#, icon("search"), e(&query.q), e(&query.filter)).unwrap();
     out
 }
 fn tasks_url(query: &TaskQuery, page: usize) -> String {
