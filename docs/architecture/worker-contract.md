@@ -41,7 +41,10 @@ before leasing work. Upgrade workers alongside the controller.
 The prompt template version is recorded separately in the job. It distinguishes globally enforced
 rules, trusted project-wide `agent_instructions`, repository context and untrusted task/previous-
 attempt text. For opted-in incoming-change handlers it also renders the frozen, structured CI result
-snapshot and selected, bounded failed-job excerpts as untrusted forge data. Project instructions are
+snapshot and selected, bounded failed-job excerpts as untrusted forge data. Since version 17, a job
+that offers improvements adds the level's fixed section, the project's trusted improvement
+instructions, the rules and format of `improvements.json`, and the frozen issue snapshot as
+untrusted forge data. Project instructions are
 frozen in the resolved policy and cannot
 expand structured repository access or effect permissions.
 Changing a prompt does not silently revise

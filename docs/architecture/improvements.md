@@ -8,8 +8,9 @@ SPDX-License-Identifier: Apache-2.0
 
 Status: in progress. Implemented: configuration, the job and findings contract, the findings
 transport and their processing into rows, the forge adapters' issue operations with their
-issue-write authority, and the issue snapshot frozen into assessment jobs (a failed listing records
-`improvement.not_offered`). Not yet: the prompt, opening issues, fix tasks and the UI.
+issue-write authority, the issue snapshot frozen into assessment jobs (a failed listing records
+`improvement.not_offered`), and the prompt (template version 17). Not yet: opening issues, fix tasks
+and the UI.
 
 ## Goal
 
