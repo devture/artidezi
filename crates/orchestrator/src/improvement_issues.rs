@@ -497,7 +497,7 @@ impl Pass<'_> {
     /// Whether current configuration still grants this row's issue writes: the project still
     /// grants them for the repository (which needs a publishing assessment), and the frozen forge,
     /// API base URL, bot login and remote are the current ones.
-    fn improvement_write_authority(
+    pub(crate) fn improvement_write_authority(
         &self,
         row: &ImprovementIssue,
     ) -> std::result::Result<(), String> {
@@ -905,7 +905,7 @@ impl Pass<'_> {
 
     /// The row's next try on the delivery-retry schedule after `error`, or `None` once the
     /// schedule is used. Waiting for a known forge backoff sent nothing, so it is not a failed try.
-    fn improvement_retry(
+    pub(crate) fn improvement_retry(
         &self,
         task: &Task,
         row: &ImprovementIssue,

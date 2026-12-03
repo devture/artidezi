@@ -22,8 +22,11 @@ use artidezi_store::new_id;
 
 use crate::improvement_issues::{Pass, finding_marker, stored_finding};
 use crate::improvements::standalone_marker;
-use crate::source_publish::{evidence_details, limited, plain_note};
+use crate::source_publish::{evidence_details, limited, markdown_prose, plain_note};
 use crate::{Orchestrator, OrchestratorError, Result};
+use artidezi_contract::common::CommitSha;
+use artidezi_contract::improvements::TEXT_MAX_BYTES;
+use artidezi_forge::{ExpectedProposal, MergeRequestState as RemoteState};
 
 /// Comments of the issue a fix task sees, the latest ones.
 const ISSUE_COMMENTS: usize = 20;
@@ -523,11 +526,13 @@ impl Orchestrator {
                 }
                 self.publish_proposal(task, attempt, job, record, result)
             }
-            Outcome::ApproveUntouched => self.needs_human(
-                task,
-                attempt,
-                "the fix answered that the issue no longer applies; closing it is not wired yet",
-            ),
+            Outcome::ApproveUntouched => {
+                self.require_fix_authority(task)?;
+                if self.retire_for_issue(task)? {
+                    return Ok(());
+                }
+                self.no_longer_applies(task, attempt, job, result)
+            }
             Outcome::NeedsHuman => self.hold_for_person(
                 task,
                 attempt,
@@ -594,6 +599,339 @@ impl Orchestrator {
         )?;
         self.db
             .set_task_state(&task.id, TaskState::Closed, "orchestrator")?;
+        Ok(())
+    }
+}
+
+/// Where a fix PR stands after ArtiDezi tried to close it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FixClose {
+    /// Closed now, or earlier under this task's plan or by someone else.
+    Closed,
+    Merged,
+    /// Not provably the task's own unchanged PR any more: left open for a person.
+    Conflict(String),
+}
+
+impl Orchestrator {
+    /// "No longer applies": closes the task's own open fix PR, queues the issue's close with the
+    /// agent's summary and the base it checked, and finishes the task. The reporting job comments
+    /// on and closes the issue, each with a plan and receipt.
+    fn no_longer_applies(
+        &mut self,
+        task: &Task,
+        attempt: &Attempt,
+        job: &artidezi_contract::Job,
+        result: &AgentResult,
+    ) -> Result<()> {
+        let fix = fix_of(task)?.ok_or_else(|| invalid("not a fix task"))?;
+        for mr in self.db.list_merge_requests(&task.id)? {
+            if mr.state != MergeRequestState::Open {
+                continue;
+            }
+            if let FixClose::Conflict(reason) = self.close_fix_pr(
+                task,
+                Some(&attempt.id),
+                &mr,
+                &format!("Closed because #{} no longer applies.", fix.issue_number),
+            )? {
+                return self.needs_human(task, attempt, &reason);
+            }
+        }
+        let base = job
+            .repositories
+            .iter()
+            .find(|repository| repository.id.as_str() == fix.repository_id)
+            .map(|repository| {
+                repository
+                    .base_commit
+                    .as_str()
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let comment = format!(
+            "ArtiDezi's fix found that this no longer applies as of `{base}`:\n\n{}",
+            markdown_prose(&result.summary, TEXT_MAX_BYTES)
+        );
+        self.request_issue_close(task, &fix, comment, "fix.no_longer_applies", false)?;
+        self.db
+            .set_task_state(&task.id, TaskState::Done, "orchestrator")?;
+        Ok(())
+    }
+
+    /// Queues the close of a fix's issue, with the comment before it; `fixed` marks the row fixed.
+    fn request_issue_close(
+        &mut self,
+        task: &Task,
+        fix: &ImprovementFix,
+        comment: String,
+        event: &str,
+        fixed: bool,
+    ) -> Result<()> {
+        self.db.change_fix_row(
+            &fix.finding_id,
+            Some(&task.id),
+            &FixRowChange {
+                fixed,
+                close_comment: Some(Some(comment)),
+                ..FixRowChange::event(event, serde_json::json!({"fix_task": task.id}))
+            },
+            Timestamp::now(),
+        )?;
+        Ok(())
+    }
+
+    /// Closes a fix task's PR with `comment` under the supersession close's ownership checks: the
+    /// bot's open PR from the task's `artidezi/` branch into the configured target at the recorded
+    /// head. A durable plan precedes the close, so a retry after a lost response only records it.
+    /// The PR's new state is recorded and its branch cleaned up.
+    pub(crate) fn close_fix_pr(
+        &mut self,
+        task: &Task,
+        attempt_id: Option<&str>,
+        mr: &PublishedMergeRequest,
+        comment: &str,
+    ) -> Result<FixClose> {
+        let policy: ResolvedProjectPolicy =
+            serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
+        let repo = policy
+            .repositories
+            .get(&mr.repository_id)
+            .ok_or_else(|| invalid("the fix PR's repository is not in its policy"))?
+            .clone();
+        let bot_login = self
+            .config
+            .forges
+            .get(&repo.forge)
+            .map(|forge| forge.bot_login.clone())
+            .ok_or_else(|| invalid("the forge is no longer configured"))?;
+        let info = self
+            .forge(&repo.forge)?
+            .get_merge_request(&repo.remote, mr.number)?;
+        let head = CommitSha(mr.head_commit.clone());
+        let expected = ExpectedProposal {
+            number: mr.number,
+            source_branch: &mr.source_branch,
+            target_branch: &repo.branch,
+            head: &head,
+        };
+        let ours = mr.forge == repo.forge
+            && mr.source_branch == format!("artidezi/{}", task.id)
+            && info.author_login == bot_login
+            && info.source_branch == mr.source_branch
+            && info.target_branch == repo.branch
+            && info.head_commit == head;
+        let outcome = match info.state {
+            RemoteState::Merged => FixClose::Merged,
+            RemoteState::Closed => FixClose::Closed,
+            RemoteState::Open if !ours => {
+                let reason = format!(
+                    "{} #{}: the fix PR changed since ArtiDezi published it; leaving it open",
+                    mr.repository_id, mr.number
+                );
+                self.db.record_event(
+                    Some(&task.id),
+                    attempt_id,
+                    "orchestrator",
+                    "fix.close_conflict",
+                    serde_json::json!({"repository": mr.repository_id, "number": mr.number, "head": mr.head_commit, "observed_head": info.head_commit, "reason": reason}),
+                )?;
+                return Ok(FixClose::Conflict(reason));
+            }
+            RemoteState::Open => {
+                self.require_repository_write_with_github(&repo, true)?;
+                self.db.record_event(
+                    Some(&task.id),
+                    attempt_id,
+                    "orchestrator",
+                    "fix.close_planned",
+                    serde_json::json!({"repository": mr.repository_id, "number": mr.number, "head": mr.head_commit}),
+                )?;
+                self.forge(&repo.forge)?
+                    .close_merge_request(&repo.remote, &expected, comment)?;
+                FixClose::Closed
+            }
+        };
+        self.record_fix_pr_state(task, attempt_id, &policy, mr, &outcome)?;
+        Ok(outcome)
+    }
+
+    /// Whether this task planned closing the PR at its recorded head.
+    fn fix_close_planned(&self, task: &Task, mr: &PublishedMergeRequest) -> Result<bool> {
+        Ok(self.db.list_events(&task.id)?.iter().any(|event| {
+            event.kind == "fix.close_planned"
+                && event.payload["repository"] == mr.repository_id.as_str()
+                && event.payload["number"] == mr.number
+        }))
+    }
+
+    /// Records a fix PR's observed terminal state, and for a merge or a close by ArtiDezi cleans
+    /// up its branch.
+    fn record_fix_pr_state(
+        &mut self,
+        task: &Task,
+        attempt_id: Option<&str>,
+        policy: &ResolvedProjectPolicy,
+        mr: &PublishedMergeRequest,
+        outcome: &FixClose,
+    ) -> Result<()> {
+        let state = match outcome {
+            FixClose::Merged => MergeRequestState::Merged,
+            FixClose::Closed => MergeRequestState::Closed,
+            FixClose::Conflict(_) => return Ok(()),
+        };
+        if mr.state == state {
+            return Ok(());
+        }
+        let mut mr = mr.clone();
+        mr.state = state;
+        mr.updated_at = Timestamp::now();
+        self.db.upsert_merge_request(&mr)?;
+        let ours = state == MergeRequestState::Merged || self.fix_close_planned(task, &mr)?;
+        self.db.record_event(
+            Some(&task.id),
+            attempt_id,
+            "orchestrator",
+            if state == MergeRequestState::Merged {
+                "merge_request.merged"
+            } else if ours {
+                "merge_request.closed"
+            } else {
+                "merge_request.closed_by_someone"
+            },
+            serde_json::json!({"repository": mr.repository_id, "number": mr.number, "url": mr.url, "head": mr.head_commit}),
+        )?;
+        if ours {
+            self.cleanup_proposal_branch(task, attempt_id, policy, &mr, Timestamp::now());
+        }
+        Ok(())
+    }
+
+    /// Reconciles a fix task awaiting review: a merged fix PR fixes the row, queues the issue's
+    /// close in case the forge did not close it, and finishes the task; one closed unmerged by
+    /// someone declines the fix and closes the task.
+    pub(crate) fn reconcile_fix_task(&mut self, task: &Task) -> Result<TaskState> {
+        let policy: ResolvedProjectPolicy =
+            serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
+        for mr in self.db.list_merge_requests(&task.id)? {
+            if mr.state != MergeRequestState::Open {
+                continue;
+            }
+            let repo = policy
+                .repositories
+                .get(&mr.repository_id)
+                .ok_or_else(|| invalid("the fix PR's repository is not in its policy"))?;
+            let info = self
+                .forge(&repo.forge)?
+                .get_merge_request(&repo.remote, mr.number)?;
+            match info.state {
+                RemoteState::Open => {}
+                RemoteState::Merged => {
+                    self.record_fix_pr_state(task, None, &policy, &mr, &FixClose::Merged)?;
+                    self.fix_merged(task, &mr)?;
+                    self.db
+                        .set_task_state(&task.id, TaskState::Done, "orchestrator")?;
+                    return Ok(TaskState::Done);
+                }
+                RemoteState::Closed => {
+                    let planned = self.fix_close_planned(task, &mr)?;
+                    self.record_fix_pr_state(task, None, &policy, &mr, &FixClose::Closed)?;
+                    if !planned {
+                        self.fix_declined(task, &mr)?;
+                    }
+                    self.db
+                        .set_task_state(&task.id, TaskState::Closed, "forge")?;
+                    return Ok(TaskState::Closed);
+                }
+            }
+        }
+        Ok(TaskState::AwaitingReview)
+    }
+
+    /// A merged fix PR: the row is fixed for good and its issue is closed unless it already is.
+    fn fix_merged(&mut self, task: &Task, mr: &PublishedMergeRequest) -> Result<()> {
+        let fix = fix_of(task)?.ok_or_else(|| invalid("not a fix task"))?;
+        self.request_issue_close(
+            task,
+            &fix,
+            format!("Fixed by {}.", mr.url),
+            "fix.merged",
+            true,
+        )
+    }
+
+    /// A fix PR someone closed unmerged: no new fix starts for the row until someone tries again.
+    fn fix_declined(&mut self, task: &Task, mr: &PublishedMergeRequest) -> Result<()> {
+        let fix = fix_of(task)?.ok_or_else(|| invalid("not a fix task"))?;
+        self.db.change_fix_row(
+            &fix.finding_id,
+            Some(&task.id),
+            &FixRowChange {
+                declined: Some(true),
+                ..FixRowChange::event(
+                    "fix.declined",
+                    serde_json::json!({"fix_task": task.id, "number": mr.number, "url": mr.url}),
+                )
+            },
+            Timestamp::now(),
+        )?;
+        Ok(())
+    }
+
+    /// Observes the open fix PRs of fix tasks that ended without them, such as a task a person
+    /// closed: they keep their slot until merged or closed, and their outcome still counts.
+    pub(crate) fn observe_retired_fix_prs(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let rows = match self.db.improvement_issues_with_fixes() {
+            Ok(rows) => rows,
+            Err(error) => return vec![format!("fix PRs: {error}")],
+        };
+        for row in rows {
+            let Some(task_id) = &row.fix_task_id else {
+                continue;
+            };
+            if let Err(error) = self.observe_retired_fix_pr(task_id) {
+                errors.push(format!("{task_id}: {error}"));
+            }
+        }
+        errors
+    }
+
+    fn observe_retired_fix_pr(&mut self, task_id: &str) -> Result<()> {
+        let task = self.db.get_task(task_id)?;
+        if !task.state.is_terminal() {
+            return Ok(());
+        }
+        let policy: ResolvedProjectPolicy =
+            serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
+        for mr in self.db.list_merge_requests(&task.id)? {
+            if mr.state != MergeRequestState::Open {
+                continue;
+            }
+            let repo = policy
+                .repositories
+                .get(&mr.repository_id)
+                .ok_or_else(|| invalid("the fix PR's repository is not in its policy"))?;
+            let info = self
+                .forge(&repo.forge)?
+                .get_merge_request(&repo.remote, mr.number)?;
+            match info.state {
+                RemoteState::Open => {}
+                RemoteState::Merged => {
+                    self.record_fix_pr_state(&task, None, &policy, &mr, &FixClose::Merged)?;
+                    self.fix_merged(&task, &mr)?;
+                }
+                RemoteState::Closed => {
+                    let planned = self.fix_close_planned(&task, &mr)?;
+                    self.record_fix_pr_state(&task, None, &policy, &mr, &FixClose::Closed)?;
+                    if !planned {
+                        self.fix_declined(&task, &mr)?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

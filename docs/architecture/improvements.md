@@ -14,8 +14,9 @@ issues and comments on covered ones
 ([`improvement_issues.rs`](../../crates/orchestrator/src/improvement_issues.rs)), and the
 settled-delivery gate ([`improvement_fixes.rs`](../../crates/orchestrator/src/improvement_fixes.rs)),
 admission of fix tasks in batches, their input and prompt (template version 18) and the
-publication of fix PRs ([`fix_tasks.rs`](../../crates/orchestrator/src/fix_tasks.rs)). Not yet:
-closing issues after a fix, reconciliation of issue state, conflicts, attention items and the UI.
+publication of fix PRs ([`fix_tasks.rs`](../../crates/orchestrator/src/fix_tasks.rs)), their
+outcomes, and closing issues after a fix. Not yet: reconciliation of issue state, conflicts,
+attention items and the UI.
 
 ## Goal
 
@@ -345,13 +346,21 @@ Outcomes:
   `allowed_paths`, protected CI paths and publication recovery apply as for any proposal. An
   observed merge of the fix PR marks the row `fixed`, which permanently ends fix scheduling for it,
   and the task is `done`. The forge usually closes the issue itself, but not always (GitHub ignores
-  closing keywords for PRs into a non-default branch). If the issue is still open at the next
-  reconciliation, the controller closes it with a comment naming the merged PR, as an authorized,
-  planned and receipted issue write; a failure gives **Fix needs attention**.
-- `approve_untouched` means "no longer applies": the controller closes the task's own open fix PR if
-  it has one (below), comments on the issue with the agent's summary and the base commit, closes the
-  issue, and the task is `done`. Each step has a plan and receipt, so an interrupted sequence
-  continues where it stopped.
+  closing keywords for PRs into a non-default branch). The merge is observed by the task's
+  reconciliation, or for a fix PR whose task a person closed by a read of the PR in maintenance;
+  either queues the issue's close on the row (`fix.merged`). The reporting step then reads the
+  issue: one the forge closed just ends the row; one still open gets a comment naming the merged PR
+  and is closed, as authorized, planned and receipted issue writes (`fix.issue_comment_planned`,
+  `fix.issue_commented`, `fix.issue_close_planned`, `improvement.issue_closed`). A lost comment is
+  found by its marker (`<!-- artidezi:improvement:<finding id>:close -->`); a lost close by reading
+  the issue. Forges do not say who closed an issue, so a closure after the plan counts as the
+  receipt. Temporary failures retry on the delivery-retry schedule; other failures, and used-up
+  retries, record `fix.issue_close_failed` (**Fix needs attention**).
+- `approve_untouched` means "no longer applies": after the issue reread, the controller closes the
+  task's own open fix PR if it has one (below, with `fix.close_planned` and its receipt), queues the
+  issue's close with a comment carrying the agent's summary and the base commit
+  (`fix.no_longer_applies`), and the task is `done`. The reporting step comments on and closes the
+  issue as above, so an interrupted sequence continues where it stopped.
 - `needs_human` and `failed` follow manual-task handling and give **Fix needs attention** items.
   Fix tasks have no automatic reevaluation.
 

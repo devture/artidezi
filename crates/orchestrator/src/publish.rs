@@ -182,7 +182,7 @@ impl Orchestrator {
         self.require_repository_write_with_github(resolved, false)
     }
 
-    fn require_repository_write_with_github(
+    pub(crate) fn require_repository_write_with_github(
         &self,
         resolved: &ResolvedRepository,
         allow_github: bool,
@@ -889,10 +889,12 @@ impl Orchestrator {
             return Ok(task.state);
         }
         let policy = policy_of(&task)?;
+        if task.kind == TaskKind::Improvement {
+            return self.reconcile_fix_task(&task);
+        }
         if task.kind == TaskKind::PullRequest && task.delivery_mode == DeliveryMode::MergeRequest {
             return self.reconcile_source_task(&task, &policy);
-        } else if task.kind != TaskKind::Improvement {
-            // Fix tasks only observe their PR: they neither merge nor tag.
+        } else {
             self.require_policy_writes(&policy)?;
         }
         if task.delivery_mode == DeliveryMode::Shadow {

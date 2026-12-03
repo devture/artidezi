@@ -523,6 +523,19 @@ impl ConnectionDb {
             .collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Open rows with a pending issue close whose retry time, if any, has come, oldest first.
+    pub fn issue_closes_due(&self, now: Timestamp, limit: u32) -> Result<Vec<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues
+             WHERE state = 'open' AND close_comment IS NOT NULL
+                 AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
+             ORDER BY updated_at, id LIMIT ?2"
+        ))?;
+        Ok(stmt
+            .query_map(params![ts(now), limit], issue_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Notes a reconciliation read on a row, without an event.
     pub fn observe_improvement_issue(
         &self,

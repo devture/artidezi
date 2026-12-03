@@ -439,3 +439,226 @@ fn a_closed_issue_stops_publication_of_its_fix() {
     );
     assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
 }
+
+/// The comments on an issue.
+pub(crate) fn issue_comments(w: &World, number: u64) -> Vec<String> {
+    w.forge
+        .list_issue_comments("org/role", number, None)
+        .unwrap()
+        .into_iter()
+        .map(|comment| comment.body)
+        .collect()
+}
+
+pub(crate) fn issue_open(w: &World, number: u64) -> bool {
+    w.forge.issue("org/role", number).unwrap().state == artidezi_forge::IssueState::Open
+}
+
+/// One finding in the role.
+pub(crate) const ONE_FINDING: &str = r#"{"schema_version": 1, "improvements": [
+ {"kind": "new", "repository": "role", "title": "Drop the ignored legacy option",
+  "what": "The option has no effect since 2.0.", "why": "It misleads readers.",
+  "where": [{"path": "defaults.yml", "anchor": "legacy_option", "line": 3}],
+  "suggested_fix": "Remove it."}]}"#;
+
+/// The fix of a single finding, published as a PR; with the row's issue number.
+pub(crate) fn published_fix(w: &mut World) -> (Task, Task, PublishedMergeRequest, u64) {
+    let task = landed(w, ONE_FINDING);
+    pass(&mut w.orchestrator, later(10));
+    let number = rows(w, &task)[0].issue_number.unwrap();
+    let script = fix_agent(w, "fix.sh");
+    let fix = work_fix(w, &script);
+    assert_eq!(fix.state, TaskState::AwaitingReview);
+    assert_eq!(Some(&fix.id), rows(w, &task)[0].fix_task_id.as_ref());
+    let mr = w.orchestrator.db.list_merge_requests(&fix.id).unwrap()[0].clone();
+    (task, fix, mr, number)
+}
+
+#[test]
+fn a_merged_fix_closes_its_issue_when_the_forge_did_not() {
+    let mut w = World::new();
+    let (task, fix, mr, number) = published_fix(&mut w);
+    merge_as_person(&w, "org/role", mr.number);
+    // The fake forge ignores closing keywords, as GitHub does for other target branches. The
+    // comment's response is lost once; the next pass finds it by its marker.
+    w.forge.lose_next_issue_response("org/role");
+    let report = pass(&mut w.orchestrator, later(20));
+    assert!(
+        report.errors.iter().any(|e| e.contains("issue close of")),
+        "{:?}",
+        report.errors
+    );
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::Done
+    );
+    let row = rows(&w, &task)[0].clone();
+    assert!(row.fixed);
+    assert_eq!(row.state, ImprovementIssueState::Open);
+    assert!(issue_open(&w, number));
+
+    let report = pass(&mut w.orchestrator, later(60));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let row = rows(&w, &task)[0].clone();
+    assert_eq!(row.state, ImprovementIssueState::Closed);
+    assert!(row.fixed && row.close_comment.is_none());
+    assert!(!issue_open(&w, number));
+    let comments = issue_comments(&w, number);
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert!(comments[0].starts_with(&format!("Fixed by {}.", mr.url)));
+    assert!(comments[0].ends_with(&format!(
+        "<!-- artidezi:improvement:{}:close -->",
+        row.finding_id
+    )));
+    for kind in [
+        "fix.merged",
+        "fix.issue_comment_planned",
+        "fix.issue_commented",
+        "fix.issue_close_planned",
+        "improvement.issue_closed",
+    ] {
+        assert_eq!(events_of(&w, &task, kind).len(), 1, "{kind}");
+    }
+    // The fixed row never gets another fix, and nothing is written again.
+    pass(&mut w.orchestrator, later(120));
+    assert_eq!(issue_comments(&w, number).len(), 1);
+    assert_eq!(
+        rows(&w, &task)[0].fix_task_id.as_deref(),
+        Some(fix.id.as_str())
+    );
+}
+
+#[test]
+fn a_lost_issue_close_is_completed_by_reading_the_issue() {
+    let mut w = World::new();
+    let (task, _, mr, number) = published_fix(&mut w);
+    merge_as_person(&w, "org/role", mr.number);
+    // The comment goes through; the close's response is lost.
+    w.forge.lose_next_close_issue_response("org/role");
+    pass(&mut w.orchestrator, later(20));
+    assert!(rows(&w, &task)[0].close_comment.is_some());
+    assert!(!issue_open(&w, number));
+    let report = pass(&mut w.orchestrator, later(60));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!issue_open(&w, number));
+    assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
+}
+
+#[test]
+fn a_fix_that_no_longer_applies_closes_the_issue_with_its_summary() {
+    let mut w = World::new();
+    let task = landed(&mut w, FIX_FINDINGS);
+    pass(&mut w.orchestrator, later(10));
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    let fix = {
+        let script = unchanged_agent(&w, "approve_untouched");
+        work_fix(&mut w, &script)
+    };
+    assert_eq!(fix.state, TaskState::Done);
+    assert!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&fix.id)
+            .unwrap()
+            .is_empty()
+    );
+    let report = pass(&mut w.orchestrator, later(20));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let row = rows(&w, &task)[0].clone();
+    assert_eq!(row.state, ImprovementIssueState::Closed);
+    assert!(!row.fixed);
+    assert!(!issue_open(&w, number));
+    let comments = issue_comments(&w, number);
+    assert!(
+        comments[0].starts_with("ArtiDezi's fix found that this no longer applies as of `"),
+        "{comments:?}"
+    );
+    assert!(comments[0].contains("The option is already gone."));
+}
+
+#[test]
+fn a_revision_that_no_longer_applies_closes_its_own_pr() {
+    let mut w = World::new();
+    let (task, fix, mr, number) = published_fix(&mut w);
+    w.orchestrator
+        .request_revision(&fix.id, "Check again", "operator")
+        .unwrap();
+    // The close's response is lost: delivery is retried and only records it.
+    w.forge.lose_next_close_response("org/role");
+    let revised = {
+        let script = unchanged_agent(&w, "approve_untouched");
+        work_fix(&mut w, &script)
+    };
+    assert_eq!(revised.state, TaskState::WaitingToRetry);
+    assert_eq!(
+        w.forge
+            .get_merge_request("org/role", mr.number)
+            .unwrap()
+            .state,
+        RemoteState::Closed
+    );
+    let report = pass(&mut w.orchestrator, later(60));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::Done
+    );
+    assert_eq!(
+        w.forge.close_comments("org/role", mr.number),
+        vec![format!("Closed because #{number} no longer applies.")]
+    );
+    assert_eq!(
+        w.orchestrator.db.list_merge_requests(&fix.id).unwrap()[0].state,
+        MergeRequestState::Closed
+    );
+    assert_eq!(events_of(&w, &fix, "fix.close_planned").len(), 1);
+    // Not declined: ArtiDezi closed it.
+    pass(&mut w.orchestrator, later(120));
+    let row = rows(&w, &task)[0].clone();
+    assert!(!row.declined);
+    assert_eq!(row.state, ImprovementIssueState::Closed);
+}
+
+#[test]
+fn a_fix_pr_closed_unmerged_declines_the_fix() {
+    let mut w = World::new();
+    let (task, fix, mr, number) = published_fix(&mut w);
+    w.forge.close_as_person("org/role", mr.number);
+    let report = pass(&mut w.orchestrator, later(20));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::Closed
+    );
+    let row = rows(&w, &task)[0].clone();
+    assert!(row.declined);
+    assert_eq!(row.state, ImprovementIssueState::Open);
+    assert!(issue_open(&w, number));
+    // No new fix starts for it, and its slot is free.
+    pass(&mut w.orchestrator, later(30));
+    assert_eq!(
+        rows(&w, &task)[0].fix_task_id.as_deref(),
+        Some(fix.id.as_str())
+    );
+    assert_eq!(events_of(&w, &task, "fix.declined").len(), 1);
+}
+
+#[test]
+fn the_pr_of_a_fix_task_a_person_closed_still_counts_when_merged() {
+    let mut w = World::new();
+    let (task, fix, mr, number) = published_fix(&mut w);
+    w.orchestrator.close_task(&fix.id, "operator").unwrap();
+    pass(&mut w.orchestrator, later(20));
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
+    merge_as_person(&w, "org/role", mr.number);
+    pass(&mut w.orchestrator, later(30));
+    let row = rows(&w, &task)[0].clone();
+    assert!(row.fixed);
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::Closed
+    );
+    pass(&mut w.orchestrator, later(40));
+    assert!(!issue_open(&w, number));
+    assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
+}

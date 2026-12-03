@@ -35,6 +35,10 @@ struct State {
     checks: BTreeMap<(String, String), ChecksState>,
     fail_next_create: BTreeSet<String>,
     lose_next_create_response: BTreeSet<String>,
+    /// Closes the next proposal, then answers as if the connection dropped.
+    lose_next_close_response: BTreeSet<String>,
+    /// Comments posted when closing proposals, by (remote, number).
+    close_comments: Vec<(String, u64, String)>,
     fail_next_branch_head: BTreeSet<String>,
     reviews: BTreeMap<(String, u64), Vec<MergeRequestReview>>,
     /// Issues and pull requests that attention observation lists, keyed by (remote, number).
@@ -65,6 +69,7 @@ struct State {
     inaccessible_issues: BTreeSet<(String, u64)>,
     fail_next_issue_write: BTreeSet<String>,
     lose_next_issue_response: BTreeSet<String>,
+    lose_next_close_issue_response: BTreeSet<String>,
     /// Rate limits the next issue request until then, as GitHub does on its issue lane.
     rate_limit_next_issue_request: Option<Timestamp>,
     issue_backoff: Option<Timestamp>,
@@ -337,6 +342,37 @@ impl FakeForge {
             .insert(remote.to_owned());
     }
 
+    /// Makes the next proposal close succeed but lose its response.
+    pub fn lose_next_close_response(&self, remote: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .lose_next_close_response
+            .insert(remote.to_owned());
+    }
+
+    /// The comments ArtiDezi posted when closing this proposal.
+    pub fn close_comments(&self, remote: &str, number: u64) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .close_comments
+            .iter()
+            .filter(|(r, n, _)| r == remote && *n == number)
+            .map(|(_, _, comment)| comment.clone())
+            .collect()
+    }
+
+    /// Moves a merge request's head, as someone pushing to its branch would.
+    pub fn push_to_merge_request(&self, remote: &str, number: u64, head: &CommitSha) {
+        let mut state = self.state.lock().unwrap();
+        let stored = state
+            .merge_requests
+            .get_mut(&(remote.to_owned(), number))
+            .expect("merge request");
+        stored.info.head_commit = head.clone();
+    }
+
     /// Closes a merge request without merging it, as a person can.
     pub fn close_as_person(&self, remote: &str, number: u64) {
         let mut state = self.state.lock().unwrap();
@@ -403,6 +439,15 @@ impl FakeForge {
             .lock()
             .unwrap()
             .lose_next_issue_response
+            .insert(remote.to_owned());
+    }
+
+    /// Closes the next issue, then loses the response.
+    pub fn lose_next_close_issue_response(&self, remote: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .lose_next_close_issue_response
             .insert(remote.to_owned());
     }
 
@@ -789,6 +834,11 @@ impl ForgeAdapter for FakeForge {
         stored.state = IssueState::Closed { at: now };
         stored.updated_at = stored.updated_at.max(now);
         let closed = stored.clone();
+        if state.lose_next_close_issue_response.remove(remote) {
+            return Err(ForgeError::Temporary(
+                "simulated lost issue close response".into(),
+            ));
+        }
         Self::issue_response(&mut state, remote, closed)
     }
     fn git_push_workflow_credentials(&self, remote: &str) -> Result<Option<HttpsCredentials>> {
@@ -913,6 +963,34 @@ impl ForgeAdapter for FakeForge {
             return Err(ForgeError::Temporary("simulated lost response".into()));
         }
         Ok(created)
+    }
+
+    fn close_merge_request(
+        &self,
+        remote: &str,
+        expected: &ExpectedProposal<'_>,
+        comment: &str,
+    ) -> Result<()> {
+        let current = self.get_merge_request(remote, expected.number)?;
+        if !expected.matches(&current, BOT_LOGIN) {
+            return Err(ForgeError::Other(
+                "proposal is foreign, closed or changed; refusing to close it".into(),
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        state
+            .close_comments
+            .push((remote.to_owned(), expected.number, comment.to_owned()));
+        if let Some(stored) = state
+            .merge_requests
+            .get_mut(&(remote.to_owned(), expected.number))
+        {
+            stored.info.state = MergeRequestState::Closed;
+        }
+        if state.lose_next_close_response.remove(remote) {
+            return Err(ForgeError::Temporary("simulated lost response".into()));
+        }
+        Ok(())
     }
 
     fn update_merge_request(

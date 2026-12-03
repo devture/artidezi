@@ -1442,8 +1442,8 @@ impl Orchestrator {
             ));
         }
         let task = self.db.get_task(task_id)?;
-        let held_manual =
-            task.kind == TaskKind::Manual && task.delivery_mode == DeliveryMode::MergeRequest;
+        let held_manual = matches!(task.kind, TaskKind::Manual | TaskKind::Improvement)
+            && task.delivery_mode == DeliveryMode::MergeRequest;
         if task.state != TaskState::NeedsHuman || (source_of(&task)?.is_none() && !held_manual) {
             return Err(invalid(
                 "only a held source assessment or manual merge request can authorize publication",

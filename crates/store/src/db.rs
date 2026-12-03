@@ -208,6 +208,10 @@ impl Db {
         self.connection().retry_fix(finding_id, actor, now)
     }
 
+    pub fn issue_closes_due(&self, now: Timestamp, limit: u32) -> Result<Vec<ImprovementIssue>> {
+        self.connection().issue_closes_due(now, limit)
+    }
+
     pub fn open_improvement_issues(&self) -> Result<Vec<ImprovementIssue>> {
         self.connection().open_improvement_issues()
     }

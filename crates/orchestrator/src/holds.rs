@@ -135,8 +135,9 @@ impl Orchestrator {
             }
             None => None,
         };
-        let task_hold =
-            (task.kind == TaskKind::Manual && state == TaskState::WaitingToRetry).then_some(hold);
+        let task_hold = (matches!(task.kind, TaskKind::Manual | TaskKind::Improvement)
+            && state == TaskState::WaitingToRetry)
+            .then_some(hold);
         self.db.hold_task(
             TaskHold {
                 task_id: &task.id,

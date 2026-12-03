@@ -8,7 +8,8 @@
 //!
 //! Once per discovery interval of each project, the pass decides for the assessments whose fix
 //! rows wait whether the assessed change's delivery has settled (read-only, since terminal tasks
-//! are not reconciled anywhere else).
+//! are not reconciled anywhere else). On every pass it closes the issues whose fix merged or no
+//! longer applies, each comment and close with a plan and a receipt.
 //!
 //! [`ImprovementReporter`]: crate::ImprovementReporter
 
@@ -19,8 +20,20 @@ use artidezi_contract::time::{SignedDuration, Timestamp};
 use artidezi_forge::MergeRequestState as RemoteState;
 use artidezi_store::model::*;
 
-use crate::improvement_issues::{OUT_OF_TIME, Pass};
+use crate::fix_tasks::{IssueStanding, standing};
+use crate::improvement_issues::{OUT_OF_TIME, Pass, finding_marker};
+use crate::improvements::standalone_marker;
 use crate::{OrchestratorError, Result};
+
+/// Issue closes per pass at most; each takes several requests.
+const CLOSES_PER_PASS: u32 = 8;
+const COMMENT_PLANNED: &str = "fix.issue_comment_planned";
+const CLOSE_PLANNED: &str = "fix.issue_close_planned";
+
+/// The marker of the comment ArtiDezi posts before closing a row's issue.
+fn close_marker(finding_id: &str) -> String {
+    finding_marker(&format!("{finding_id}:close"))
+}
 
 /// How often a project's rows are checked when its discovery names no interval.
 const DEFAULT_CHECK_SECONDS: u32 = 300;
@@ -40,6 +53,7 @@ impl Pass<'_> {
     /// The fix checks of every project whose discovery interval has passed since its last check.
     /// A project whose checks were cut short by the deadline is checked again by the next pass.
     pub(crate) fn check_fixes(&self, now: Timestamp, errors: &mut Vec<String>) -> Result<()> {
+        self.close_issues(now, errors)?;
         let db = &self.state.db;
         let mut projects: BTreeSet<String> = BTreeSet::new();
         for task_id in db.unsettled_fix_tasks()? {
@@ -209,5 +223,220 @@ impl Pass<'_> {
                 })).collect::<Vec<_>>(),
             }),
         ))
+    }
+}
+
+impl Pass<'_> {
+    /// Closes issues whose fix merged or no longer applies: a fresh read first (an issue that is
+    /// already closed, unlabelled or gone just ends the row), then the comment and the close, each
+    /// planned before and receipted after. A retry finds a lost comment by its marker and a lost
+    /// close by reading the issue.
+    fn close_issues(&self, now: Timestamp, errors: &mut Vec<String>) -> Result<()> {
+        let db = &self.state.db;
+        for row in db.issue_closes_due(now, CLOSES_PER_PASS)? {
+            if self.deadline.passed() {
+                errors.push(OUT_OF_TIME.into());
+                return Ok(());
+            }
+            // Maintenance may have changed the row since it was listed.
+            let Some(row) = db
+                .get_improvement_issue(&row.finding_id)?
+                .filter(|row| row.state == ImprovementIssueState::Open)
+                .filter(|row| row.close_comment.is_some())
+            else {
+                continue;
+            };
+            match self.close_issue(&row) {
+                Ok(()) => {}
+                Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                Err(error) if self.deadline.passed() => {
+                    errors.push(format!("issue close of {}: {error}", row.finding_id));
+                    errors.push(OUT_OF_TIME.into());
+                    return Ok(());
+                }
+                Err(error) => {
+                    errors.push(format!("issue close of {}: {error}", row.finding_id));
+                    self.issue_close_failed(&row, &error, now)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn close_issue(&self, row: &ImprovementIssue) -> Result<()> {
+        let db = &self.state.db;
+        let now = Timestamp::now();
+        let number = row
+            .issue_number
+            .ok_or_else(|| invalid("the row has no issue"))?;
+        if let Err(reason) = self.improvement_write_authority(row) {
+            db.change_fix_row(
+                &row.finding_id,
+                None,
+                &FixRowChange {
+                    close_comment: Some(None),
+                    observation: Some(reason.clone()),
+                    ..FixRowChange::event(
+                        "improvement.write_refused",
+                        serde_json::json!({"repository": row.repository_id, "reason": reason}),
+                    )
+                },
+                now,
+            )?;
+            return Ok(());
+        }
+        let label = self.state.config.projects[&row.project]
+            .improvements
+            .as_ref()
+            .map(|improvements| improvements.label.clone())
+            .ok_or_else(|| invalid("the project no longer has improvements"))?;
+        let bot_login = row.forge_bot_login.clone().unwrap_or_default();
+        let client = self.client(&row.forge)?;
+        let lookup = client.get_issue(&row.remote, number)?;
+        match standing(row, lookup, &label, &bot_login)? {
+            IssueStanding::Current => {}
+            // Already closed, also by a close whose response was lost: that is the receipt.
+            IssueStanding::Ended(change) => {
+                db.change_improvement_issue(
+                    &row.finding_id,
+                    ImprovementIssueState::Open,
+                    &change,
+                    now,
+                )?;
+                return Ok(());
+            }
+            IssueStanding::Foreign(reason) => {
+                db.change_fix_row(
+                    &row.finding_id,
+                    None,
+                    &FixRowChange {
+                        close_comment: Some(None),
+                        observation: Some(reason.clone()),
+                        ..FixRowChange::event(
+                            "fix.issue_close_refused",
+                            serde_json::json!({"issue": number, "reason": reason}),
+                        )
+                    },
+                    now,
+                )?;
+                return Ok(());
+            }
+        }
+        let marker = close_marker(&row.finding_id);
+        let events = db.list_events(&row.task_id)?;
+        let plan = |kind: &str| {
+            events
+                .iter()
+                .find(|event| {
+                    event.kind == kind && event.payload["finding_id"] == row.finding_id.as_str()
+                })
+                .cloned()
+        };
+        let commented = events.iter().any(|event| {
+            event.kind == "fix.issue_commented"
+                && event.payload["finding_id"] == row.finding_id.as_str()
+        });
+        if !commented {
+            let body = format!(
+                "{}\n\n{marker}",
+                row.close_comment.as_deref().unwrap_or_default()
+            );
+            let mut posted = None;
+            if let Some(plan) = plan(COMMENT_PLANNED) {
+                posted = client
+                    .list_issue_comments(&row.remote, number, Some(plan.at))?
+                    .into_iter()
+                    .find(|comment| {
+                        standalone_marker(&comment.body) == Some(marker.as_str())
+                            && comment.author.login.eq_ignore_ascii_case(&bot_login)
+                    });
+            } else {
+                db.record_event(
+                    Some(&row.task_id),
+                    Some(&row.attempt_id),
+                    "orchestrator",
+                    COMMENT_PLANNED,
+                    serde_json::json!({"finding_id": row.finding_id, "issue": number, "body_sha256": crate::source_publish::digest(&body)}),
+                )?;
+            }
+            let comment = match posted {
+                Some(comment) => comment,
+                None => client.comment_on_issue(&row.remote, number, &body)?,
+            };
+            db.record_event(
+                Some(&row.task_id),
+                Some(&row.attempt_id),
+                "orchestrator",
+                "fix.issue_commented",
+                serde_json::json!({"finding_id": row.finding_id, "issue": number, "comment_id": comment.id, "url": comment.url}),
+            )?;
+        }
+        if plan(CLOSE_PLANNED).is_none() {
+            db.record_event(
+                Some(&row.task_id),
+                Some(&row.attempt_id),
+                "orchestrator",
+                CLOSE_PLANNED,
+                serde_json::json!({"finding_id": row.finding_id, "issue": number}),
+            )?;
+        }
+        let closed = client.close_issue(&row.remote, number)?;
+        let at = match closed.state {
+            artidezi_forge::IssueState::Closed { at } => at,
+            artidezi_forge::IssueState::Open => {
+                return Err(invalid(format!(
+                    "the forge did not confirm closing #{number}"
+                )));
+            }
+        };
+        db.change_improvement_issue(
+            &row.finding_id,
+            ImprovementIssueState::Open,
+            &ImprovementIssueChange {
+                state: ImprovementIssueState::Closed,
+                issue: None,
+                retry_count: Some(0),
+                next_attempt_at: None,
+                event: "improvement.issue_closed".into(),
+                payload: serde_json::json!({"issue": number, "closed_at": at, "by": "artidezi"}),
+            },
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// A failed issue close retries temporary failures on the delivery-retry schedule; anything
+    /// else, or a used-up schedule, drops the close for a person.
+    fn issue_close_failed(
+        &self,
+        row: &ImprovementIssue,
+        error: &OrchestratorError,
+        now: Timestamp,
+    ) -> Result<()> {
+        let db = &self.state.db;
+        let task = db.get_task(&row.task_id)?;
+        if error.is_temporary()
+            && let Some(mut retry) =
+                self.improvement_retry(&task, row, error.to_string(), error, now)
+        {
+            retry.state = ImprovementIssueState::Open;
+            db.change_improvement_issue(&row.finding_id, ImprovementIssueState::Open, &retry, now)?;
+            return Ok(());
+        }
+        let reason = format!("closing the issue failed: {error}");
+        db.change_fix_row(
+            &row.finding_id,
+            None,
+            &FixRowChange {
+                close_comment: Some(None),
+                observation: Some(reason.clone()),
+                ..FixRowChange::event(
+                    "fix.issue_close_failed",
+                    serde_json::json!({"issue": row.issue_number, "reason": reason}),
+                )
+            },
+            now,
+        )?;
+        Ok(())
     }
 }
