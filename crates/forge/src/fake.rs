@@ -444,6 +444,15 @@ impl FakeForge {
             .insert((remote.to_owned(), number));
     }
 
+    /// Lets the forge answer reads of an issue [`Self::deny_issue_reads`] refused again.
+    pub fn allow_issue_reads(&self, remote: &str, number: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .inaccessible_issues
+            .remove(&(remote.to_owned(), number));
+    }
+
     /// Fails the next issue write to `remote` with a temporary error before it is applied.
     pub fn fail_next_issue_write(&self, remote: &str) {
         self.state

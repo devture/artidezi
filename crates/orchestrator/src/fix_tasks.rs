@@ -259,6 +259,13 @@ pub(crate) const AWAITING_CONFIRMATION: &str =
 /// once a confirmation exists.
 const CONFIRMATION_POLL: SignedDuration = SignedDuration::from_secs(30);
 
+/// How long the reporter's reads of a fix's issue may keep failing while its accepted result
+/// waits for a confirmation before the task is handed to a person.
+pub(crate) const FIX_CONFIRMATION_ESCALATION: SignedDuration = SignedDuration::from_hours(3);
+
+/// The event recorded when a fix's confirmation is handed to a person.
+const CONFIRMATION_ESCALATED: &str = "fix.confirmation_escalated";
+
 /// The reason a row's ended state gives for retiring its fix task.
 fn ended_reason(state: ImprovementIssueState) -> String {
     issue_ended(state, serde_json::Value::Null).event
@@ -613,6 +620,72 @@ impl Orchestrator {
         Ok(self
             .fresh_fix_confirmation(&row, &task.id, &attempt.id, now)?
             .is_some())
+    }
+
+    /// Why a fix task waiting for its issue's confirmation needs a person, if it does: the
+    /// reporter's reads of the issue for this task have kept failing for
+    /// [`FIX_CONFIRMATION_ESCALATION`], counted from the later of the first failure in the run and
+    /// the task's last escalation, so that a person who resumed it gives it another full interval.
+    pub(crate) fn fix_confirmation_overdue(
+        &self,
+        task: &Task,
+        now: Timestamp,
+    ) -> Result<Option<String>> {
+        let Some(row) = self.db.fix_row_of(&task.id)? else {
+            return Ok(None);
+        };
+        if row.state != ImprovementIssueState::Open {
+            return Ok(None);
+        }
+        let Some(attempt) = self
+            .db
+            .fix_confirmation_attempt(&row.finding_id)?
+            .filter(|attempt| attempt.task_id == task.id)
+        else {
+            return Ok(None);
+        };
+        let Some(since) = attempt.failing_since else {
+            return Ok(None);
+        };
+        let escalated = self
+            .db
+            .list_events(&task.id)?
+            .into_iter()
+            .filter(|event| event.kind == CONFIRMATION_ESCALATED)
+            .map(|event| event.at)
+            .max();
+        let start = escalated.map_or(since, |escalated| escalated.max(since));
+        if start > now || now.duration_since(start) < FIX_CONFIRMATION_ESCALATION {
+            return Ok(None);
+        }
+        let number = row.issue_number.unwrap_or_default();
+        Ok(Some(format!(
+            "the improvement reporting job could not read issue #{number} to confirm the fix \
+             since {since} ({} failed reads; last: {})",
+            attempt.failures,
+            attempt.error.as_deref().unwrap_or("unknown error"),
+        )))
+    }
+
+    /// Hands a fix task whose issue's confirmation kept failing to a person, with why.
+    pub(crate) fn escalate_fix_confirmation(&mut self, task: &Task, reason: &str) -> Result<()> {
+        let attempt = self
+            .db
+            .latest_attempt(&task.id)?
+            .ok_or_else(|| invalid("missing attempt"))?;
+        let row = self.db.fix_row_of(&task.id)?;
+        self.db.record_event(
+            Some(&task.id),
+            Some(&attempt.id),
+            "orchestrator",
+            CONFIRMATION_ESCALATED,
+            serde_json::json!({
+                "finding_id": row.as_ref().map(|row| &row.finding_id),
+                "issue": row.as_ref().and_then(|row| row.issue_number),
+                "reason": reason,
+            }),
+        )?;
+        self.needs_human(task, &attempt, reason)
     }
 
     /// Applies a fix task's accepted outcome. Effects on the issue's behalf need the reporter's

@@ -428,16 +428,52 @@ impl ConnectionDb {
         confirmation: &FixConfirmation,
         read_at: Timestamp,
     ) -> Result<bool> {
+        let attempt = FixConfirmationAttempt::succeeded(&confirmation.task_id, read_at);
         Ok(self.conn.execute(
-            "UPDATE improvement_issues SET fix_confirmation = ?3, fix_confirmed_at = ?4
+            "UPDATE improvement_issues
+             SET fix_confirmation = ?3, fix_confirmed_at = ?4, fix_confirmation_attempt = ?5
              WHERE finding_id = ?1 AND kind = 'fix' AND state = 'open' AND fix_task_id = ?2",
             params![
                 finding_id,
                 confirmation.task_id,
                 serde_json::to_string(confirmation)?,
-                ts(read_at)
+                ts(read_at),
+                serde_json::to_string(&attempt)?,
             ],
         )? == 1)
+    }
+
+    /// Stores the reporter's failed attempt to confirm a fix row's issue, unless the row is no
+    /// longer open or has another fix task now. Returns whether it stored it.
+    pub fn record_fix_confirmation_failure(
+        &self,
+        finding_id: &str,
+        attempt: &FixConfirmationAttempt,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE improvement_issues SET fix_confirmation_attempt = ?3
+             WHERE finding_id = ?1 AND kind = 'fix' AND state = 'open' AND fix_task_id = ?2",
+            params![finding_id, attempt.task_id, serde_json::to_string(attempt)?],
+        )? == 1)
+    }
+
+    /// The reporter's last attempt to confirm a fix row's issue, for whichever fix task it names.
+    pub fn fix_confirmation_attempt(
+        &self,
+        finding_id: &str,
+    ) -> Result<Option<FixConfirmationAttempt>> {
+        let attempt: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT fix_confirmation_attempt FROM improvement_issues WHERE finding_id = ?1",
+                [finding_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        attempt
+            .flatten()
+            .map(|attempt| Ok(serde_json::from_str(&attempt)?))
+            .transpose()
     }
 
     /// The reporter's last confirmation of a fix row's issue, with the time its read started.

@@ -412,11 +412,20 @@ this, since it acts inside the controller operation, where a slow issue forge wo
 results and verdicts waiting. The [reporting job](#reporting-is-its-own-delivery) confirms the
 issues of fix tasks about to act instead, under its lane, deadline and pause rules, at most 8 per
 pass: first tasks whose accepted result waits for a confirmation, then tasks whose attempt is still
-running, so that their result usually finds one, again once a confirmation is five minutes old. It
+running, so that their result usually finds one, again once a confirmation is five minutes old.
+Within each group the least recently attempted issue goes first. It
 stores the confirmation on the row with the fix task and attempt it was read for and the time
 (`fix_confirmation`); an issue that ended ends the row as reconciliation does, and one that is no
 longer ArtiDezi's is stored as such; for a forge that is now another instance nothing is read or
-stored, and the result keeps waiting. The effect goes ahead
+stored, and the result keeps waiting. Every attempt is recorded on the row with its fix task and
+time (`fix_confirmation_attempt`); a failed read also records the error, since when reads have
+failed in a row and how many, and backs off (one minute, doubled per further failure, at most 30),
+so issues whose reads keep failing, such as ones the forge no longer lets the bot read, never
+occupy every pass and hold up other fixes, in this project or another. A successful read ends the
+run of failures. When reads have failed for three hours while the accepted result waits,
+maintenance hands the task to a person (`fix.confirmation_escalated` with the reason, then
+`needs_human`; **Fix needs attention**); a person who retries its publication gives it another three
+hours. The effect goes ahead
 only on a confirmation for the same task and attempt that is at most ten minutes old; a row that
 ended or an issue that is no longer ArtiDezi's retires the task as below. Without one, the accepted
 result waits (`fix.confirmation_awaited`, `waiting_to_retry` under a delivery hold that uses none of
@@ -581,7 +590,9 @@ flag, current fix task, last observation and its result. Migration
 `0029_improvement_issue_snapshot_identity.sql` adds the instance each was taken from. Migration
 `0028_improvement_fix_contexts.sql` adds the reporting job's read of a waiting fix row's issue to
 its row (`fix_context`, `fix_context_read_at`). Migration `0030_improvement_fix_confirmations.sql` adds its
-confirmation of a fix task's issue (`fix_confirmation`, `fix_confirmed_at`). Events remain the
+confirmation of a fix task's issue (`fix_confirmation`, `fix_confirmed_at`), and
+`0031_improvement_fix_confirmation_attempts.sql` its last attempt at one, with the run of failed
+reads (`fix_confirmation_attempt`). Events remain the
 audit trail; the table is the index the reporting step, scheduler, page and attention projection
 read. Every state change and its event are written in one transaction.
 

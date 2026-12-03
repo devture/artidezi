@@ -1540,3 +1540,211 @@ fn a_slow_issue_forge_never_holds_up_an_arriving_verdict() {
         TaskState::AwaitingReview
     );
 }
+
+/// Findings in the role, one per title.
+fn findings(count: usize) -> String {
+    let improvements: Vec<_> = (0..count)
+        .map(|i| {
+            serde_json::json!({
+                "kind": "new", "repository": "role", "title": format!("Clean up leftover {i}"),
+                "what": format!("Leftover {i} has no effect."), "why": "It misleads readers.",
+                "where": [{"path": "defaults.yml", "anchor": format!("leftover_{i}")}],
+                "suggested_fix": "Remove it.",
+            })
+        })
+        .collect();
+    serde_json::json!({"schema_version": 1, "improvements": improvements}).to_string()
+}
+
+/// Runs a reporter's confirmation pass at `at`, and returns its problems.
+fn confirm_with_errors(w: &World, at: Timestamp) -> Vec<String> {
+    w.orchestrator
+        .improvement_reporter()
+        .confirm_fix_issues_at(at)
+        .unwrap()
+        .unwrap()
+}
+
+/// Whether the reporter confirmed the row's issue for its fix task's latest attempt around `at`
+/// (stored times keep microseconds), not by an earlier pass or one ahead of it.
+fn confirmed(w: &World, row: &ImprovementIssue, at: Timestamp) -> bool {
+    let row = w
+        .orchestrator
+        .db
+        .get_improvement_issue(&row.finding_id)
+        .unwrap()
+        .unwrap();
+    let task = row.fix_task_id.unwrap();
+    let attempt = w.orchestrator.db.latest_attempt(&task).unwrap().unwrap();
+    w.orchestrator
+        .db
+        .fix_confirmation(&row.finding_id)
+        .unwrap()
+        .is_some_and(|(confirmation, read_at)| {
+            confirmation.task_id == task
+                && confirmation.attempt_id == attempt.id
+                && read_at >= at - SignedDuration::from_secs(1)
+                && read_at <= at + SignedDuration::from_mins(1)
+        })
+}
+
+#[test]
+fn issues_whose_confirmation_keeps_failing_never_crowd_out_the_others() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let improvements = w
+        .orchestrator
+        .config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .improvements
+        .as_mut()
+        .unwrap();
+    improvements.max_issues_per_review = 10;
+    improvements.max_open_fix_prs = 10;
+    let task = assess(&mut w);
+    let script = agent(&w, "approve_untouched", Some(&findings(10)));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    pass(&mut w.orchestrator, Timestamp::now());
+    let source = source_pull(&w, &task);
+    merge_as_person(&w, "org/role", source.number);
+    // Admitted, and the running fixes' issues confirmed, by passes more than half an hour ahead:
+    // the confirmations are too far ahead to count for a result arriving now.
+    for minute in 40..47 {
+        pass(&mut w.orchestrator, later(minute));
+    }
+    let tasks = fix_tasks(&w, &task);
+    assert_eq!(tasks.len(), 10);
+    assert!(tasks.iter().all(Option::is_some), "{tasks:?}");
+    // One fix's accepted result waits for its issue's confirmation.
+    let script = fix_agent(&w, "fix.sh");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let rows = rows(&w, &task);
+    let state = |row: &ImprovementIssue| {
+        w.orchestrator
+            .db
+            .get_task(row.fix_task_id.as_ref().unwrap())
+            .unwrap()
+            .state
+    };
+    let (waiting, running): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .partition(|row| state(row) == TaskState::WaitingToRetry);
+    assert_eq!(waiting.len(), 1);
+    // Eight of the others' issues can no longer be read; the last running one, after them in
+    // row order, is healthy.
+    let (failing, healthy) = running.split_at(8);
+    for row in failing {
+        w.forge
+            .deny_issue_reads("org/role", row.issue_number.unwrap());
+    }
+    let now = Timestamp::now();
+    // The waiting result goes first, then the least recently attempted.
+    let errors = confirm_with_errors(&w, now);
+    assert_eq!(errors.len(), 7, "{errors:?}");
+    assert!(confirmed(&w, waiting[0], now));
+    assert!(!confirmed(&w, healthy[0], now));
+    // Failed reads back off, so the next pass reaches the issues not tried yet.
+    let errors = confirm_with_errors(&w, now + SignedDuration::from_secs(1));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(confirmed(&w, healthy[0], now));
+    for row in failing {
+        let attempt = w
+            .orchestrator
+            .db
+            .fix_confirmation_attempt(&row.finding_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt.failures, 1);
+        assert!(attempt.error.unwrap().contains("inaccessible"));
+        assert!(attempt.next_at.unwrap() > attempt.at);
+        assert!(!confirmed(&w, row, now));
+    }
+    // Nothing is due while the failing ones back off and the others are fresh.
+    let errors = confirm_with_errors(&w, now + SignedDuration::from_secs(2));
+    assert!(errors.is_empty(), "{errors:?}");
+    // Once the backoff is over they are tried again, and back off longer.
+    let errors = confirm_with_errors(&w, now + SignedDuration::from_mins(2));
+    assert_eq!(errors.len(), 8, "{errors:?}");
+    let attempt = w
+        .orchestrator
+        .db
+        .fix_confirmation_attempt(&failing[0].finding_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.failures, 2);
+    assert!(attempt.next_at.unwrap() >= attempt.at + SignedDuration::from_mins(2));
+}
+
+#[test]
+fn a_fix_whose_issue_cannot_be_confirmed_for_hours_needs_a_person() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let script = fix_agent(&w, "fix.sh");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    w.forge.deny_issue_reads("org/role", number);
+    let state = |w: &World| w.orchestrator.db.get_task(&fix.id).unwrap().state;
+    let started = later(11);
+    for minutes in [0, 30, 90, 170] {
+        let at = started + SignedDuration::from_mins(minutes);
+        assert_eq!(confirm_with_errors(&w, at).len(), 1);
+        w.orchestrator.tick_at(at).unwrap();
+        assert_eq!(state(&w), TaskState::WaitingToRetry);
+    }
+    assert!(events_of(&w, &fix, "fix.confirmation_escalated").is_empty());
+    // Three hours after the first failed read, the fix needs a person, with why.
+    w.orchestrator
+        .tick_at(started + SignedDuration::from_mins(181))
+        .unwrap();
+    assert_eq!(state(&w), TaskState::NeedsHuman);
+    let escalated = events_of(&w, &fix, "fix.confirmation_escalated");
+    assert_eq!(escalated.len(), 1);
+    let reason = escalated[0].payload["reason"].as_str().unwrap();
+    assert!(reason.contains(&format!("issue #{number}")), "{reason}");
+    assert!(reason.contains("inaccessible"), "{reason}");
+    let needs_human = events_of(&w, &fix, "task.needs_human");
+    assert_eq!(needs_human.last().unwrap().payload["reason"], reason);
+    assert!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&fix.id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_confirmation_that_succeeds_again_ends_the_run_of_failures() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let script = fix_agent(&w, "fix.sh");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let row = rows(&w, &task)[0].clone();
+    let number = row.issue_number.unwrap();
+    w.forge.deny_issue_reads("org/role", number);
+    assert_eq!(confirm_with_errors(&w, later(-170)).len(), 1);
+    // The forge recovers: the confirmation ends the run of failures, and the result publishes.
+    w.forge.allow_issue_reads("org/role", number);
+    assert!(confirm_with_errors(&w, Timestamp::now()).is_empty());
+    let attempt = w
+        .orchestrator
+        .db
+        .fix_confirmation_attempt(&row.finding_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.failures, 0);
+    assert!(attempt.failing_since.is_none());
+    w.orchestrator.tick_at(later(15)).unwrap();
+    assert!(events_of(&w, &fix, "fix.confirmation_escalated").is_empty());
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
+}

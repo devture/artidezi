@@ -263,6 +263,22 @@ impl Db {
         self.connection().fix_confirmation(finding_id)
     }
 
+    pub fn record_fix_confirmation_failure(
+        &self,
+        finding_id: &str,
+        attempt: &FixConfirmationAttempt,
+    ) -> Result<bool> {
+        self.connection()
+            .record_fix_confirmation_failure(finding_id, attempt)
+    }
+
+    pub fn fix_confirmation_attempt(
+        &self,
+        finding_id: &str,
+    ) -> Result<Option<FixConfirmationAttempt>> {
+        self.connection().fix_confirmation_attempt(finding_id)
+    }
+
     pub fn fix_row_of(&self, fix_task_id: &str) -> Result<Option<ImprovementIssue>> {
         self.connection().fix_row_of(fix_task_id)
     }

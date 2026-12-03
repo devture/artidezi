@@ -59,6 +59,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0028_improvement_fix_contexts.sql"),
     include_str!("../migrations/0029_improvement_issue_snapshot_identity.sql"),
     include_str!("../migrations/0030_improvement_fix_confirmations.sql"),
+    include_str!("../migrations/0031_improvement_fix_confirmation_attempts.sql"),
 ];
 
 /// Brings the schema up to date in one transaction. `user_version` counts the applied migrations.

@@ -1559,6 +1559,45 @@ pub struct FixConfirmation {
     pub foreign: Option<String>,
 }
 
+/// The improvement reporter's last attempt to confirm a fix row's issue for its fix task. A
+/// successful read clears the failure fields; while reads keep failing they say since when, how
+/// many failed, why the last one did and when the next is due.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixConfirmationAttempt {
+    pub task_id: String,
+    /// When the attempt's read started.
+    pub at: Timestamp,
+    /// When the current run of failed reads began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_since: Option<Timestamp>,
+    /// Failed reads in a row.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// No read before this, after a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_at: Option<Timestamp>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl FixConfirmationAttempt {
+    /// A read that confirmed the issue, or found it no longer ArtiDezi's.
+    pub fn succeeded(task_id: &str, at: Timestamp) -> Self {
+        Self {
+            task_id: task_id.to_owned(),
+            at,
+            failing_since: None,
+            failures: 0,
+            error: None,
+            next_at: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixContextComment {
     pub author: String,

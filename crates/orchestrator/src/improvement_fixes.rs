@@ -628,15 +628,39 @@ const CONFIRMATIONS_PER_PASS: usize = 8;
 /// A confirmation is repeated once it is this old, well within
 /// [`crate::fix_tasks::FIX_CONFIRMATION_MAX_AGE`], so that a result arriving finds a recent one.
 const CONFIRMATION_REFRESH: SignedDuration = SignedDuration::from_mins(5);
+/// A failed confirmation is tried again after this, doubled for each further failure in a row up
+/// to [`CONFIRMATION_BACKOFF_MAX`].
+const CONFIRMATION_BACKOFF: SignedDuration = SignedDuration::from_mins(1);
+const CONFIRMATION_BACKOFF_MAX: SignedDuration = SignedDuration::from_mins(30);
+
+/// How long a confirmation waits after `failures` failed reads in a row.
+fn confirmation_backoff(failures: u32) -> SignedDuration {
+    let factor = 1_i32 << failures.saturating_sub(1).min(5);
+    (CONFIRMATION_BACKOFF * factor).min(CONFIRMATION_BACKOFF_MAX)
+}
+
+/// A fix task whose issue is due for a confirmation.
+struct DueConfirmation {
+    row: ImprovementIssue,
+    task_id: String,
+    attempt_id: String,
+    /// Whether its attempt still runs, rather than its accepted result waiting.
+    running: bool,
+    /// The last attempt for this task, if any.
+    previous: Option<FixConfirmationAttempt>,
+}
 
 impl Pass<'_> {
     /// Confirms the issues of fix tasks that are about to act on their behalf, for the
     /// controller, which sends no issue request of its own before such an effect: tasks whose
     /// accepted result waits for a confirmation first, then those whose attempt is still running,
-    /// so that its result finds a recent one. The issue must still be open, labelled and the
-    /// planned issue by the bot with the marker. An issue that ended ends its row, as
-    /// reconciliation does, which retires the task; one that is no longer ArtiDezi's is confirmed
-    /// as such, which retires it too. A failed read stores nothing, and the task keeps waiting.
+    /// so that its result finds a recent one; within each, the least recently attempted first, so
+    /// that issues whose reads keep failing never crowd out the others. The issue must still be
+    /// open, labelled and the planned issue by the bot with the marker. An issue that ended ends
+    /// its row, as reconciliation does, which retires the task; one that is no longer ArtiDezi's
+    /// is confirmed as such, which retires it too. A failed read is recorded with its time and
+    /// error and backs off; the task keeps waiting, and maintenance hands it to a person once
+    /// reads failed for [`crate::fix_tasks::FIX_CONFIRMATION_ESCALATION`].
     pub(crate) fn confirm_fix_issues(
         &self,
         now: Timestamp,
@@ -658,9 +682,9 @@ impl Pass<'_> {
                 continue;
             }
             let task = db.get_task(task_id)?;
-            let waiting = match task.state {
-                TaskState::WaitingToRetry => true,
-                TaskState::Working => false,
+            let running = match task.state {
+                TaskState::WaitingToRetry => false,
+                TaskState::Working => true,
                 _ => continue,
             };
             let Some(attempt) = db.latest_attempt(task_id)? else {
@@ -677,20 +701,43 @@ impl Pass<'_> {
             {
                 continue;
             }
-            due.push((!waiting, row, task.id, attempt.id));
+            let previous = db
+                .fix_confirmation_attempt(&row.finding_id)?
+                .filter(|previous| previous.task_id == task.id);
+            // Backing off after a failure; a clock stepped back does not stretch the wait.
+            if previous
+                .as_ref()
+                .and_then(|previous| previous.next_at)
+                .is_some_and(|next| next > now && next <= now + CONFIRMATION_BACKOFF_MAX)
+            {
+                continue;
+            }
+            due.push(DueConfirmation {
+                row,
+                task_id: task.id,
+                attempt_id: attempt.id,
+                running,
+                previous,
+            });
         }
-        due.sort_by_key(|(running, ..)| *running);
-        for (_, row, task_id, attempt_id) in due.into_iter().take(CONFIRMATIONS_PER_PASS) {
+        due.sort_by_key(|due| {
+            (
+                due.running,
+                due.previous.as_ref().map(|previous| previous.at),
+            )
+        });
+        for due in due.into_iter().take(CONFIRMATIONS_PER_PASS) {
             if self.stopped() {
                 errors.push(self.stop_reason().into());
                 return Ok(());
             }
+            let row = &due.row;
             let confirmation = FixConfirmation {
-                task_id,
-                attempt_id,
+                task_id: due.task_id.clone(),
+                attempt_id: due.attempt_id.clone(),
                 foreign: None,
             };
-            match self.confirm_fix_issue(&row, confirmation, now) {
+            match self.confirm_fix_issue(row, confirmation, now) {
                 Ok(()) => {}
                 Err(error @ OrchestratorError::Store(_)) => return Err(error),
                 Err(error) if self.stopped() => {
@@ -698,7 +745,26 @@ impl Pass<'_> {
                     errors.push(self.stop_reason().into());
                     return Ok(());
                 }
-                Err(error) => errors.push(format!("issue of {}: {error}", row.finding_id)),
+                Err(error) => {
+                    errors.push(format!("issue of {}: {error}", row.finding_id));
+                    let previous = due.previous.filter(|previous| previous.failures > 0);
+                    let failures = previous.as_ref().map_or(0, |previous| previous.failures) + 1;
+                    db.record_fix_confirmation_failure(
+                        &row.finding_id,
+                        &FixConfirmationAttempt {
+                            task_id: due.task_id,
+                            at: now,
+                            failing_since: Some(
+                                previous
+                                    .and_then(|previous| previous.failing_since)
+                                    .unwrap_or(now),
+                            ),
+                            failures,
+                            error: Some(error.to_string()),
+                            next_at: Some(now + confirmation_backoff(failures)),
+                        },
+                    )?;
+                }
             }
         }
         Ok(())

@@ -345,12 +345,18 @@ impl Orchestrator {
         }
         // Waiting tasks come from their own state, so that none waits without a hold to end it.
         let mut due: Vec<(Task, Option<Hold>)> = Vec::new();
+        // Fixes whose issue's confirmation kept failing for too long, with why.
+        let mut overdue: Vec<(Task, String)> = Vec::new();
         for task in self.db.list_tasks(Some(TaskState::WaitingToRetry))? {
             let hold = holds.remove(&task.id).filter(Hold::waits);
-            // A fix waiting for its issue's confirmation goes on only once the reporter gave one.
+            // A fix waiting for its issue's confirmation goes on only once the reporter gave one,
+            // and goes to a person once the reporter's reads kept failing for too long.
             if hold.as_ref().is_some_and(awaits_confirmation)
                 && !self.fix_confirmation_ready(&task)?
             {
+                if let Some(reason) = self.fix_confirmation_overdue(&task, now)? {
+                    overdue.push((task, reason));
+                }
                 continue;
             }
             if hold.as_ref().is_none_or(|hold| {
@@ -373,6 +379,12 @@ impl Orchestrator {
             }
         }
         let mut report = HoldsReport::default();
+        for (task, reason) in overdue {
+            match self.escalate_fix_confirmation(&task, &reason) {
+                Ok(()) => report.moved.push((task.id, TaskState::NeedsHuman)),
+                Err(error) => report.errors.push(format!("{}: {error}", task.id)),
+            }
+        }
         for (task, hold) in due {
             let task_id = task.id.clone();
             let result = match hold {
