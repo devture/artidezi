@@ -1361,10 +1361,25 @@ pub enum ImprovementEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImprovementIssueState {
-    /// Waiting for its assessment's verdict to be delivered.
+    /// Waiting for its assessment's verdict to be delivered, or for a retry.
     Pending,
     /// Found by a dry-run assessment; recorded on the task only.
     WouldOpen,
+    /// ArtiDezi opened the issue: `issue_number` and `issue_url` name it.
+    Open,
+    /// A `covered` entry, settled: its new evidence was commented on ArtiDezi's issue, or there
+    /// was nothing to write.
+    Covered,
+    /// An open issue with the label already had exactly this title.
+    DuplicateTitle,
+    /// The assessment's task retired before its verdict was delivered.
+    Superseded,
+    /// Current configuration no longer granted the write.
+    Refused,
+    /// The forge refused the write, or temporary failures used up the retries.
+    Failed,
+    /// The finding's marker is on a forge item that does not match the plan; a person decides.
+    Conflict,
 }
 
 /// One accepted finding, keyed by its immutable finding ID `<attempt id>:<index>`.
@@ -1388,6 +1403,8 @@ pub struct ImprovementIssue {
     pub issue_number: Option<u64>,
     pub issue_url: Option<String>,
     pub retry_count: u32,
+    /// When a pending row whose last write failed temporarily may try again.
+    pub next_attempt_at: Option<Timestamp>,
     pub declined: bool,
     pub fix_task_id: Option<String>,
     pub created_at: Timestamp,
@@ -1398,6 +1415,21 @@ impl ImprovementIssue {
     pub fn finding_id(attempt_id: &str, index: u32) -> String {
         format!("{attempt_id}:{index}")
     }
+}
+
+/// A state change of one improvement issue row and the event that records it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImprovementIssueChange {
+    pub state: ImprovementIssueState,
+    /// The issue's number and URL, when the change learns them.
+    pub issue: Option<(u64, String)>,
+    /// Replaces the retry count when set.
+    pub retry_count: Option<u32>,
+    /// When a pending row may try again; cleared otherwise.
+    pub next_attempt_at: Option<Timestamp>,
+    pub event: String,
+    /// The event's payload; the finding ID is added to it.
+    pub payload: serde_json::Value,
 }
 
 /// How processing settles a pending findings document.

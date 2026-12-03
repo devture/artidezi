@@ -1,0 +1,740 @@
+// SPDX-FileCopyrightText: 2026 Slavi Pantaleev
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reporting of improvement findings as forge issues. Its own delivery: it works only from the
+//! `improvement_issues` rows and the task's events, never changes a task's state, and starts only
+//! once the assessment delivered its verdict. Every write is planned before and receipted after,
+//! so a lost response is recovered by the finding's marker instead of writing twice.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use artidezi_config::ResolvedProjectPolicy;
+use artidezi_config::resolve::{PullRequestSource, ResolvedRepository};
+use artidezi_contract::improvements::{
+    CoveredFinding, Finding, ImprovementsDocument, JobImprovements, NewFinding, TEXT_MAX_BYTES,
+    TITLE_MAX_CHARS, decode_improvements,
+};
+use artidezi_contract::time::{SignedDuration, Timestamp};
+use artidezi_forge::{ForgeError, NewIssue, RetryCause};
+use artidezi_store::model::*;
+
+use crate::improvements::MARKER_PREFIX;
+use crate::source_publish::{digest, evidence_details, inline_code, limited, markdown_prose};
+use crate::{Orchestrator, OrchestratorError, Result};
+
+/// Rows looked at per maintenance pass.
+const ISSUES_PER_PASS: u32 = 32;
+/// Events that deliver an assessment's verdict, besides receipts for all its proposals.
+const DELIVERY_EVENTS: &[&str] = &[
+    "assessment.published",
+    "source.merge_accepted",
+    "source.merge_observed",
+];
+const ISSUE_PLANNED: &str = "improvement.issue_planned";
+const COMMENT_PLANNED: &str = "improvement.comment_planned";
+
+/// The marker of one finding's issue or comment.
+pub(crate) fn finding_marker(finding_id: &str) -> String {
+    format!("{MARKER_PREFIX}{finding_id} -->")
+}
+
+/// Where an assessment's verdict stands for the rows of one attempt.
+enum Verdict {
+    Delivered,
+    /// Not delivered yet; the task may still deliver it.
+    Undelivered,
+    /// The task retired without delivering it.
+    Retired,
+}
+
+/// Why a row stops, with its state and event.
+fn settle(
+    state: ImprovementIssueState,
+    event: &str,
+    payload: serde_json::Value,
+) -> ImprovementIssueChange {
+    ImprovementIssueChange {
+        state,
+        issue: None,
+        retry_count: None,
+        next_attempt_at: None,
+        event: event.into(),
+        payload,
+    }
+}
+
+/// Everything rendering needs to know about the assessment that found a finding.
+struct Found<'a> {
+    source: &'a PullRequestSource,
+    /// The remote of the source's repository.
+    source_remote: &'a str,
+    /// The commit the finding's repository was assessed at.
+    commit: String,
+}
+
+impl Found<'_> {
+    /// How a page in `remote` refers to the source pull request.
+    fn source_reference(&self, remote: &str) -> String {
+        if self.source_remote.eq_ignore_ascii_case(remote) {
+            format!("#{}", self.source.number)
+        } else {
+            format!("{}#{}", self.source_remote, self.source.number)
+        }
+    }
+
+    fn first_line(&self) -> String {
+        let commit: String = self.source.input.commit.as_str().chars().take(12).collect();
+        format!(
+            "Found while assessing {} at `{commit}`. The change was not held back for it.",
+            self.source.url.trim()
+        )
+    }
+}
+
+/// The issue's title: one line, at most the finding limit, without mentions.
+fn issue_title(finding: &NewFinding) -> String {
+    limited(&finding.title.replace(['\n', '\r'], " "), TITLE_MAX_CHARS)
+}
+
+/// The issue body, rendered from the structured fields with the same sanitizing as reviews.
+fn issue_body(
+    finding: &NewFinding,
+    found: &Found<'_>,
+    repository: &ResolvedRepository,
+    forge: &artidezi_config::model::Forge,
+    report_only: bool,
+    finding_id: &str,
+) -> String {
+    let mut body = format!("{}\n\n", found.first_line());
+    for (heading, text) in [("What", &finding.what), ("Why it matters", &finding.why)] {
+        writeln!(
+            body,
+            "### {heading}\n\n{}\n",
+            markdown_prose(text, TEXT_MAX_BYTES)
+        )
+        .unwrap();
+    }
+    let commit: String = found.commit.chars().take(12).collect();
+    writeln!(body, "### Where\n\nAs of `{commit}`:\n").unwrap();
+    for anchor in &finding.locations {
+        let label = match anchor.line {
+            Some(line) => format!("{}:{line}", anchor.path),
+            None => anchor.path.clone(),
+        };
+        writeln!(
+            body,
+            "- [{}]({}): {}",
+            inline_code(&label, 300),
+            forge.file_web_url(&repository.remote, &found.commit, &anchor.path, anchor.line),
+            inline_code(&anchor.anchor, 300)
+        )
+        .unwrap();
+    }
+    writeln!(
+        body,
+        "\n### Suggested fix\n\n{}\n",
+        markdown_prose(&finding.suggested_fix, TEXT_MAX_BYTES)
+    )
+    .unwrap();
+    let evidence = evidence_details(&finding.evidence, repository);
+    if !evidence.is_empty() {
+        writeln!(body, "{evidence}").unwrap();
+    }
+    if report_only {
+        body.push_str("ArtiDezi does not change this repository.");
+    } else {
+        write!(
+            body,
+            "ArtiDezi will open a PR that fixes this issue once {} lands. Close the issue to skip it.",
+            found.source_reference(&repository.remote)
+        )
+        .unwrap();
+    }
+    write!(body, "\n\n{}", finding_marker(finding_id)).unwrap();
+    body
+}
+
+/// The comment that adds a `covered` entry's new evidence to ArtiDezi's issue.
+fn covered_comment(evidence: &str, found: &Found<'_>, finding_id: &str) -> String {
+    format!(
+        "{}\n\n{}\n\n{}",
+        found
+            .first_line()
+            .replace("Found while assessing", "Seen again while assessing"),
+        markdown_prose(evidence, TEXT_MAX_BYTES),
+        finding_marker(finding_id)
+    )
+}
+
+fn invalid(message: impl Into<String>) -> OrchestratorError {
+    OrchestratorError::Invalid(message.into())
+}
+
+impl Orchestrator {
+    /// One pass of the reporting step over pending rows whose time has come. Returns problems that
+    /// leave a row for the next pass.
+    pub fn report_improvement_issues_at(&mut self, now: Timestamp) -> Result<Vec<String>> {
+        let mut errors = Vec::new();
+        for row in self
+            .db
+            .reportable_improvement_issues(now, ISSUES_PER_PASS)?
+        {
+            if let Err(error) = self.report_improvement_issue(&row, now) {
+                errors.push(format!("improvement {}: {error}", row.finding_id));
+            }
+        }
+        Ok(errors)
+    }
+
+    fn report_improvement_issue(&mut self, row: &ImprovementIssue, now: Timestamp) -> Result<()> {
+        let task = self.db.get_task(&row.task_id)?;
+        let change = match self.assessment_verdict(&task, &row.attempt_id)? {
+            Verdict::Undelivered => return Ok(()),
+            Verdict::Retired => settle(
+                ImprovementIssueState::Superseded,
+                "improvement.superseded",
+                serde_json::json!({"task_state": task.state.as_str()}),
+            ),
+            Verdict::Delivered => match self.deliver_improvement(&task, row) {
+                Ok(change) => change,
+                // ArtiDezi's own storage failed, not the write: try again on the next pass.
+                Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                Err(error) => self.improvement_write_failed(&task, row, &error, now),
+            },
+        };
+        self.db.change_improvement_issue(
+            &row.finding_id,
+            ImprovementIssueState::Pending,
+            &change,
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// Whether the attempt's verdict reached the forge: a published review, an accepted or
+    /// observed merge, or a receipt for every adaptation proposal it planned.
+    fn assessment_verdict(&self, task: &Task, attempt_id: &str) -> Result<Verdict> {
+        let events = self.db.list_events(&task.id)?;
+        let own = || {
+            events
+                .iter()
+                .filter(|event| event.attempt_id.as_deref() == Some(attempt_id))
+        };
+        let repositories = |kind: &str| -> BTreeSet<String> {
+            own()
+                .filter(|event| event.kind == kind)
+                .filter_map(|event| event.payload["repository"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let planned = repositories("publication.planned");
+        if own().any(|event| DELIVERY_EVENTS.contains(&event.kind.as_str()))
+            || (!planned.is_empty() && planned.is_subset(&repositories("merge_request.published")))
+        {
+            Ok(Verdict::Delivered)
+        } else if task.state.is_terminal() {
+            Ok(Verdict::Retired)
+        } else {
+            Ok(Verdict::Undelivered)
+        }
+    }
+
+    /// Whether current configuration still grants this row's issue writes: the project still
+    /// grants them for the repository (which needs a publishing assessment), and the frozen forge,
+    /// API base URL, bot login and remote are the current ones.
+    fn improvement_write_authority(
+        &self,
+        row: &ImprovementIssue,
+    ) -> std::result::Result<(), String> {
+        let project = self
+            .config
+            .projects
+            .get(&row.project)
+            .ok_or("the project is no longer configured")?;
+        if !project
+            .improvement_issue_write_repositories()
+            .contains(row.repository_id.as_str())
+        {
+            return Err(format!(
+                "current configuration does not grant issue writes to {}",
+                row.repository_id
+            ));
+        }
+        let repository = &project.repositories[&row.repository_id];
+        let forge = self
+            .config
+            .forges
+            .get(&row.forge)
+            .ok_or("the forge is no longer configured")?;
+        if repository.forge != row.forge || !repository.remote.eq_ignore_ascii_case(&row.remote) {
+            return Err("the repository's forge or remote changed".into());
+        }
+        if row
+            .forge_api_base_url
+            .as_deref()
+            .map(|url| url.trim_end_matches('/'))
+            != Some(forge.api_base_url.trim_end_matches('/'))
+        {
+            return Err("the forge's API base URL changed".into());
+        }
+        if !row
+            .forge_bot_login
+            .as_deref()
+            .is_some_and(|login| login.eq_ignore_ascii_case(&forge.bot_login))
+        {
+            return Err("the forge's bot login changed".into());
+        }
+        let adapter = self
+            .forge_adapter(&row.forge)
+            .map_err(|error| error.to_string())?;
+        if !adapter.issue_writes_allowed_for(&row.remote) {
+            return Err(format!(
+                "the forge adapter does not grant issue writes to {}",
+                row.remote
+            ));
+        }
+        Ok(())
+    }
+
+    /// The finding of a row, from its accepted findings document.
+    fn row_finding(
+        &self,
+        row: &ImprovementIssue,
+        task: &Task,
+    ) -> Result<(Finding, JobImprovements, ResolvedProjectPolicy)> {
+        let attempt = self.db.get_attempt(&row.attempt_id)?;
+        let section = self
+            .load_job(&attempt)?
+            .improvements
+            .ok_or_else(|| invalid("the job did not offer improvements"))?;
+        let artifact = self
+            .db
+            .improvement_findings(&row.attempt_id)?
+            .and_then(|findings| findings.document)
+            .ok_or_else(|| invalid("the findings document is gone"))?;
+        let document: ImprovementsDocument = decode_improvements(&self.artifacts.get(&artifact)?)
+            .map_err(|problem| invalid(problem.0))?;
+        let finding = document
+            .improvements
+            .into_iter()
+            .nth(row.entry_index as usize)
+            .ok_or_else(|| invalid("the finding is missing from its document"))?;
+        let policy =
+            serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
+        Ok((finding, section, policy))
+    }
+
+    fn found<'a>(
+        &self,
+        task: &Task,
+        policy: &'a ResolvedProjectPolicy,
+        repository_id: &str,
+    ) -> Result<Found<'a>> {
+        let source = policy
+            .source_pull_request
+            .as_ref()
+            .ok_or_else(|| invalid("the assessment has no source"))?;
+        let commit = if source.repository_id == repository_id {
+            source.input.commit.0.clone()
+        } else {
+            task.repositories
+                .iter()
+                .find(|r| r.repository_id == repository_id)
+                .map(|r| r.base_commit.clone())
+                .ok_or_else(|| invalid("the repository has no assessed commit"))?
+        };
+        Ok(Found {
+            source,
+            source_remote: &policy.repositories[&source.repository_id].remote,
+            commit,
+        })
+    }
+
+    /// The plan this row recorded for a write, if any.
+    fn improvement_plan(&self, row: &ImprovementIssue, kind: &str) -> Result<Option<Event>> {
+        Ok(self
+            .db
+            .list_events(&row.task_id)?
+            .into_iter()
+            .find(|event| {
+                event.kind == kind && event.payload["finding_id"] == row.finding_id.as_str()
+            }))
+    }
+
+    /// Writes what a delivered row reports and returns its settlement.
+    fn deliver_improvement(
+        &mut self,
+        task: &Task,
+        row: &ImprovementIssue,
+    ) -> Result<ImprovementIssueChange> {
+        let (finding, section, policy) = self.row_finding(row, task)?;
+        // Writes nothing, so it needs no authority.
+        if let Finding::Covered(covered) = &finding {
+            let own = section.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .repositories
+                    .iter()
+                    .filter(|r| r.id.as_str() == row.repository_id)
+                    .flat_map(|r| &r.issues)
+                    .any(|issue| issue.number == covered.issue && issue.opened_by_artidezi)
+            });
+            let reason = if !own {
+                Some("the issue was not opened by ArtiDezi")
+            } else if covered
+                .new_evidence
+                .as_deref()
+                .is_none_or(|evidence| evidence.trim().is_empty())
+            {
+                Some("no new evidence")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Ok(settle(
+                    ImprovementIssueState::Covered,
+                    "improvement.covered",
+                    serde_json::json!({"issue": covered.issue, "written": false, "reason": reason}),
+                ));
+            }
+        }
+        if let Err(reason) = self.improvement_write_authority(row) {
+            return Ok(settle(
+                ImprovementIssueState::Refused,
+                "improvement.write_refused",
+                serde_json::json!({"repository": row.repository_id, "reason": reason}),
+            ));
+        }
+        let found = self.found(task, &policy, &row.repository_id)?;
+        match &finding {
+            Finding::New(new) => self.open_improvement_issue(task, row, new, &found, &policy),
+            Finding::Covered(covered) => self.comment_covered_issue(task, row, covered, &found),
+        }
+    }
+
+    fn open_improvement_issue(
+        &mut self,
+        task: &Task,
+        row: &ImprovementIssue,
+        finding: &NewFinding,
+        found: &Found<'_>,
+        policy: &ResolvedProjectPolicy,
+    ) -> Result<ImprovementIssueChange> {
+        let marker = finding_marker(&row.finding_id);
+        let bot_login = row.forge_bot_login.clone().unwrap_or_default();
+        let label = self.config.projects[&row.project]
+            .improvements
+            .as_ref()
+            .map(|improvements| improvements.label.clone())
+            .ok_or_else(|| invalid("the project no longer has improvements"))?;
+        let opened = |issue: &artidezi_forge::Issue| ImprovementIssueChange {
+            issue: Some((issue.number, issue.url.clone())),
+            ..settle(
+                ImprovementIssueState::Open,
+                "improvement.issue_opened",
+                serde_json::json!({"repository": row.repository_id, "number": issue.number, "url": issue.url}),
+            )
+        };
+        let plan = self.improvement_plan(row, ISSUE_PLANNED)?;
+        if let Some(plan) = &plan {
+            // An earlier request may have opened the issue and lost the response.
+            let title = plan.payload["title"].as_str().unwrap_or_default();
+            let marked: Vec<_> = self
+                .forge(&row.forge)?
+                .find_own_issues_with_marker(&row.remote, &marker, plan.at)?
+                .into_iter()
+                .filter(|issue| issue.body.contains(&marker))
+                .collect();
+            if let Some(issue) = marked.iter().find(|issue| {
+                issue.title == title && issue.author.login.eq_ignore_ascii_case(&bot_login)
+            }) {
+                return Ok(opened(issue));
+            }
+            if !marked.is_empty() {
+                return Ok(settle(
+                    ImprovementIssueState::Conflict,
+                    "improvement.issue_conflict",
+                    serde_json::json!({
+                        "repository": row.repository_id,
+                        "issues": marked.iter().map(|issue| issue.number).collect::<Vec<_>>(),
+                        "reason": "the finding's marker is on an issue that does not match the plan",
+                    }),
+                ));
+            }
+        }
+        let title = issue_title(finding);
+        if let Some(duplicate) = self
+            .forge(&row.forge)?
+            .list_open_issues_with_label(&row.remote, &label)?
+            .into_iter()
+            .find(|issue| issue.title == title)
+        {
+            return Ok(settle(
+                ImprovementIssueState::DuplicateTitle,
+                "improvement.duplicate_title",
+                serde_json::json!({"repository": row.repository_id, "number": duplicate.number, "url": duplicate.url}),
+            ));
+        }
+        let repository = &policy.repositories[&row.repository_id];
+        let forge = self
+            .config
+            .forges
+            .get(&row.forge)
+            .ok_or_else(|| invalid("the forge is no longer configured"))?;
+        let body = issue_body(
+            finding,
+            found,
+            repository,
+            forge,
+            row.kind == ImprovementIssueKind::ReportOnly,
+            &row.finding_id,
+        );
+        if plan.is_none() {
+            self.db.record_event(
+                Some(&task.id),
+                Some(&row.attempt_id),
+                "orchestrator",
+                ISSUE_PLANNED,
+                serde_json::json!({
+                    "finding_id": row.finding_id,
+                    "repository": row.repository_id,
+                    "remote": row.remote,
+                    "title": title,
+                    "body_sha256": digest(&body),
+                }),
+            )?;
+        }
+        let issue = self.forge(&row.forge)?.create_issue(
+            &row.remote,
+            &NewIssue {
+                title: plan
+                    .as_ref()
+                    .and_then(|plan| plan.payload["title"].as_str())
+                    .map_or(title, str::to_owned),
+                body,
+                label,
+            },
+        )?;
+        Ok(opened(&issue))
+    }
+
+    fn comment_covered_issue(
+        &mut self,
+        task: &Task,
+        row: &ImprovementIssue,
+        finding: &CoveredFinding,
+        found: &Found<'_>,
+    ) -> Result<ImprovementIssueChange> {
+        let marker = finding_marker(&row.finding_id);
+        let bot_login = row.forge_bot_login.clone().unwrap_or_default();
+        let posted = |comment: &artidezi_forge::IssueComment| {
+            settle(
+                ImprovementIssueState::Covered,
+                "improvement.comment_posted",
+                serde_json::json!({
+                    "repository": row.repository_id,
+                    "issue": finding.issue,
+                    "comment_id": comment.id,
+                    "url": comment.url,
+                    "written": true,
+                }),
+            )
+        };
+        let plan = self.improvement_plan(row, COMMENT_PLANNED)?;
+        if let Some(plan) = &plan {
+            let comments = self.forge(&row.forge)?.list_issue_comments(
+                &row.remote,
+                finding.issue,
+                Some(plan.at),
+            )?;
+            let marked: Vec<_> = comments
+                .iter()
+                .filter(|comment| comment.body.contains(&marker))
+                .collect();
+            if let Some(comment) = marked
+                .iter()
+                .find(|comment| comment.author.login.eq_ignore_ascii_case(&bot_login))
+            {
+                return Ok(posted(comment));
+            }
+            if !marked.is_empty() {
+                return Ok(settle(
+                    ImprovementIssueState::Conflict,
+                    "improvement.comment_conflict",
+                    serde_json::json!({
+                        "repository": row.repository_id,
+                        "issue": finding.issue,
+                        "reason": "the finding's marker is on a comment by someone else",
+                    }),
+                ));
+            }
+        }
+        let body = covered_comment(
+            finding.new_evidence.as_deref().unwrap_or_default(),
+            found,
+            &row.finding_id,
+        );
+        if plan.is_none() {
+            self.db.record_event(
+                Some(&task.id),
+                Some(&row.attempt_id),
+                "orchestrator",
+                COMMENT_PLANNED,
+                serde_json::json!({
+                    "finding_id": row.finding_id,
+                    "repository": row.repository_id,
+                    "issue": finding.issue,
+                    "body_sha256": digest(&body),
+                }),
+            )?;
+        }
+        let comment =
+            self.forge(&row.forge)?
+                .comment_on_issue(&row.remote, finding.issue, &body)?;
+        Ok(posted(&comment))
+    }
+
+    /// A failed write: temporary failures retry on the delivery-retry schedule, counted per row;
+    /// anything else, or a used-up schedule, fails the row.
+    fn improvement_write_failed(
+        &self,
+        task: &Task,
+        row: &ImprovementIssue,
+        error: &OrchestratorError,
+        now: Timestamp,
+    ) -> ImprovementIssueChange {
+        let limits = self.delivery_retries(task);
+        let wait = match error {
+            OrchestratorError::Forge(ForgeError::RetryAfter { retry_at, cause }) => {
+                Some((*retry_at, *cause == RetryCause::Backoff))
+            }
+            _ => None,
+        };
+        // Waiting for a known backoff sent nothing, so it is not a failed try.
+        let counted = u32::from(!wait.is_some_and(|(_, backoff)| backoff));
+        if error.is_temporary() && row.retry_count + counted <= limits.max && limits.max > 0 {
+            let delay = SignedDuration::from_secs(i64::from(limits.delay_seconds(row.retry_count)));
+            let at = wait.map_or(now + delay, |(retry_at, _)| retry_at.max(now + delay));
+            let retry = row.retry_count + counted;
+            return ImprovementIssueChange {
+                state: ImprovementIssueState::Pending,
+                issue: None,
+                retry_count: Some(retry),
+                next_attempt_at: Some(at),
+                event: "improvement.retry_scheduled".into(),
+                payload: serde_json::json!({
+                    "repository": row.repository_id,
+                    "reason": error.to_string(),
+                    "retry": retry,
+                    "max_retries": limits.max,
+                    "at": at,
+                }),
+            };
+        }
+        let mut reason = error.to_string();
+        if error.is_temporary() {
+            reason = format!("{reason} (still failing after {} retries)", row.retry_count);
+        }
+        settle(
+            ImprovementIssueState::Failed,
+            "improvement.issue_failed",
+            serde_json::json!({"repository": row.repository_id, "entry": row.entry, "reason": reason}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artidezi_contract::common::RepositoryId;
+    use artidezi_contract::improvements::Anchor;
+    use artidezi_contract::result::{Evidence, EvidenceKind};
+
+    fn finding() -> NewFinding {
+        NewFinding {
+            repository: RepositoryId::from("app"),
+            title: "Drop the ignored @legacy option".into(),
+            what: "The option has no effect. <script>alert(1)</script>".into(),
+            why: "It misleads readers; see [notes](javascript:alert(1)).".into(),
+            locations: vec![
+                Anchor {
+                    path: "config/settings.php".into(),
+                    anchor: "$legacyOption".into(),
+                    line: Some(57),
+                },
+                Anchor {
+                    path: "README.md".into(),
+                    anchor: "Configuration".into(),
+                    line: None,
+                },
+            ],
+            suggested_fix: "Remove it.".into(),
+            evidence: vec![Evidence {
+                kind: EvidenceKind::Changelog,
+                source: "https://example.org/changelog".into(),
+                note: "Deprecated in 2.0.".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn issue_bodies_are_rendered_and_sanitized_by_the_controller() {
+        let config =
+            artidezi_config::parse(include_str!("../../config/tests/fixtures/valid.yaml")).unwrap();
+        let mut forge = config.forges.values().next().unwrap().clone();
+        forge.provider = artidezi_config::model::ForgeProvider::Github;
+        forge.web_base_url = None;
+        let source: PullRequestSource = serde_json::from_value(serde_json::json!({
+            "tracking_id": "src", "repository_id": "app", "number": 12,
+            "url": "https://github.com/org/app/pull/12", "author": "renovate[bot]",
+            "source_branch": "renovate/x", "target_branch": "main", "handler_id": "h",
+            "input": {"name": "source-pr", "commit": "0123456789abcdef0123456789abcdef01234567",
+                      "bundle": {"sha256": "0".repeat(64), "size": 0}}
+        }))
+        .unwrap();
+        let repository: ResolvedRepository = serde_json::from_value(serde_json::json!({
+            "forge": "github", "forge_provider": "github", "remote": "org/app", "branch": "main",
+            "description": "", "access": "read_write", "setup_recipe": [], "verification_recipe": [],
+            "allowed_paths": null, "tagging": null
+        }))
+        .unwrap();
+        let found = Found {
+            source: &source,
+            source_remote: "org/app",
+            commit: source.input.commit.0.clone(),
+        };
+        let title = issue_title(&finding());
+        assert_eq!(title, "Drop the ignored @\u{200b}legacy option");
+        let body = issue_body(&finding(), &found, &repository, &forge, false, "att_1:0");
+        assert!(body.starts_with(
+            "Found while assessing https://github.com/org/app/pull/12 at `0123456789ab`. The change was not held back for it.\n\n### What\n\n"
+        ));
+        assert!(body.contains("&lt;script&gt;"));
+        assert!(body.contains("[notes]\u{200b}(javascript:"));
+        assert!(body.contains("### Where\n\nAs of `0123456789ab`:\n"));
+        assert!(body.contains(
+            "- [` config/settings.php:57 `](https://github.com/org/app/blob/0123456789abcdef0123456789abcdef01234567/config/settings.php#L57): ` $legacyOption `"
+        ));
+        assert!(body.contains("/README.md): ` Configuration `"));
+        assert!(body.contains("### Suggested fix\n\nRemove it.\n"));
+        assert!(body.contains("<details>\n<summary>Evidence (1 item)</summary>"));
+        assert!(body.ends_with(
+            "ArtiDezi will open a PR that fixes this issue once #12 lands. Close the issue to skip it.\n\n<!-- artidezi:improvement:att_1:0 -->"
+        ));
+        // Report-only issues promise nothing, and other repositories name the source in full.
+        let mut playbook = repository.clone();
+        playbook.remote = "org/playbook".into();
+        let body = issue_body(&finding(), &found, &playbook, &forge, true, "att_1:1");
+        assert!(body.contains(
+            "ArtiDezi does not change this repository.\n\n<!-- artidezi:improvement:att_1:1 -->"
+        ));
+        assert_eq!(found.source_reference("org/playbook"), "org/app#12");
+
+        let comment = covered_comment("Still set in @ops <b>", &found, "att_1:2");
+        assert!(
+            comment.starts_with("Seen again while assessing https://github.com/org/app/pull/12")
+        );
+        assert!(comment.contains("Still set in @\u{200b}ops &lt;b&gt;"));
+        assert!(comment.ends_with("<!-- artidezi:improvement:att_1:2 -->"));
+    }
+}

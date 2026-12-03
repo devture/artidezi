@@ -26,7 +26,8 @@ fn findings_from_row(row: &Row<'_>) -> rusqlite::Result<ImprovementFindings> {
 
 const ISSUE_COLUMNS: &str = "finding_id, task_id, attempt_id, entry_index, project, repository_id,
     forge, forge_api_base_url, forge_bot_login, remote, kind, entry, covered_issue, title, state,
-    issue_number, issue_url, retry_count, declined, fix_task_id, created_at, updated_at";
+    issue_number, issue_url, retry_count, declined, fix_task_id, created_at, updated_at,
+    next_attempt_at";
 
 fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<ImprovementIssue> {
     Ok(ImprovementIssue {
@@ -52,6 +53,10 @@ fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<ImprovementIssue> {
         fix_task_id: row.get(19)?,
         created_at: parse_ts(&row.get::<_, String>(20)?)?,
         updated_at: parse_ts(&row.get::<_, String>(21)?)?,
+        next_attempt_at: row
+            .get::<_, Option<String>>(22)?
+            .map(|at| parse_ts(&at))
+            .transpose()?,
     })
 }
 
@@ -178,6 +183,70 @@ impl ConnectionDb {
             Some(attempt_id),
             "orchestrator",
             kind,
+            payload,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Pending rows whose retry time, if any, has come, oldest first. Whether their verdict was
+    /// delivered is for the caller to decide.
+    pub fn reportable_improvement_issues(
+        &self,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues
+             WHERE state = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
+             ORDER BY created_at, id LIMIT ?2"
+        ))?;
+        Ok(stmt
+            .query_map(params![ts(now), limit], issue_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Moves a row from `from` to `change.state` and records its event, in one transaction.
+    /// Returns false when the row was no longer in `from`.
+    pub fn change_improvement_issue(
+        &mut self,
+        finding_id: &str,
+        from: ImprovementIssueState,
+        change: &ImprovementIssueChange,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "UPDATE improvement_issues
+                 SET state = ?3, issue_number = COALESCE(?4, issue_number),
+                     issue_url = COALESCE(?5, issue_url), retry_count = COALESCE(?6, retry_count),
+                     next_attempt_at = ?7, updated_at = ?8
+                 WHERE finding_id = ?1 AND state = ?2 RETURNING task_id, attempt_id",
+                params![
+                    finding_id,
+                    enum_to_str(&from),
+                    enum_to_str(&change.state),
+                    change.issue.as_ref().map(|(number, _)| *number as i64),
+                    change.issue.as_ref().map(|(_, url)| url),
+                    change.retry_count,
+                    change.next_attempt_at.map(ts),
+                    ts(now),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((task_id, attempt_id)) = row else {
+            return Ok(false);
+        };
+        let mut payload = change.payload.clone();
+        payload["finding_id"] = finding_id.into();
+        Self::insert_event(
+            &tx,
+            Some(&task_id),
+            Some(&attempt_id),
+            "orchestrator",
+            &change.event,
             payload,
         )?;
         tx.commit()?;

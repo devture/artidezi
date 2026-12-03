@@ -9,8 +9,10 @@ SPDX-License-Identifier: Apache-2.0
 Status: in progress. Implemented: configuration, the job and findings contract, the findings
 transport and their processing into rows, the forge adapters' issue operations with their
 issue-write authority, the issue snapshot frozen into assessment jobs (a failed listing records
-`improvement.not_offered`), and the prompt (template version 17). Not yet: opening issues, fix tasks
-and the UI.
+`improvement.not_offered`), the prompt (template version 17), and the reporting step that opens
+issues and comments on covered ones
+([`improvement_issues.rs`](../../crates/orchestrator/src/improvement_issues.rs)). Not yet: the
+settled-delivery gate, reconciliation of issue state, fix tasks, attention items and the UI.
 
 ## Goal
 
@@ -175,8 +177,8 @@ maintenance step, not by the task's delivery: they never change the task's state
 and the task completes, waits or is held exactly as without the feature.
 
 A pending row becomes due once its assessment delivered its verdict: `assessment.published`,
-`source.merge_accepted` or `source.merge_observed`, or a recorded receipt for every adaptation
-proposal. It needs neither an open source nor an unchanged head after that point: the debt was
+`source.merge_accepted` or `source.merge_observed` of the row's attempt, or a recorded receipt for
+every adaptation proposal that attempt planned. It needs neither an open source nor an unchanged head after that point: the debt was
 found in what the assessment saw. A task retired before any delivery (superseded, closed, or held
 until a person closes it) drops its pending rows as `superseded`; the next assessment reports them
 again, and the snapshot deduplicates. Dry-run tasks record their rows as `would_open` and are never
@@ -185,18 +187,26 @@ due.
 For each due row, after the [authority checks](#authority):
 
 1. The controller rereads the label's open issues in that repository and records the row as
-   `duplicate_title` when an open issue has exactly the same title.
+   `duplicate_title` when an open issue has exactly the same title. The row does not adopt that
+   issue; the event names it.
 2. It records `improvement.issue_planned` with the finding ID, repository, title and a digest of the
-   rendered body, then creates the issue with the label.
+   rendered body, then creates the issue with the label (the label of current configuration).
 3. It records `improvement.issue_opened` with number and URL, and the row becomes `open`.
 
 A retry after an interrupted request first looks for an issue by the bot carrying the finding's
-marker in any state. An issue counts as this row's only when its author, marker and title equal the
-plan; a marker found on a different title or author stops the row as `conflict` for a person.
+marker in any state, updated since the plan. An issue counts as this row's only when its author,
+marker and title equal the plan; a marker found on a different title stops the row as `conflict`
+(`improvement.issue_conflict`) for a person.
 Temporary forge failures retry on the [delivery retry](lifecycle.md#delivery-retries) schedule,
-counted per row. Permanent failures record `improvement.issue_failed` and give a **Fix needs
-attention** item. A `covered` entry with new evidence on an ArtiDezi issue posts one comment with its
-own plan, receipt, marker and the same recovery.
+counted per row (`improvement.retry_scheduled`; waiting for a known forge backoff is not counted).
+Permanent failures, and temporary ones once the retries are used, record `improvement.issue_failed`
+and give a **Fix needs attention** item. A `covered` entry with new evidence on an ArtiDezi issue
+posts one comment with its own plan (`improvement.comment_planned`), receipt
+(`improvement.comment_posted`), marker and the same recovery; a bot comment carrying the marker is
+the receipt. Whether the issue is ArtiDezi's comes from the frozen snapshot (opened by the bot and
+carrying a marker), and the adapter refuses comments on other issues anyway. A `covered` entry
+without new evidence, or naming someone else's issue, becomes `covered` without a write
+(`improvement.covered`).
 
 The label must exist or be creatable: Forgejo and Gitea need its ID, so the adapter looks it up and
 creates it if missing; GitHub creates it with the issue.

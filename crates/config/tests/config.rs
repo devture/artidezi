@@ -1366,6 +1366,24 @@ fn forges_link_issues_and_pull_requests_by_their_own_web_paths() {
 }
 
 #[test]
+fn forges_link_files_at_a_commit() {
+    let mut config = parse(VALID).unwrap();
+    let forge = config.forges.values_mut().next().unwrap();
+    forge.web_base_url = Some("https://code.example.org/".into());
+    forge.provider = ForgeProvider::Forgejo;
+    assert_eq!(
+        forge.file_web_url("org/app", "abc123", "config/settings.php", Some(57)),
+        "https://code.example.org/org/app/src/commit/abc123/config/settings.php#L57"
+    );
+    forge.provider = ForgeProvider::Github;
+    forge.web_base_url = None;
+    assert_eq!(
+        forge.file_web_url("org/app", "abc123", "docs/A file (old).md", None),
+        "https://github.com/org/app/blob/abc123/docs/A%20file%20%28old%29.md"
+    );
+}
+
+#[test]
 fn email_notifications_need_a_base_url_valid_addresses_and_safe_credentials() {
     let hash = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let text = format!(

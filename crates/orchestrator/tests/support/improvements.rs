@@ -9,7 +9,7 @@ use artidezi_config::model::{
     Improvements, PullRequestAction, PullRequestDiscovery, PullRequestHandler, PullRequestMode,
 };
 use artidezi_contract::improvements::ImprovementLevel;
-use artidezi_forge::{Actor, Issue, IssueState, NewMergeRequest};
+use artidezi_forge::{Actor, ForgeAdapter, Issue, IssueState, NewMergeRequest};
 
 fn enable(w: &mut World, mode: PullRequestMode) {
     let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
@@ -203,12 +203,14 @@ fn findings_are_recorded_once_each_after_the_verdict() {
     );
     assert_eq!(issues[1].finding_id, format!("{}:1", attempt.id));
     assert_eq!(issues[1].kind, ImprovementIssueKind::ReportOnly);
+    // This forge grants no issue writes, so the reporting step refuses them.
     assert!(
         issues
             .iter()
-            .all(|i| i.state == ImprovementIssueState::Pending && i.issue_number.is_none())
+            .all(|i| i.state == ImprovementIssueState::Refused && i.issue_number.is_none())
     );
     assert!(event_kinds(&w, &task).contains(&"improvement.findings_processed".to_owned()));
+    assert!(event_kinds(&w, &task).contains(&"improvement.write_refused".to_owned()));
 
     // Another pass finds nothing left to do.
     w.orchestrator.tick().unwrap();
@@ -516,4 +518,453 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
     let prompt = prompt_of(&w, &task);
     assert!(!prompt.contains("Improvements"));
     assert!(!prompt.contains("ARTIDEZI_IMPROVEMENTS_PATH"));
+}
+
+/// Grants issue writes in both repositories, as configuration does for real adapters.
+fn grant(w: &World) {
+    w.forge.clone().with_issue_writes(
+        ["org/role", "org/playbook"]
+            .map(String::from)
+            .into_iter()
+            .collect(),
+    );
+}
+
+fn rows(w: &World, task: &Task) -> Vec<ImprovementIssue> {
+    w.orchestrator.db.list_improvement_issues(&task.id).unwrap()
+}
+
+fn states(w: &World, task: &Task) -> Vec<ImprovementIssueState> {
+    rows(w, task).into_iter().map(|row| row.state).collect()
+}
+
+fn events_of(w: &World, task: &Task, kind: &str) -> Vec<Event> {
+    w.orchestrator
+        .db
+        .list_events(&task.id)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == kind)
+        .collect()
+}
+
+/// Labelled issues of a repository with this title.
+fn issues_titled(w: &World, remote: &str, title: &str) -> Vec<Issue> {
+    w.forge
+        .list_open_issues_with_label(remote, "artidezi-improvement")
+        .unwrap()
+        .into_iter()
+        .filter(|issue| issue.title == title)
+        .collect()
+}
+
+fn later(minutes: i64) -> Timestamp {
+    Timestamp::now() + SignedDuration::from_mins(minutes)
+}
+
+/// An assessment whose findings were processed while its verdict waits for a delivery retry.
+fn undelivered(w: &mut World, findings: &str) -> Task {
+    let task = assess(w);
+    w.forge.fail_next_reviews("org/role");
+    let script = agent(w, "approve_untouched", Some(findings));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    assert_eq!(
+        w.orchestrator.db.get_task(&task.id).unwrap().state,
+        TaskState::WaitingToRetry
+    );
+    let report = w.orchestrator.tick().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    task
+}
+
+#[test]
+fn issues_open_once_the_verdict_was_delivered() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = undelivered(&mut w, FINDINGS);
+    // Processed, but not reported before the verdict reached the forge.
+    assert_eq!(
+        states(&w, &task),
+        vec![
+            ImprovementIssueState::Pending,
+            ImprovementIssueState::Pending
+        ]
+    );
+    assert!(issues_titled(&w, "org/role", "Drop the ignored legacy option").is_empty());
+
+    // The delivery retry publishes the verdict; the same pass opens the issues.
+    let report = w.orchestrator.tick_at(later(60)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        w.orchestrator.db.get_task(&task.id).unwrap().state,
+        TaskState::Done
+    );
+    let rows = rows(&w, &task);
+    assert!(rows.iter().all(|r| r.state == ImprovementIssueState::Open));
+    let opened = issues_titled(&w, "org/role", "Drop the ignored legacy option");
+    assert_eq!(opened.len(), 1);
+    let issue = &opened[0];
+    assert_eq!(rows[0].issue_number, Some(issue.number));
+    assert_eq!(rows[0].issue_url.as_deref(), Some(issue.url.as_str()));
+    assert!(issue.body.starts_with("Found while assessing "));
+    assert!(issue.body.contains("### Where\n\nAs of `"));
+    assert!(issue.body.contains("/src/commit/"));
+    assert!(issue.body.contains("defaults.yml#L3"));
+    assert!(
+        issue
+            .body
+            .contains("ArtiDezi will open a PR that fixes this issue once #")
+    );
+    assert!(issue.body.ends_with(&format!(
+        "<!-- artidezi:improvement:{} -->",
+        rows[0].finding_id
+    )));
+    // The report-only repository gets its issue without a promise of a fix.
+    let report_only = &issues_titled(&w, "org/playbook", "Stop passing the legacy option")[0];
+    assert!(
+        report_only
+            .body
+            .contains("ArtiDezi does not change this repository.")
+    );
+    let planned = events_of(&w, &task, "improvement.issue_planned");
+    assert_eq!(planned.len(), 2);
+    assert_eq!(
+        planned[0].payload["title"],
+        "Drop the ignored legacy option"
+    );
+    assert!(planned[0].payload["body_sha256"].is_string());
+    assert_eq!(events_of(&w, &task, "improvement.issue_opened").len(), 2);
+
+    // Nothing is written twice.
+    w.orchestrator.tick_at(later(120)).unwrap();
+    assert_eq!(
+        issues_titled(&w, "org/role", "Drop the ignored legacy option").len(),
+        1
+    );
+    assert_eq!(events_of(&w, &task, "improvement.issue_opened").len(), 2);
+}
+
+#[test]
+fn findings_of_a_task_retired_before_delivery_are_superseded() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = undelivered(&mut w, FINDINGS);
+    w.orchestrator.close_task(&task.id, "operator").unwrap();
+    w.orchestrator.tick_at(later(60)).unwrap();
+    assert_eq!(
+        states(&w, &task),
+        vec![
+            ImprovementIssueState::Superseded,
+            ImprovementIssueState::Superseded
+        ]
+    );
+    assert_eq!(events_of(&w, &task, "improvement.superseded").len(), 2);
+    assert!(issues_titled(&w, "org/role", "Drop the ignored legacy option").is_empty());
+}
+
+#[test]
+fn dry_runs_write_nothing() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::DryRun);
+    grant(&w);
+    let task = assess(&mut w);
+    let script = agent(&w, "approve_untouched", Some(FINDINGS));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    w.orchestrator.tick().unwrap();
+    w.orchestrator.tick_at(later(60)).unwrap();
+    assert_eq!(
+        states(&w, &task),
+        vec![
+            ImprovementIssueState::WouldOpen,
+            ImprovementIssueState::WouldOpen
+        ]
+    );
+    assert!(events_of(&w, &task, "improvement.issue_planned").is_empty());
+    for remote in ["org/role", "org/playbook"] {
+        assert!(
+            w.forge
+                .list_open_issues_with_label(remote, "artidezi-improvement")
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn writes_need_current_authority_and_the_frozen_forge_identity() {
+    // The report repository is no longer listed.
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = undelivered(&mut w, FINDINGS);
+    let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
+    project
+        .improvements
+        .as_mut()
+        .unwrap()
+        .report_repositories
+        .clear();
+    w.orchestrator.tick_at(later(60)).unwrap();
+    let reported = rows(&w, &task);
+    assert_eq!(reported[0].state, ImprovementIssueState::Open);
+    assert_eq!(reported[1].state, ImprovementIssueState::Refused);
+    let refused = events_of(&w, &task, "improvement.write_refused");
+    assert_eq!(refused.len(), 1);
+    assert!(
+        refused[0].payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("does not grant issue writes to playbook")
+    );
+    assert!(issues_titled(&w, "org/playbook", "Stop passing the legacy option").is_empty());
+
+    // Every retry checks again: after a temporary failure, the assessments stop publishing, or
+    // the forge acts as someone else.
+    type Change = fn(&mut artidezi_config::Config);
+    let changes: [(Change, &str); 2] = [
+        (
+            |config| {
+                let project = config.projects.get_mut("roles").unwrap();
+                project.pull_requests.as_mut().unwrap().handlers[0].mode = PullRequestMode::DryRun;
+            },
+            "does not grant issue writes to role",
+        ),
+        (
+            |config| config.forges.get_mut("fake").unwrap().bot_login = "other[bot]".into(),
+            "bot login changed",
+        ),
+    ];
+    for (change, reason) in changes {
+        let mut w = World::new();
+        enable(&mut w, PullRequestMode::Publish);
+        grant(&w);
+        let task = undelivered(&mut w, FINDINGS);
+        w.forge.fail_next_issue_write("org/role");
+        w.forge.fail_next_issue_write("org/playbook");
+        w.orchestrator.tick_at(later(60)).unwrap();
+        assert_eq!(rows(&w, &task)[0].retry_count, 1);
+        change(&mut w.orchestrator.config);
+        w.orchestrator.tick_at(later(120)).unwrap();
+        assert_eq!(
+            states(&w, &task),
+            vec![
+                ImprovementIssueState::Refused,
+                ImprovementIssueState::Refused
+            ]
+        );
+        assert!(
+            events_of(&w, &task, "improvement.write_refused")[0].payload["reason"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{reason}"
+        );
+        // A refusal is final: nothing is retried.
+        w.orchestrator.tick_at(later(240)).unwrap();
+        assert_eq!(events_of(&w, &task, "improvement.write_refused").len(), 2);
+        assert!(issues_titled(&w, "org/role", "Drop the ignored legacy option").is_empty());
+    }
+}
+
+#[test]
+fn an_open_issue_with_the_same_title_is_a_duplicate() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = undelivered(&mut w, FINDINGS);
+    // A person reported the same debt after the snapshot was taken.
+    w.forge.put_issue(
+        "org/role",
+        forge_issue(
+            90,
+            "Drop the ignored legacy option",
+            "ann",
+            "artidezi-improvement",
+            "Seen it too.",
+        ),
+    );
+    w.orchestrator.tick_at(later(60)).unwrap();
+    let rows = rows(&w, &task);
+    assert_eq!(rows[0].state, ImprovementIssueState::DuplicateTitle);
+    assert_eq!(rows[0].issue_number, None);
+    assert_eq!(rows[1].state, ImprovementIssueState::Open);
+    assert_eq!(
+        events_of(&w, &task, "improvement.duplicate_title")[0].payload["number"],
+        90
+    );
+    assert_eq!(
+        issues_titled(&w, "org/role", "Drop the ignored legacy option").len(),
+        1
+    );
+}
+
+#[test]
+fn lost_responses_are_recovered_by_marker_and_temporary_failures_retry() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = undelivered(&mut w, FINDINGS);
+    w.forge.lose_next_issue_response("org/role");
+    w.forge.fail_next_issue_write("org/playbook");
+    w.orchestrator.tick_at(later(60)).unwrap();
+    let pending = rows(&w, &task);
+    assert!(
+        pending
+            .iter()
+            .all(|r| r.state == ImprovementIssueState::Pending && r.retry_count == 1)
+    );
+    let retry = pending[0].next_attempt_at.unwrap();
+    assert!(retry > later(61));
+    assert_eq!(events_of(&w, &task, "improvement.retry_scheduled").len(), 2);
+    // The lost request opened its issue; the failed one did not.
+    assert_eq!(
+        issues_titled(&w, "org/role", "Drop the ignored legacy option").len(),
+        1
+    );
+    assert!(issues_titled(&w, "org/playbook", "Stop passing the legacy option").is_empty());
+
+    // Not before the retry time.
+    w.orchestrator.tick_at(later(61)).unwrap();
+    assert_eq!(events_of(&w, &task, "improvement.retry_scheduled").len(), 2);
+
+    w.orchestrator.tick_at(later(120)).unwrap();
+    let rows = rows(&w, &task);
+    assert!(rows.iter().all(|r| r.state == ImprovementIssueState::Open));
+    let recovered = issues_titled(&w, "org/role", "Drop the ignored legacy option");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(rows[0].issue_number, Some(recovered[0].number));
+    assert_eq!(
+        issues_titled(&w, "org/playbook", "Stop passing the legacy option").len(),
+        1
+    );
+    // Each row planned its issue once, across the retry.
+    assert_eq!(events_of(&w, &task, "improvement.issue_planned").len(), 2);
+}
+
+#[test]
+fn a_marker_on_an_issue_that_does_not_match_the_plan_is_a_conflict() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = undelivered(&mut w, FINDINGS);
+    w.forge.lose_next_issue_response("org/role");
+    w.orchestrator.tick_at(later(60)).unwrap();
+    // Someone retitled the issue before the retry could recognize it.
+    let mut issue = issues_titled(&w, "org/role", "Drop the ignored legacy option").remove(0);
+    issue.title = "Something else".into();
+    w.forge.put_issue("org/role", issue.clone());
+    w.orchestrator.tick_at(later(120)).unwrap();
+    let row = &rows(&w, &task)[0];
+    assert_eq!(row.state, ImprovementIssueState::Conflict);
+    assert_eq!(row.issue_number, None);
+    assert_eq!(
+        events_of(&w, &task, "improvement.issue_conflict")[0].payload["issues"],
+        serde_json::json!([issue.number])
+    );
+    assert!(issues_titled(&w, "org/role", "Drop the ignored legacy option").is_empty());
+}
+
+#[test]
+fn temporary_failures_end_once_the_retries_are_used() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    w.orchestrator
+        .config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .pull_requests
+        .as_mut()
+        .unwrap()
+        .retries
+        .delivery
+        .max = 1;
+    grant(&w);
+    let task = undelivered(&mut w, FINDINGS);
+    w.forge.fail_next_issue_write("org/role");
+    w.orchestrator.tick_at(later(60)).unwrap();
+    assert_eq!(rows(&w, &task)[0].retry_count, 1);
+    w.forge.fail_next_issue_write("org/role");
+    w.orchestrator.tick_at(later(120)).unwrap();
+    let row = &rows(&w, &task)[0];
+    assert_eq!(row.state, ImprovementIssueState::Failed);
+    let failed = events_of(&w, &task, "improvement.issue_failed");
+    assert!(
+        failed[0].payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("still failing after 1 retries")
+    );
+}
+
+#[test]
+fn covered_findings_comment_new_evidence_only_on_artidezis_issues() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let marked = "Earlier debt.\n\n<!-- artidezi:improvement:att_old:0 -->";
+    w.forge.put_issue(
+        "org/role",
+        forge_issue(
+            70,
+            "Older debt",
+            "artidezi[bot]",
+            "artidezi-improvement",
+            marked,
+        ),
+    );
+    w.forge.put_issue(
+        "org/role",
+        forge_issue(
+            71,
+            "A person's report",
+            "ann",
+            "artidezi-improvement",
+            "Debt.",
+        ),
+    );
+    let findings = r#"{"schema_version": 1, "improvements": [
+     {"kind": "covered", "repository": "role", "issue": 70, "new_evidence": "Also in @ops <b>."},
+     {"kind": "covered", "repository": "role", "issue": 71, "new_evidence": "Also elsewhere."},
+     {"kind": "covered", "repository": "role", "issue": 70}]}"#;
+    let task = undelivered(&mut w, findings);
+    w.forge.lose_next_issue_response("org/role");
+    w.orchestrator.tick_at(later(60)).unwrap();
+    // A person's issue and a reference without new evidence write nothing.
+    assert_eq!(
+        states(&w, &task),
+        vec![
+            ImprovementIssueState::Pending,
+            ImprovementIssueState::Covered,
+            ImprovementIssueState::Covered
+        ]
+    );
+    let covered = events_of(&w, &task, "improvement.covered");
+    assert_eq!(
+        covered[0].payload["reason"],
+        "the issue was not opened by ArtiDezi"
+    );
+    assert_eq!(covered[1].payload["reason"], "no new evidence");
+    assert!(
+        w.forge
+            .list_issue_comments("org/role", 71, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // The lost comment response is recovered by its marker, without a second comment.
+    w.orchestrator.tick_at(later(120)).unwrap();
+    assert_eq!(states(&w, &task)[0], ImprovementIssueState::Covered);
+    let comments = w.forge.list_issue_comments("org/role", 70, None).unwrap();
+    assert_eq!(comments.len(), 1);
+    assert!(comments[0].body.starts_with("Seen again while assessing "));
+    assert!(comments[0].body.contains("Also in @\u{200b}ops &lt;b&gt;."));
+    assert!(comments[0].body.ends_with(&format!(
+        "<!-- artidezi:improvement:{} -->",
+        rows(&w, &task)[0].finding_id
+    )));
+    assert_eq!(events_of(&w, &task, "improvement.comment_planned").len(), 1);
+    assert_eq!(events_of(&w, &task, "improvement.comment_posted").len(), 1);
 }

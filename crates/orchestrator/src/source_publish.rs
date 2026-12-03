@@ -124,7 +124,30 @@ pub(crate) fn plain_note(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn markdown_label(value: &str, limit: usize) -> String {
+/// Agent-written Markdown for a forge page: mentions neutralized, raw HTML escaped and links
+/// limited to HTTP(S).
+pub(crate) fn markdown_prose(value: &str, limit: usize) -> String {
+    let escaped = limited(value, limit)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let mut out = String::with_capacity(escaped.len());
+    let mut rest = escaped.as_str();
+    while let Some(index) = rest.find("](") {
+        let (before, after) = rest.split_at(index + 1);
+        out.push_str(before);
+        let target = after[1..].trim_start().to_ascii_lowercase();
+        if !(target.starts_with("https://") || target.starts_with("http://")) {
+            // A zero-width space keeps the text but breaks the link.
+            out.push('\u{200b}');
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn markdown_label(value: &str, limit: usize) -> String {
     limited(value, limit)
         .replace('\\', "\\\\")
         .replace('`', "\\`")
@@ -204,13 +227,21 @@ fn evidence_source(source: &str, repository: &ResolvedRepository) -> String {
 }
 
 fn evidence_section(result: &AgentResult, repository: &ResolvedRepository) -> String {
-    if result.evidence.is_empty() {
+    evidence_details(&result.evidence, repository)
+}
+
+/// Evidence in a collapsed block, with HTTP(S) sources as links and everything else as code.
+pub(crate) fn evidence_details(
+    evidence: &[artidezi_contract::result::Evidence],
+    repository: &ResolvedRepository,
+) -> String {
+    if evidence.is_empty() {
         return String::new();
     }
-    let count = result.evidence.len();
+    let count = evidence.len();
     let noun = if count == 1 { "item" } else { "items" };
     let mut body = format!("<details>\n<summary>Evidence ({count} {noun})</summary>\n\n");
-    for evidence in &result.evidence {
+    for evidence in evidence {
         let source = evidence_source(&evidence.source, repository);
         let note = plain_note(&evidence.note);
         if note.is_empty() {
@@ -1646,5 +1677,18 @@ mod tests {
         assert!(
             body.contains("### Maintainer question\n\n- Should `legacy_option` remain supported?")
         );
+    }
+
+    #[test]
+    fn prose_escapes_html_mentions_and_links_other_than_http() {
+        let prose = markdown_prose(
+            "Ask @ann.\n\n<!-- artidezi:improvement:x -->\nSee [notes](https://example.org/n), [local](README.md) and [bad]( javascript:alert(1)).",
+            4096,
+        );
+        assert!(prose.contains("Ask @\u{200b}ann.\n\n"));
+        assert!(prose.contains("&lt;!-- artidezi:improvement:x --&gt;"));
+        assert!(prose.contains("[notes](https://example.org/n)"));
+        assert!(prose.contains("[local]\u{200b}(README.md)"));
+        assert!(prose.contains("[bad]\u{200b}( javascript:"));
     }
 }

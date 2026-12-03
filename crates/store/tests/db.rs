@@ -1243,6 +1243,7 @@ fn accepted_findings_settle_once_with_each_finding_id_once() {
         issue_number: None,
         issue_url: None,
         retry_count: 0,
+        next_attempt_at: None,
         declined: false,
         fix_task_id: None,
         created_at: now,
@@ -1265,4 +1266,63 @@ fn accepted_findings_settle_once_with_each_finding_id_once() {
         FindingsState::Processed
     );
     assert!(db.pending_improvement_findings(10).unwrap().is_empty());
+
+    // A temporary failure keeps the row pending until its retry time.
+    let finding_id = &issues[0].finding_id;
+    let later = now + SignedDuration::from_secs(120);
+    let retry = ImprovementIssueChange {
+        state: ImprovementIssueState::Pending,
+        issue: None,
+        retry_count: Some(1),
+        next_attempt_at: Some(later),
+        event: "improvement.retry_scheduled".into(),
+        payload: serde_json::json!({"reason": "outage"}),
+    };
+    assert!(
+        db.change_improvement_issue(finding_id, ImprovementIssueState::Pending, &retry, now)
+            .unwrap()
+    );
+    assert!(
+        db.reportable_improvement_issues(now, 10)
+            .unwrap()
+            .is_empty()
+    );
+    let due = db.reportable_improvement_issues(later, 10).unwrap();
+    assert_eq!(due[0].retry_count, 1);
+    assert!(due[0].next_attempt_at.is_some());
+    let opened = ImprovementIssueChange {
+        state: ImprovementIssueState::Open,
+        issue: Some((7, "https://forge.example.org/org/role/issues/7".into())),
+        retry_count: None,
+        next_attempt_at: None,
+        event: "improvement.issue_opened".into(),
+        payload: serde_json::json!({"number": 7}),
+    };
+    assert!(
+        db.change_improvement_issue(finding_id, ImprovementIssueState::Pending, &opened, later)
+            .unwrap()
+    );
+    // The change and its event happen once.
+    assert!(
+        !db.change_improvement_issue(finding_id, ImprovementIssueState::Pending, &opened, later)
+            .unwrap()
+    );
+    let issue = &db.list_improvement_issues(&task.id).unwrap()[0];
+    assert_eq!(issue.state, ImprovementIssueState::Open);
+    assert_eq!(issue.issue_number, Some(7));
+    assert_eq!(issue.retry_count, 1);
+    assert_eq!(issue.next_attempt_at, None);
+    assert!(
+        db.reportable_improvement_issues(later, 10)
+            .unwrap()
+            .is_empty()
+    );
+    let events = db.list_events(&task.id).unwrap();
+    let opened = events
+        .iter()
+        .filter(|e| e.kind == "improvement.issue_opened")
+        .collect::<Vec<_>>();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].payload["finding_id"], finding_id.as_str());
+    assert_eq!(opened[0].attempt_id.as_deref(), Some(a.id.as_str()));
 }

@@ -144,6 +144,25 @@ impl Db {
         self.connection().list_improvement_issues(task_id)
     }
 
+    pub fn reportable_improvement_issues(
+        &self,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<ImprovementIssue>> {
+        self.connection().reportable_improvement_issues(now, limit)
+    }
+
+    pub fn change_improvement_issue(
+        &self,
+        finding_id: &str,
+        from: ImprovementIssueState,
+        change: &ImprovementIssueChange,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .change_improvement_issue(finding_id, from, change, now)
+    }
+
     pub fn retention_metadata(&self) -> Result<Vec<serde_json::Value>> {
         self.connection().retention_metadata()
     }

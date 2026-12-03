@@ -310,6 +310,7 @@ impl Orchestrator {
                 issue_number: None,
                 issue_url: None,
                 retry_count: 0,
+                next_attempt_at: None,
                 declined: false,
                 fix_task_id: None,
                 created_at: now,

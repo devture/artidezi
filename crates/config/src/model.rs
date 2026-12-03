@@ -520,6 +520,42 @@ impl Forge {
         format!("{}/{remote}/{path}/{number}", self.web_root())
     }
 
+    /// The browser page of a file of `remote` at `commit`, at `line` when given. Each path
+    /// segment is percent-encoded, so the path cannot leave the link.
+    pub fn file_web_url(
+        &self,
+        remote: &str,
+        commit: &str,
+        path: &str,
+        line: Option<u64>,
+    ) -> String {
+        let path = path
+            .split('/')
+            .map(|segment| {
+                segment
+                    .bytes()
+                    .map(|byte| {
+                        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                            char::from(byte).to_string()
+                        } else {
+                            format!("%{byte:02X}")
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let tree = match self.provider {
+            ForgeProvider::Github => "blob",
+            ForgeProvider::Forgejo | ForgeProvider::Fake => "src/commit",
+        };
+        let url = format!("{}/{remote}/{tree}/{commit}/{path}", self.web_root());
+        match line {
+            Some(line) => format!("{url}#L{line}"),
+            None => url,
+        }
+    }
+
     /// Whether `login` is ArtiDezi itself or a configured automation account.
     pub fn automation_login(&self, login: &str) -> bool {
         login.eq_ignore_ascii_case(&self.bot_login)
