@@ -138,12 +138,52 @@ fn evidence_kind(kind: artidezi_contract::result::EvidenceKind) -> &'static str 
 }
 
 pub(crate) fn plain_note(value: &str) -> String {
-    restrict_links(
-        &limited(&value.replace(['\n', '\r'], " "), 600)
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;"),
-    )
+    restrict_links(&escape_html(&unwrap_angle_destinations(&limited(
+        &value.replace(['\n', '\r'], " "),
+        600,
+    ))))
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Where a link destination starts after `]` at `rest[0]`: after `](` for inline links and
+/// images, after `]:` for reference definitions, past the whitespace Markdown allows there.
+fn destination_start(rest: &str) -> usize {
+    match rest[1..].strip_prefix('(') {
+        Some(inline) => rest.len() - inline.trim_start().len(),
+        // A definition's destination follows on the same line, or it is not checked.
+        None => rest.len() - rest[2..].trim_start_matches([' ', '\t']).len(),
+    }
+}
+
+/// Rewrites angle-delimited link destinations (`](<…>)`, `]: <…>`) as plain ones before raw
+/// HTML is escaped. Escaping turns their brackets into `&lt;`/`&gt;`, which Markdown no longer
+/// reads as delimiters but as part of a relative destination, so the allowlist must see the
+/// destination itself. One that a plain destination cannot express (with whitespace or brackets)
+/// stays delimited, is escaped, and then fails the allowlist.
+fn unwrap_angle_destinations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("](").into_iter().chain(rest.find("]:")).min() {
+        let start = index + destination_start(&rest[index..]);
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        if let Some(delimited) = rest.strip_prefix('<')
+            && let Some(end) = delimited.find('>')
+            && !delimited[..end].is_empty()
+            && !delimited[..end].contains(|c: char| c.is_whitespace() || c == '<')
+        {
+            out.push_str(&delimited[..end]);
+            rest = &delimited[end + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Breaks every link destination in HTML-escaped Markdown that is not HTTP(S): inline links and
@@ -157,12 +197,9 @@ fn restrict_links(escaped: &str) -> String {
     while let Some(index) = rest.find("](").into_iter().chain(rest.find("]:")).min() {
         let (before, after) = rest.split_at(index + 1);
         out.push_str(before);
-        let target = match after.strip_prefix('(') {
-            Some(inline) => inline.trim_start(),
-            // A definition's destination follows on the same line, or it is not checked.
-            None => after[1..].trim_start_matches([' ', '\t']),
-        };
-        let target = target.strip_prefix("&lt;").unwrap_or(target);
+        // An escaped `&lt;` is not a delimiter but part of a relative destination: angle-delimited
+        // destinations were unwrapped before escaping, and any left over fail here.
+        let target = &rest[index + destination_start(&rest[index..])..];
         let target = target.get(..8).unwrap_or(target).to_ascii_lowercase();
         if !(target.starts_with("https://") || target.starts_with("http://")) {
             out.push('\u{200b}');
@@ -176,12 +213,9 @@ fn restrict_links(escaped: &str) -> String {
 /// Agent-written Markdown for a forge page: mentions neutralized, raw HTML escaped and links
 /// limited to HTTP(S).
 pub(crate) fn markdown_prose(value: &str, limit: usize) -> String {
-    restrict_links(
-        &limited(value, limit)
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;"),
-    )
+    restrict_links(&escape_html(&unwrap_angle_destinations(&limited(
+        value, limit,
+    ))))
 }
 
 pub(crate) fn markdown_label(value: &str, limit: usize) -> String {
@@ -1848,9 +1882,34 @@ mod tests {
         assert!(prose.contains("[g]\u{200b}: ../../settings"));
         assert!(prose.contains("    [h]\u{200b}: /settings"));
         assert!(prose.contains("&gt; [i]\u{200b}:\n"));
-        assert!(prose.contains("- [j]\u{200b}:\t&lt;../y&gt;"));
-        assert!(prose.contains("[k]: &lt;https://example.org/k&gt;"));
+        assert!(prose.contains("- [j]\u{200b}:\t../y\n"));
+        assert!(prose.contains("[k]: https://example.org/k\n"));
         assert!(prose.contains("[l]: HTTPS://example.org/l"));
+
+        // Escaped angle brackets no longer delimit a destination: Markdown would render
+        // `&lt;https://…&gt;` as a relative link. Delimited destinations are unwrapped before
+        // escaping, and any that cannot be are held to the allowlist like other relative ones.
+        let prose = markdown_prose(
+            "[a](<https://example.org/a>) [b]( <https://example.org/b> \"t\") [c](<../c>) \
+             [d](<https://example.org/d d>) [e](<javascript:alert(1)>)\n\
+             [f]: <https://example.org/f>\n[g]:\t<https://example.org/g g>\n[h]: <../h>",
+            4096,
+        );
+        assert!(prose.contains("[a](https://example.org/a)"), "{prose}");
+        assert!(prose.contains("[b]( https://example.org/b \"t\")"), "{prose}");
+        assert!(prose.contains("[c]\u{200b}(../c)"), "{prose}");
+        assert!(
+            prose.contains("[d]\u{200b}(&lt;https://example.org/d d&gt;)"),
+            "{prose}"
+        );
+        assert!(prose.contains("[e]\u{200b}(javascript:"), "{prose}");
+        assert!(prose.contains("[f]: https://example.org/f\n"), "{prose}");
+        assert!(
+            prose.contains("[g]\u{200b}:\t&lt;https://example.org/g g&gt;"),
+            "{prose}"
+        );
+        assert!(prose.contains("[h]\u{200b}: ../h"), "{prose}");
+        assert!(!prose.contains("](&lt;https") && !prose.contains("]: &lt;https"));
         // Autolinks cannot form: their angle brackets are escaped.
         assert!(markdown_prose("<../../settings>", 100).contains("&lt;../../settings&gt;"));
 
@@ -1860,5 +1919,8 @@ mod tests {
         assert!(note.contains("[a]\u{200b}(../../settings)"));
         assert!(note.contains("[g]\u{200b}: /x"));
         assert!(note.contains("[c](https://example.org)"));
+        let note = plain_note("See [a](<https://example.org/a b>) and [b]: <https://example.org/b>");
+        assert!(note.contains("[a]\u{200b}(&lt;https://example.org/a b&gt;)"), "{note}");
+        assert!(note.contains("[b]: https://example.org/b"), "{note}");
     }
 }
