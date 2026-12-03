@@ -92,6 +92,8 @@ reach. The adapter refuses issue writes outside that set, comments on and closes
 App opened, and checks that a created issue carries its label, because GitHub drops labels a token
 may not set without an error; GitHub creates a missing label with the issue. Issue reads use the
 observation token. A deleted or transferred issue reads as gone, a refused read as inaccessible.
+GitHub also answers 404 or 410 for existing issues when the repository's issues are disabled or not
+readable, so a missing issue reads as gone only when an issue listing of the repository succeeds.
 
 [`source_publish.rs`](../../crates/orchestrator/src/source_publish.rs) verifies frozen and current
 repository identity (provider/API URL/bot/remote/branch), allowed paths, access, handler ownership,

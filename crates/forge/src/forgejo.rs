@@ -1170,9 +1170,25 @@ impl ForgeAdapter for ForgejoForge {
                 "Forgejo refused the read with HTTP {status}"
             ))),
             404 | 410 => {
-                // Only a readable repository tells that the issue itself is gone.
-                let _: serde_json::Value = self.get_json(&format!("/repos/{owner}/{repo}"))?;
-                Ok(IssueLookup::Gone)
+                // Forgejo also answers 404 for an existing issue when the issues unit is disabled
+                // or its access is denied while the repository stays readable. Only a successful
+                // issue listing of the same repository tells that the issue itself is gone; that
+                // listing answers 404 as well when issues are not readable.
+                let listing = format!("/repos/{owner}/{repo}/issues?state=all&type=issues&limit=1");
+                let (status, body) = self.get_status(&listing)?;
+                match status {
+                    200..=299 => Ok(IssueLookup::Gone),
+                    401 | 403 | 404 | 410 => Ok(IssueLookup::Inaccessible(format!(
+                        "the issue was not found and the repository's issue listing answered \
+                         HTTP {status}, so its issues are not readable"
+                    ))),
+                    _ => {
+                        self.check(status, &body, &listing)?;
+                        Err(ForgeError::Other(format!(
+                            "{listing}: unexpected HTTP {status}"
+                        )))
+                    }
+                }
             }
             _ => {
                 self.check(status, &body, &path)?;
@@ -1807,6 +1823,8 @@ mod tests {
 
     #[test]
     fn issue_reads_tell_closed_gone_and_inaccessible_apart() {
+        let listing =
+            |repo: &str| format!("/api/v1/repos/o/{repo}/issues?state=all&type=issues&limit=1");
         let url = serve_routes(vec![
             (
                 "GET",
@@ -1826,11 +1844,20 @@ mod tests {
                 403,
                 json!({"message": "forbidden"}),
             ),
+            ("GET", listing("r"), 200, json!([])),
+            // The issues unit is disabled or denied: the repository stays readable, but the
+            // issue and the issue listing both answer 404.
             (
                 "GET",
-                "/api/v1/repos/o/r".into(),
-                200,
-                json!({"full_name": "o/r"}),
+                "/api/v1/repos/o/no-issues/issues/2".into(),
+                404,
+                json!({"message": "not found"}),
+            ),
+            (
+                "GET",
+                listing("no-issues"),
+                404,
+                json!({"message": "not found"}),
             ),
             (
                 "GET",
@@ -1838,11 +1865,18 @@ mod tests {
                 404,
                 json!({"message": "not found"}),
             ),
+            ("GET", listing("gone"), 404, json!({"message": "not found"})),
             (
                 "GET",
-                "/api/v1/repos/o/gone".into(),
+                "/api/v1/repos/o/down/issues/2".into(),
                 404,
                 json!({"message": "not found"}),
+            ),
+            (
+                "GET",
+                listing("down"),
+                500,
+                json!({"message": "unavailable"}),
             ),
         ]);
         let forge = ForgejoForge::new(&url, "token", "artidezi");
@@ -1861,8 +1895,17 @@ mod tests {
             forge.get_issue("o/r", 3).unwrap(),
             IssueLookup::Inaccessible(_)
         ));
-        // A repository that is not readable says nothing about its issues.
-        assert!(forge.get_issue("o/gone", 2).is_err());
+        // Without readable issues, a missing issue proves nothing.
+        for repo in ["o/no-issues", "o/gone"] {
+            assert!(
+                matches!(
+                    forge.get_issue(repo, 2).unwrap(),
+                    IssueLookup::Inaccessible(_)
+                ),
+                "{repo}"
+            );
+        }
+        assert!(forge.get_issue("o/down", 2).is_err());
     }
 
     #[test]

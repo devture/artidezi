@@ -1036,6 +1036,32 @@ fn forgejo_improvement_issue_contract() {
         forge.get_issue(&remote, opened[2]).unwrap(),
         IssueLookup::Gone
     );
+    // With the issues unit disabled, the repository stays readable but Forgejo answers 404 for
+    // existing issues too: neither an existing nor a deleted issue may then read as gone.
+    let set_issues = |enabled: bool| {
+        api_as(
+            &url,
+            &token,
+            "PATCH",
+            &format!("/repos/{remote}"),
+            serde_json::json!({"has_issues": enabled}),
+        )
+    };
+    set_issues(false);
+    for number in [opened[3], opened[2]] {
+        assert!(
+            matches!(
+                forge.get_issue(&remote, number).unwrap(),
+                IssueLookup::Inaccessible(_)
+            ),
+            "#{number}"
+        );
+    }
+    set_issues(true);
+    assert!(matches!(
+        forge.get_issue(&remote, opened[3]).unwrap(),
+        IssueLookup::Found(_)
+    ));
     let listed = forge.list_open_issues_with_label(&remote, label).unwrap();
     assert_eq!(listed.len(), opened.len() - 3 + 1);
 

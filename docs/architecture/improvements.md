@@ -310,7 +310,10 @@ ArtiDezi reconciles every row whose issue is not known to be closed, report-only
 included, on each discovery scan of
 its project: one complete listing of the label's open issues per repository, then an individual
 read of each recorded issue missing from it. The read tells closed (with the closing time), open
-without the label, deleted (not found) and inaccessible apart. Closed, unlabelled and deleted rows
+without the label, deleted (not found) and inaccessible apart. Forges also answer "not found" for
+existing issues when the repository's issues are disabled or not readable to the bot, so an issue
+counts as deleted only when an issue listing of the same repository succeeds; otherwise the read is
+inaccessible. Closed, unlabelled and deleted rows
 end as `closed`, `unlabelled` and `gone`; an inaccessible read keeps the last state and is retried on
 the next scan, shown on the row.
 

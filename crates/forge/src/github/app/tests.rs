@@ -1283,6 +1283,42 @@ fn issue_listings_are_complete_and_reads_tell_states_apart() {
     }
     assert_eq!(forge.get_issue("org/app", 6000).unwrap(), IssueLookup::Gone);
     assert_eq!(forge.get_issue("org/app", 6001).unwrap(), IssueLookup::Gone);
+    // With issues disabled GitHub answers 410 for existing issues and for the listing alike, and
+    // 404 when the issues are not readable: a missing issue then proves nothing.
+    for (status, message) in [
+        (410, "Issues are disabled for this repo"),
+        (404, "Not Found"),
+    ] {
+        let mut state = fixture.state.lock().unwrap();
+        state.overrides.insert(
+            "/repos/org/app/issues?state=all&per_page=1&page=1".into(),
+            Reply::new(status, json!({ "message": message })),
+        );
+        state.overrides.insert(
+            format!("/repos/org/app/issues/{}", opened[1]),
+            Reply::new(status, json!({ "message": message })),
+        );
+        drop(state);
+        for number in [opened[1], 5000, 6000] {
+            assert!(
+                matches!(
+                    forge.get_issue("org/app", number).unwrap(),
+                    IssueLookup::Inaccessible(_)
+                ),
+                "{status} #{number}"
+            );
+        }
+    }
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state
+            .overrides
+            .remove("/repos/org/app/issues?state=all&per_page=1&page=1");
+        state
+            .overrides
+            .remove(&format!("/repos/org/app/issues/{}", opened[1]));
+    }
+    // A refusal comes last: it backs the client off.
     fixture.state.lock().unwrap().overrides.insert(
         "/repos/org/app/issues/6002".into(),
         Reply::new(

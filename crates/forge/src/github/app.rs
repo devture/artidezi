@@ -1291,25 +1291,43 @@ impl ForgeAdapter for GithubForge {
         if number == 0 {
             return Err(invalid("issue number must be positive"));
         }
-        // The repository itself was read first, so a missing issue is gone from it.
         self.read_as(remote, TokenScope::Observation, |reader| {
-            match reader.get::<IssueRecord>(&format!("/repos/{remote}/issues/{number}")) {
-                Ok(record) if record.number == number => {
-                    Ok(IssueLookup::Found(record.into_issue()?))
-                }
-                Ok(_) => Err(invalid("GitHub returned another issue")),
-                Err(ForgeError::NotFound { .. }) => Ok(IssueLookup::Gone),
-                // 410 for a deleted issue; a redirect for one moved to another repository.
-                Err(ForgeError::Other(reason))
-                    if reason.starts_with("GitHub HTTP 410")
-                        || reason.starts_with("GitHub HTTP 3") =>
+            let not_found =
+                match reader.get::<IssueRecord>(&format!("/repos/{remote}/issues/{number}")) {
+                    Ok(record) if record.number == number => {
+                        return Ok(IssueLookup::Found(record.into_issue()?));
+                    }
+                    Ok(_) => return Err(invalid("GitHub returned another issue")),
+                    Err(error) if not_found_or_moved(&error) => error,
+                    Err(ForgeError::RetryAfter {
+                        cause: RetryCause::Refused,
+                        ..
+                    }) => return Ok(IssueLookup::Inaccessible("GitHub refused the read".into())),
+                    Err(error) => return Err(error),
+                };
+            // 404 for a missing issue, 410 for a deleted one and a redirect for one moved to
+            // another repository; but GitHub also answers 410 when the repository's issues are
+            // disabled, and 404 when they are not readable. Only a successful issue listing of
+            // the same repository tells that this issue itself is gone.
+            match reader.get::<Vec<serde_json::Value>>(&format!(
+                "/repos/{remote}/issues?state=all&per_page=1&page=1"
+            )) {
+                Ok(_) => Ok(IssueLookup::Gone),
+                Err(error)
+                    if not_found_or_moved(&error)
+                        || matches!(
+                            error,
+                            ForgeError::RetryAfter {
+                                cause: RetryCause::Refused,
+                                ..
+                            }
+                        ) =>
                 {
-                    Ok(IssueLookup::Gone)
+                    Ok(IssueLookup::Inaccessible(format!(
+                        "the issue read answered {not_found} and the repository's issue listing \
+                         {error}, so its issues are not readable"
+                    )))
                 }
-                Err(ForgeError::RetryAfter {
-                    cause: RetryCause::Refused,
-                    ..
-                }) => Ok(IssueLookup::Inaccessible("GitHub refused the read".into())),
                 Err(error) => Err(error),
             }
         })
@@ -1559,6 +1577,17 @@ fn invalid(message: &str) -> ForgeError {
 }
 fn read_only() -> ForgeError {
     invalid("GitHub operation is disabled by the adapter or repository publication scope")
+}
+
+/// Not found (404), deleted or disabled (410), or moved (3xx).
+fn not_found_or_moved(error: &ForgeError) -> bool {
+    match error {
+        ForgeError::NotFound { .. } => true,
+        ForgeError::Other(reason) => {
+            reason.starts_with("GitHub HTTP 410") || reason.starts_with("GitHub HTTP 3")
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
