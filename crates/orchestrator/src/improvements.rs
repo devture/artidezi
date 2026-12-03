@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 
 use artidezi_config::ResolvedProjectPolicy;
 use artidezi_config::model::DeliveryMode;
+use artidezi_config::resolve::ResolvedRepository;
 use artidezi_contract::common::{Outcome, RepositoryAccess, RepositoryId};
 use artidezi_contract::improvements::{
     Finding, IssueSnapshot, SNAPSHOT_AUTHOR_MAX_BYTES, SNAPSHOT_MAX_BODY_BYTES,
@@ -91,12 +92,75 @@ pub(crate) struct Listing {
     pub(crate) omitted: u32,
 }
 
-/// A cached listing that task preparation may use: complete, by the same bot and no older than
-/// [`SNAPSHOT_MAX_AGE`].
+/// The forge instance that issue reads belong to: an issue number, its author and ArtiDezi's
+/// ownership mean something only on the instance they were read from.
+#[derive(Clone, Debug)]
+pub(crate) struct ForgeInstance {
+    pub(crate) provider: String,
+    /// Without a trailing slash.
+    pub(crate) api_base_url: String,
+    pub(crate) bot_login: String,
+}
+
+impl ForgeInstance {
+    /// The instance a forge is configured with now.
+    pub(crate) fn configured(forge: &artidezi_config::model::Forge) -> Self {
+        Self {
+            provider: forge.provider.as_str().into(),
+            api_base_url: forge.api_base_url.trim_end_matches('/').into(),
+            bot_login: forge.bot_login.clone(),
+        }
+    }
+
+    /// The instance a repository was resolved against. Policies frozen before the API base URL
+    /// and bot login were recorded fall back to the forge's current ones.
+    pub(crate) fn frozen(
+        repository: &ResolvedRepository,
+        config: &artidezi_config::Config,
+    ) -> Option<Self> {
+        let current = config.forges.get(&repository.forge).map(Self::configured);
+        Some(Self {
+            provider: repository.forge_provider.as_str().into(),
+            api_base_url: match &repository.forge_api_base_url {
+                Some(url) => url.trim_end_matches('/').into(),
+                None => current.as_ref()?.api_base_url.clone(),
+            },
+            bot_login: match &repository.forge_bot_login {
+                Some(login) => login.clone(),
+                None => current?.bot_login,
+            },
+        })
+    }
+
+    /// The instance a cached listing was taken from.
+    fn of_listing(cached: &ImprovementIssueSnapshot) -> Self {
+        Self {
+            provider: cached.provider.clone(),
+            api_base_url: cached.api_base_url.trim_end_matches('/').into(),
+            bot_login: cached.bot_login.clone(),
+        }
+    }
+
+    /// Why reads from `self` do not count for `wanted`, if they do not.
+    pub(crate) fn mismatch(&self, wanted: &Self) -> Option<&'static str> {
+        if self.provider != wanted.provider
+            || self.api_base_url.trim_end_matches('/') != wanted.api_base_url.trim_end_matches('/')
+        {
+            Some("another forge instance")
+        } else if !self.bot_login.eq_ignore_ascii_case(&wanted.bot_login) {
+            Some("another bot login")
+        } else {
+            None
+        }
+    }
+}
+
+/// A cached listing that task preparation may use: complete, from the same forge instance and
+/// bot, and no older than [`SNAPSHOT_MAX_AGE`].
 fn current_listing(
     id: &RepositoryId,
     cached: Option<ImprovementIssueSnapshot>,
-    bot_login: &str,
+    instance: &ForgeInstance,
     now: Timestamp,
 ) -> std::result::Result<Listing, String> {
     let Some(cached) = cached else {
@@ -107,17 +171,16 @@ fn current_listing(
         .as_deref()
         .map(|failure| format!(" (the last listing failed: {failure})"))
         .unwrap_or_default();
+    // Issue numbers and ownership of another instance say nothing about this one.
+    if let Some(other) = ForgeInstance::of_listing(&cached).mismatch(instance) {
+        return Err(format!("the issue listing of {id} was taken for {other}"));
+    }
     let (Some(issues), Some(listed_at)) = (cached.issues, cached.listed_at) else {
         return Err(format!("the issue listing of {id} failed{failure}"));
     };
     if listed_at > now || now.duration_since(listed_at) > SNAPSHOT_MAX_AGE {
         return Err(format!(
             "the issue listing of {id} is out of date (listed at {listed_at}){failure}"
-        ));
-    }
-    if !cached.bot_login.eq_ignore_ascii_case(bot_login) {
-        return Err(format!(
-            "the issue listing of {id} was taken for another bot login"
         ));
     }
     Ok(Listing {
@@ -234,16 +297,8 @@ impl Orchestrator {
                 .repositories
                 .get(id.as_str())
                 .ok_or_else(|| format!("repository {id} is not in the task's policy"))?;
-            let bot_login = repository
-                .forge_bot_login
-                .clone()
-                .or_else(|| {
-                    self.config
-                        .forges
-                        .get(&repository.forge)
-                        .map(|forge| forge.bot_login.clone())
-                })
-                .unwrap_or_default();
+            let instance = ForgeInstance::frozen(repository, &self.config)
+                .ok_or_else(|| format!("the forge of {id} is no longer configured"))?;
             let cached = self
                 .db
                 .improvement_issue_snapshot(
@@ -252,7 +307,7 @@ impl Orchestrator {
                     &improvements.label,
                 )
                 .map_err(|error| format!("the issue listing of {id} cannot be read: {error}"))?;
-            listed.push((id.clone(), current_listing(id, cached, &bot_login, now)?));
+            listed.push((id.clone(), current_listing(id, cached, &instance, now)?));
         }
         Ok(bound_snapshot(listed))
     }
@@ -433,7 +488,19 @@ impl Pass<'_> {
         db.retain_improvement_issue_snapshots(&wanted)?;
         let mut due = Vec::new();
         for key in wanted {
-            let cached = db.improvement_issue_snapshot(&key.0, &key.1, &key.2)?;
+            let mut cached = db.improvement_issue_snapshot(&key.0, &key.1, &key.2)?;
+            // A listing of another instance than the configured one, or for another bot, is
+            // dropped and taken again at once: task preparation must never freeze it.
+            if let Some(stale) = &cached
+                && config.forges.get(&key.0).is_none_or(|forge| {
+                    ForgeInstance::of_listing(stale)
+                        .mismatch(&ForgeInstance::configured(forge))
+                        .is_some()
+                })
+            {
+                db.forget_improvement_issue_snapshot(&key.0, &key.1, &key.2)?;
+                cached = None;
+            }
             let attempted = cached.as_ref().map(|cached| cached.attempted_at);
             if cached.as_ref().is_none_or(|cached| {
                 cached.refresh_due
@@ -453,11 +520,9 @@ impl Pass<'_> {
             let remote = remotes
                 .remove(&(forge.clone(), remote.clone(), label.clone()))
                 .unwrap_or(remote);
-            let bot_login = config
-                .forges
-                .get(&forge)
-                .map(|forge| forge.bot_login.clone())
-                .unwrap_or_default();
+            let Some(instance) = config.forges.get(&forge).map(ForgeInstance::configured) else {
+                continue;
+            };
             let started = now;
             let listed = self
                 .client(&forge)
@@ -466,7 +531,9 @@ impl Pass<'_> {
                 forge,
                 remote: remote.clone(),
                 label,
-                bot_login,
+                bot_login: instance.bot_login,
+                provider: instance.provider,
+                api_base_url: instance.api_base_url,
                 issues: None,
                 omitted: 0,
                 listed_at: None,
@@ -517,6 +584,73 @@ mod tests {
             body: "b".repeat(body_bytes),
             body_truncated: false,
         }
+    }
+
+    #[test]
+    fn listings_count_only_for_their_instance_and_bot() {
+        let instance = ForgeInstance {
+            provider: "forgejo".into(),
+            api_base_url: "https://forge.example.org/api/v1".into(),
+            bot_login: "artidezi".into(),
+        };
+        let now = Timestamp::now();
+        let cached = ImprovementIssueSnapshot {
+            forge: "forge".into(),
+            remote: "org/app".into(),
+            label: "artidezi-improvement".into(),
+            bot_login: "ArtiDezi".into(),
+            provider: "forgejo".into(),
+            api_base_url: "https://forge.example.org/api/v1".into(),
+            issues: Some(vec![issue(1, 10)]),
+            omitted: 0,
+            listed_at: Some(now),
+            attempted_at: now,
+            failure: None,
+            refresh_due: false,
+        };
+        let id: RepositoryId = "app".into();
+        let wanted = |instance: &ForgeInstance| {
+            current_listing(&id, Some(cached.clone()), instance, now).map(|l| l.issues.len())
+        };
+        // A trailing slash and the login's case do not matter.
+        let same = ForgeInstance {
+            api_base_url: "https://forge.example.org/api/v1/".into(),
+            ..instance.clone()
+        };
+        assert_eq!(wanted(&same), Ok(1));
+        for (other, reason) in [
+            (
+                ForgeInstance {
+                    api_base_url: "https://other.example.org/api/v1".into(),
+                    ..instance.clone()
+                },
+                "another forge instance",
+            ),
+            (
+                ForgeInstance {
+                    provider: "github".into(),
+                    ..instance.clone()
+                },
+                "another forge instance",
+            ),
+            (
+                ForgeInstance {
+                    bot_login: "someone".into(),
+                    ..instance.clone()
+                },
+                "another bot login",
+            ),
+        ] {
+            let error = wanted(&other).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        // Listings stored before the instance was recorded match none.
+        let legacy = ImprovementIssueSnapshot {
+            provider: String::new(),
+            api_base_url: String::new(),
+            ..cached.clone()
+        };
+        assert!(current_listing(&id, Some(legacy), &instance, now).is_err());
     }
 
     #[test]

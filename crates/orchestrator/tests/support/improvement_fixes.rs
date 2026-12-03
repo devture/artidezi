@@ -1005,14 +1005,26 @@ fn an_unresolved_fix_publication_keeps_its_slot_until_its_branch_is_read() {
 
 /// A fix on a GitHub forge, published and merged; returns the fix task.
 fn merged_github_fix(w: &mut World, keep_improvements: bool) -> Task {
-    let task = landed(w, ONE_FINDING);
-    let forge = rows(w, &task)[0].forge.clone();
+    // Before the assessment, as `landed` would do it: the forge's instance, provider included,
+    // is frozen for its issues.
+    enable(w, PullRequestMode::Publish);
+    grant(w);
     w.orchestrator
         .config
         .forges
-        .get_mut(&forge)
+        .get_mut("fake")
         .unwrap()
         .provider = artidezi_config::model::ForgeProvider::Github;
+    let task = assess(w);
+    let script = agent(w, "approve_untouched", Some(ONE_FINDING));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let report = pass(&mut w.orchestrator, Timestamp::now());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let source = source_pull(w, &task);
+    merge_as_person(w, "org/role", source.number);
+    let report = pass(&mut w.orchestrator, later(5));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(rows(w, &task).iter().all(|row| row.gate.is_some()));
     pass(&mut w.orchestrator, later(10));
     let fix = {
         let script = fix_agent(w, "fix.sh");
@@ -1138,6 +1150,59 @@ fn admission_uses_the_reporters_recent_read_of_the_issue_and_waits_without_one()
     assert!(prompt.contains("Latest comments, oldest first (20 of 25):"));
     assert!(prompt.contains("Note 06") && prompt.contains("Note 25"));
     assert!(!prompt.contains("Note 05"));
+}
+
+#[test]
+fn issue_reads_and_admission_need_the_forge_instance_the_issue_was_opened_on() {
+    let repoint = |w: &mut World, url: &str| {
+        w.orchestrator
+            .config
+            .forges
+            .get_mut("fake")
+            .unwrap()
+            .api_base_url = url.into();
+    };
+    let mut w = World::new();
+    let task = reported(&mut w, ONE_FINDING);
+    let finding = rows(&w, &task)[0].finding_id.clone();
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    let source = source_pull(&w, &task);
+    merge_as_person(&w, "org/role", source.number);
+    // Read on the right instance, then the forge points at another one with the same bot login:
+    // the row's issue number names another issue there, so admission leaves it out.
+    pass(&mut w.orchestrator, later(5));
+    assert!(
+        w.orchestrator
+            .db
+            .fix_context(&finding)
+            .unwrap()
+            .unwrap()
+            .0
+            .foreign
+            .is_none()
+    );
+    repoint(&mut w, "https://forge.example.org/api/v1");
+    w.orchestrator.tick_at(later(6)).unwrap();
+    assert!(fix_tasks(&w, &task)[0].is_none());
+    // The reporter's next read reads nothing there and records why.
+    pass(&mut w.orchestrator, later(20));
+    let (context, _) = w.orchestrator.db.fix_context(&finding).unwrap().unwrap();
+    assert!(
+        context
+            .foreign
+            .as_deref()
+            .is_some_and(|reason| reason.contains("another forge instance")),
+        "{context:?}"
+    );
+    assert!(context.title.is_empty() && context.body.is_empty());
+    w.orchestrator.tick_at(later(21)).unwrap();
+    assert!(fix_tasks(&w, &task)[0].is_none());
+
+    // Pointed back, read again and admitted.
+    repoint(&mut w, &original);
+    pass(&mut w.orchestrator, later(35));
+    w.orchestrator.tick_at(later(36)).unwrap();
+    assert!(fix_tasks(&w, &task)[0].is_some());
 }
 
 #[test]

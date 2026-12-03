@@ -750,7 +750,7 @@ impl ConnectionDb {
             .conn
             .query_row(
                 "SELECT forge, remote, label, bot_login, issues, omitted, listed_at, attempted_at,
-                     failure, refresh_due
+                     failure, refresh_due, provider, api_base_url
                  FROM improvement_issue_snapshots
                  WHERE forge = ?1 AND remote = ?2 AND label = ?3",
                 params![forge, remote.to_lowercase(), label],
@@ -766,6 +766,8 @@ impl ConnectionDb {
                         row.get::<_, String>(7)?,
                         row.get::<_, Option<String>>(8)?,
                         row.get::<_, bool>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, String>(11)?,
                     ))
                 },
             )
@@ -781,6 +783,8 @@ impl ConnectionDb {
             attempted_at,
             failure,
             refresh_due,
+            provider,
+            api_base_url,
         )) = row
         else {
             return Ok(None);
@@ -790,6 +794,8 @@ impl ConnectionDb {
             remote,
             label,
             bot_login,
+            provider,
+            api_base_url,
             issues: issues
                 .map(|issues| serde_json::from_str(&issues))
                 .transpose()?,
@@ -802,7 +808,8 @@ impl ConnectionDb {
     }
 
     /// Stores a complete listing, or records a failed one while keeping the last complete
-    /// listing. Either way the requested refresh is done.
+    /// listing with the instance and login it was taken for. Either way the requested refresh is
+    /// done.
     pub fn store_improvement_issue_snapshot(
         &self,
         snapshot: &ImprovementIssueSnapshot,
@@ -815,10 +822,13 @@ impl ConnectionDb {
         self.conn.execute(
             "INSERT INTO improvement_issue_snapshots
                  (forge, remote, label, bot_login, issues, omitted, listed_at, attempted_at, failure,
-                  refresh_due)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
+                  refresh_due, provider, api_base_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)
              ON CONFLICT (forge, remote, label) DO UPDATE SET
                  bot_login = CASE WHEN excluded.issues IS NULL THEN bot_login ELSE excluded.bot_login END,
+                 provider = CASE WHEN excluded.issues IS NULL THEN provider ELSE excluded.provider END,
+                 api_base_url =
+                     CASE WHEN excluded.issues IS NULL THEN api_base_url ELSE excluded.api_base_url END,
                  issues = COALESCE(excluded.issues, issues),
                  omitted = CASE WHEN excluded.issues IS NULL THEN omitted ELSE excluded.omitted END,
                  listed_at = COALESCE(excluded.listed_at, listed_at),
@@ -835,7 +845,25 @@ impl ConnectionDb {
                 snapshot.listed_at.map(ts),
                 ts(snapshot.attempted_at),
                 snapshot.failure,
+                snapshot.provider,
+                snapshot.api_base_url.trim_end_matches('/'),
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Drops one cached listing, for example one taken from another forge instance than the one
+    /// configured now.
+    pub fn forget_improvement_issue_snapshot(
+        &self,
+        forge: &str,
+        remote: &str,
+        label: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM improvement_issue_snapshots
+             WHERE forge = ?1 AND remote = ?2 AND label = ?3",
+            params![forge, remote.to_lowercase(), label],
         )?;
         Ok(())
     }

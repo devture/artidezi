@@ -594,6 +594,15 @@ pub enum ForgeProvider {
 }
 
 impl ForgeProvider {
+    /// The provider's configuration name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Forgejo => "forgejo",
+            Self::Fake => "fake",
+        }
+    }
+
     /// Whether this provider's adapter can open, comment on and close improvement issues.
     /// Exhaustive, so that a new provider has to decide.
     pub fn writes_issues(self) -> bool {

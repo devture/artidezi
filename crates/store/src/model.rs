@@ -1330,7 +1330,8 @@ impl FindingsState {
 }
 
 /// The improvement reporter's cached listing of a label's open issues in one repository; see
-/// migration `0027_improvement_issue_snapshots.sql`.
+/// migrations `0027_improvement_issue_snapshots.sql` and
+/// `0029_improvement_issue_snapshot_identity.sql`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImprovementIssueSnapshot {
     pub forge: String,
@@ -1339,6 +1340,12 @@ pub struct ImprovementIssueSnapshot {
     pub label: String,
     /// The login `opened_by_artidezi` was judged for.
     pub bot_login: String,
+    /// The provider of the forge instance the listing was taken from, as configured (for example
+    /// `github`); empty for listings stored before it was recorded.
+    pub provider: String,
+    /// The API base URL of that instance, without a trailing slash; empty for listings stored
+    /// before it was recorded.
+    pub api_base_url: String,
     /// Newest first, bounded per repository. `None` until a listing succeeded.
     pub issues: Option<Vec<artidezi_contract::improvements::SnapshotIssue>>,
     /// Open labelled issues left out of `issues`.

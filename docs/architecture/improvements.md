@@ -116,17 +116,23 @@ operation, and a slow issue forge must not keep a verdict waiting there. The
 [reporting job](#reporting-is-its-own-delivery) instead keeps a cached labelled-issue listing per
 repository that may receive issues, for every project with improvements, stored in SQLite with the
 time it was taken (`improvement_issue_snapshots`) and already bounded per repository as above. Each
-pass lists a repository again, last in the pass, when the job opened or closed an issue there since,
-and otherwise at most every five minutes; a listing waiting for a known backoff is skipped. A failed
-listing keeps the last complete one and records why. Preparation freezes the cached listings into
-the job when every one exists, was complete and is at most an hour old. Forges page these listings by offset, so an issue that closes on an earlier page while
+listing records the forge instance it was taken from (provider and API base URL) and the bot login
+that ownership was judged for: an issue number and ArtiDezi's ownership mean nothing on another
+instance. Each pass lists a repository again, last in the pass, when the job opened or closed an
+issue there since, and otherwise at most every five minutes; a listing waiting for a known backoff
+is skipped. A listing whose instance or bot login is not the forge's configured one is dropped and
+taken again in the same pass. A failed listing keeps the last complete one, with the instance it
+was taken from, and records why. Preparation freezes the cached listings into the job when every
+one exists, was complete, is at most an hour old and was taken from the instance and bot login the
+task's repository was resolved against. Forges page these listings by offset, so an issue that closes on an earlier page while
 later ones are read would hide another, even if it reopens before the read ends: a listing of more
 than one page requests every page again after the last one, the last included (conditionally on
 GitHub, where an unchanged page costs no rate limit), and starts over when one changed, at most
 three times, then fails as temporary rather than return an incomplete listing. A page counts as
 changed when any of its issues did, not only when it lists different ones: on GitHub its ETag
 differs, on Forgejo an issue's number or update time, which a close and a reopen both move. The same applies to every issue and issue-comment listing of this feature. If a repository's
-listing is missing, has never completed or is older than an hour, the job is prepared without the
+listing is missing, has never completed, is older than an hour or belongs to another instance or
+bot login, the job is prepared without the
 `improvements` section, the agent is not offered findings, and the task page says why ("Not offered:
 the issue listing of app is out of date", with the last failure when there is one). The assessment
 itself is never delayed for it.
@@ -356,7 +362,10 @@ is ten minutes old: the issue must still be open, labelled and the planned issue
 the marker, and the read keeps its title, body and latest 20 comments (on GitHub only the comment
 pages holding those; Forgejo and Gitea do not page an issue's comments, so they list them all). An
 issue that ended ends its row as reconciliation does; one that is no longer ArtiDezi's is stored as
-such. Admission builds each task from that stored read when it is at most 30 minutes old, and
+such. When the forge's configured instance (provider, API base URL or bot login) is no longer the
+one the assessment froze for the row, nothing is read: the row's issue number would name another
+issue there, so the row is stored as no longer ArtiDezi's, and admission checks the same before it
+uses an older read. Admission builds each task from that stored read when it is at most 30 minutes old, and
 otherwise lets the batch wait for the next pass; a row whose issue is no longer ArtiDezi's is left
 out until a person acts. The transaction that admits the batch checks again that every row still
 waits and that its issue was not read again since the read its task was built from. **Try again**
@@ -532,7 +541,8 @@ repository and frozen forge identity, kind (fix or report-only), entry (`new`, o
 the issue it names), title, state, issue number and URL, retry count and next retry time, declined
 flag, current fix task, last observation and its result. Migration
 `0027_improvement_issue_snapshots.sql` adds the reporting job's cached issue listings
-(`improvement_issue_snapshots`, per forge, repository and label). Migration
+(`improvement_issue_snapshots`, per forge, repository and label);
+`0029_improvement_issue_snapshot_identity.sql` adds the instance each was taken from. Migration
 `0028_improvement_fix_contexts.sql` adds the reporting job's read of a waiting fix row's issue to
 its row (`fix_context`, `fix_context_read_at`). Events remain the
 audit trail; the table is the index the reporting step, scheduler, page and attention projection

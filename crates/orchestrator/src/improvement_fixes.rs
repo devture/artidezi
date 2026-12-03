@@ -528,6 +528,24 @@ impl Pass<'_> {
             .get(&row.forge)
             .map(|forge| forge.bot_login.clone())
             .ok_or_else(|| invalid("the forge is no longer configured"))?;
+        // On another instance the row's number names another issue: nothing is read there, and
+        // admission leaves the row out.
+        let assessment = db.get_task(&row.task_id)?;
+        let assessed: ResolvedProjectPolicy = serde_json::from_str(&assessment.policy_snapshot)
+            .map_err(|e| invalid(e.to_string()))?;
+        if let Some(reason) = crate::fix_tasks::instance_changed(&self.state.config, &assessed, row)
+        {
+            let context = FixContext {
+                url: String::new(),
+                title: String::new(),
+                body: String::new(),
+                comments: Vec::new(),
+                total_comments: 0,
+                foreign: Some(reason),
+            };
+            db.store_fix_context(&row.finding_id, &context, now)?;
+            return Ok(());
+        }
         let lookup = self.client(&row.forge)?.get_issue(&row.remote, number)?;
         // Forges also answer "not found" when the repository's issues are not readable: an issue
         // counts as gone only when a listing of the same repository succeeds.

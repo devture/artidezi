@@ -139,6 +139,16 @@ impl Db {
         self.connection().store_improvement_issue_snapshot(snapshot)
     }
 
+    pub fn forget_improvement_issue_snapshot(
+        &self,
+        forge: &str,
+        remote: &str,
+        label: &str,
+    ) -> Result<()> {
+        self.connection()
+            .forget_improvement_issue_snapshot(forge, remote, label)
+    }
+
     pub fn request_improvement_issue_snapshot_refresh(
         &self,
         forge: &str,

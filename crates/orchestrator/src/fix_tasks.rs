@@ -21,7 +21,7 @@ use artidezi_store::model::*;
 use artidezi_store::new_id;
 
 use crate::improvement_issues::{Pass, finding_marker, stored_finding};
-use crate::improvements::standalone_marker;
+use crate::improvements::{ForgeInstance, standalone_marker};
 use crate::source_publish::{evidence_details, limited, markdown_prose, plain_note};
 use crate::{Orchestrator, OrchestratorError, Result};
 use artidezi_contract::common::CommitSha;
@@ -213,6 +213,28 @@ pub(crate) fn standing(
     }
 }
 
+/// Why the forge configured now is not the instance a row's issue was opened on, if it is not: the
+/// row's issue number then names another issue there, or none. `assessed` is the policy of the
+/// row's assessment, which froze the instance.
+pub(crate) fn instance_changed(
+    config: &artidezi_config::Config,
+    assessed: &ResolvedProjectPolicy,
+    row: &ImprovementIssue,
+) -> Option<String> {
+    let changed = || Some(format!("{} is now another forge instance", row.forge));
+    let frozen = assessed
+        .repositories
+        .get(&row.repository_id)
+        .filter(|repository| repository.forge == row.forge)
+        .and_then(|repository| ForgeInstance::frozen(repository, config));
+    let (Some(frozen), Some(forge)) = (frozen, config.forges.get(&row.forge)) else {
+        return changed();
+    };
+    ForgeInstance::configured(forge)
+        .mismatch(&frozen)
+        .and_then(|_| changed())
+}
+
 /// How long the reread of a fix task's issue before an effect may take; see
 /// [`Orchestrator::fix_issue_read_deadline`].
 pub(crate) const FIX_ISSUE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -351,6 +373,10 @@ impl Orchestrator {
         let assessment = self.db.get_task(&row.task_id)?;
         let assessed: ResolvedProjectPolicy = serde_json::from_str(&assessment.policy_snapshot)
             .map_err(|e| invalid(e.to_string()))?;
+        // The read may predate a change of the forge's instance: it is of another issue then.
+        if instance_changed(&self.config, &assessed, row).is_some() {
+            return Ok(Prepared::Foreign);
+        }
         let Finding::New(finding) = stored_finding(&self.db, &self.artifacts, row)? else {
             return Err(invalid("only new findings have issues to fix"));
         };

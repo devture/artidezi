@@ -574,6 +574,74 @@ fn preparation_freezes_the_reporting_jobs_listing_without_an_issue_request() {
     assert!(not_offered_reason(&w, &task).contains("was not taken yet"));
 }
 
+#[test]
+fn listings_count_only_for_the_forge_instance_they_were_taken_from() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    let own = "What.\n\n<!-- artidezi:improvement:att_old:0 -->";
+    w.forge.put_issue(
+        "org/role",
+        forge_issue(
+            40,
+            "Older debt",
+            "artidezi[bot]",
+            "artidezi-improvement",
+            own,
+        ),
+    );
+    list_issues(&w, Timestamp::now());
+    let cached = w
+        .orchestrator
+        .db
+        .improvement_issue_snapshot("fake", "org/role", "artidezi-improvement")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.provider, "fake");
+    let old_url = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    assert_eq!(cached.api_base_url, old_url.trim_end_matches('/'));
+
+    // The forge now points at another instance with the same bot login: the old instance's
+    // issues and their ownership are not frozen into a job resolved against the new one.
+    w.orchestrator
+        .config
+        .forges
+        .get_mut("fake")
+        .unwrap()
+        .api_base_url = "https://forge.example.org/api/v1".into();
+    let task = scan_update(&mut w, "renovate/update");
+    assert_eq!(offered_numbers(&w, &task), None);
+    assert!(
+        not_offered_reason(&w, &task).contains("another forge instance"),
+        "{}",
+        not_offered_reason(&w, &task)
+    );
+    // The next pass drops the old listing and lists again at once, without waiting for the
+    // refresh interval.
+    let errors = w
+        .orchestrator
+        .improvement_reporter()
+        .refresh_issue_snapshots_at(Timestamp::now())
+        .unwrap()
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let cached = w
+        .orchestrator
+        .db
+        .improvement_issue_snapshot("fake", "org/role", "artidezi-improvement")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.api_base_url, "https://forge.example.org/api/v1");
+    assert_eq!(
+        cached
+            .issues
+            .unwrap()
+            .iter()
+            .map(|issue| (issue.number, issue.opened_by_artidezi))
+            .collect::<Vec<_>>(),
+        vec![(40, true)]
+    );
+}
+
 fn prompt_of(w: &World, task: &Task) -> String {
     let attempt = w.orchestrator.db.latest_attempt(&task.id).unwrap().unwrap();
     let job = w.orchestrator.load_job(&attempt).unwrap();
