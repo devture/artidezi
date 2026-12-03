@@ -1831,7 +1831,7 @@ fn can_retry_publication(task: &Task, detail: &Detail) -> bool {
 
 fn retry_publication_form(task: &Task, token: &Session) -> String {
     format!(
-        r#"<section class="panel"><header class="card-header"><h2>Publication</h2></header><p>Retry delivery using the validated result. Existing publication is checked first.</p><form method="post" action="/tasks/{}/retry-publication">{}<button class="button primary">Retry publication</button></form></section>"#,
+        r#"<section class="panel revision-panel"><header class="card-header"><h2>Retry publication</h2></header><p>Delivers the accepted result again without another worker run. What was already published is checked first.</p><form method="post" action="/tasks/{}/retry-publication">{}<button class="button primary">Retry publication</button></form></section>"#,
         task.number,
         csrf(token)
     )
