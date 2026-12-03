@@ -1120,3 +1120,193 @@ fn observation_reads_a_pull_request_target_without_its_checks() {
         "read with the observation token"
     );
 }
+
+fn new_issue(n: u64) -> NewIssue {
+    NewIssue {
+        title: format!("Replace deprecated setting {n}"),
+        body: format!("Details\n\n<!-- artidezi:improvement:attempt:{n} -->"),
+        label: "artidezi-improvement".into(),
+    }
+}
+
+#[test]
+fn issue_writes_use_their_own_token_only_where_granted() {
+    let fixture = fixture();
+    let ungranted = fixture.forge();
+    assert!(!ungranted.issue_writes_allowed_for("org/app"));
+    assert!(ungranted.create_issue("org/app", &new_issue(1)).is_err());
+    // Repositories outside the binding cannot be granted.
+    assert!(
+        fixture
+            .forge()
+            .with_issue_writes(["org/other".to_owned()].into_iter().collect())
+            .is_err()
+    );
+    let forge = fixture
+        .forge()
+        .with_issue_writes(["Org/App".to_owned()].into_iter().collect())
+        .unwrap();
+    assert!(forge.issue_writes_allowed_for("org/app"));
+    // Without Issues: Write on the installation, neither the preflight nor a write gets a token.
+    assert!(forge.verify_installation().is_err());
+    assert!(forge.create_issue("org/app", &new_issue(1)).is_err());
+    assert!(fixture.state.lock().unwrap().issues.is_empty());
+
+    fixture.state.lock().unwrap().issue_write_permission = true;
+    forge.verify_installation().unwrap();
+    // No publication grant: issue writes never need Contents or Pull requests write.
+    assert!(!forge.writes_allowed_for("org/app"));
+    assert!(forge.git_push_credentials("org/app").is_err());
+    let opened = forge.create_issue("org/app", &new_issue(1)).unwrap();
+    assert_eq!(opened.author.login, "artidezi-fixture[bot]");
+    assert!(opened.has_label("artidezi-improvement") && opened.state == IssueState::Open);
+    let comment = forge
+        .comment_on_issue("org/app", opened.number, "New evidence")
+        .unwrap();
+    assert_eq!(
+        forge
+            .list_issue_comments("org/app", opened.number, None)
+            .unwrap(),
+        vec![comment]
+    );
+    let closed = forge.close_issue("org/app", opened.number).unwrap();
+    assert!(matches!(closed.state, IssueState::Closed { .. }));
+    // Closing a closed issue writes nothing.
+    let writes = |state: &crate::github::fixture::State| {
+        state
+            .requests
+            .iter()
+            .filter(|r| r.method != "GET" && r.path.starts_with("/repos/"))
+            .count()
+    };
+    let before = writes(&fixture.state.lock().unwrap());
+    forge.close_issue("org/app", opened.number).unwrap();
+    assert_eq!(writes(&fixture.state.lock().unwrap()), before);
+    // The fixture asserts that every issue write used an Issues-write-only token.
+    let state = fixture.state.lock().unwrap();
+    assert!(
+        state
+            .token_permissions
+            .values()
+            .any(|p| *p == crate::github::fixture::issue_write_permissions())
+    );
+    assert!(
+        !state
+            .token_permissions
+            .values()
+            .any(|p| *p == crate::github::fixture::write_permissions())
+    );
+}
+
+#[test]
+fn issue_writes_refuse_issues_artidezi_did_not_open_and_dropped_labels() {
+    let fixture = fixture();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.issue_write_permission = true;
+        state.issues.insert(
+            7,
+            json!({"number":7,"html_url":"https://github.com/org/app/issues/7","title":"Debt","body":"x",
+                "user":{"login":"ann","type":"User"},"state":"open","labels":[{"name":"artidezi-improvement"}],
+                "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","closed_at":null}),
+        );
+    }
+    let forge = fixture
+        .forge()
+        .with_issue_writes(["org/app".to_owned()].into_iter().collect())
+        .unwrap();
+    assert!(forge.comment_on_issue("org/app", 7, "Hi").is_err());
+    assert!(forge.close_issue("org/app", 7).is_err());
+    assert!(fixture.state.lock().unwrap().issue_comments.is_empty());
+    assert_eq!(fixture.state.lock().unwrap().issues[&7]["state"], "open");
+    // A receipt without the label means GitHub dropped it: not the requested issue.
+    fixture.state.lock().unwrap().drop_issue_labels = true;
+    assert!(forge.create_issue("org/app", &new_issue(1)).is_err());
+}
+
+#[test]
+fn issue_listings_are_complete_and_reads_tell_states_apart() {
+    let fixture = fixture();
+    fixture.state.lock().unwrap().issue_write_permission = true;
+    let forge = fixture
+        .forge()
+        .with_issue_writes(["org/app".to_owned()].into_iter().collect())
+        .unwrap();
+    let planned = Timestamp::now() - SignedDuration::from_secs(2);
+    let opened: Vec<u64> = (1..=101)
+        .map(|n| forge.create_issue("org/app", &new_issue(n)).unwrap().number)
+        .collect();
+    // A labelled pull request in the listing is not an issue.
+    fixture.state.lock().unwrap().issues.insert(
+        999,
+        json!({"number":999,"title":"Fix","body":"","user":{"login":"ann","type":"User"},"state":"open",
+            "labels":[{"name":"artidezi-improvement"}],"created_at":"2026-01-01T00:00:00Z",
+            "updated_at":"2026-01-01T00:00:00Z","closed_at":null,"pull_request":{"url":"x"}}),
+    );
+    let listed = forge
+        .list_open_issues_with_label("org/app", "artidezi-improvement")
+        .unwrap();
+    assert_eq!(
+        listed.iter().map(|i| i.number).collect::<Vec<_>>(),
+        opened,
+        "both pages, without the pull request"
+    );
+    let found = forge
+        .find_own_issues_with_marker(
+            "org/app",
+            "<!-- artidezi:improvement:attempt:7 -->",
+            planned,
+        )
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].title, "Replace deprecated setting 7");
+
+    forge.close_issue("org/app", opened[0]).unwrap();
+    assert!(matches!(
+        forge.get_issue("org/app", opened[0]).unwrap(),
+        IssueLookup::Found(Issue {
+            state: IssueState::Closed { .. },
+            ..
+        })
+    ));
+    assert_eq!(forge.get_issue("org/app", 5000).unwrap(), IssueLookup::Gone);
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.overrides.insert(
+            "/repos/org/app/issues/6000".into(),
+            Reply::new(410, json!({"message":"This issue was deleted"})),
+        );
+        state.overrides.insert(
+            "/repos/org/app/issues/6001".into(),
+            Reply::new(301, json!({"message":"Moved Permanently"})),
+        );
+    }
+    assert_eq!(forge.get_issue("org/app", 6000).unwrap(), IssueLookup::Gone);
+    assert_eq!(forge.get_issue("org/app", 6001).unwrap(), IssueLookup::Gone);
+    fixture.state.lock().unwrap().overrides.insert(
+        "/repos/org/app/issues/6002".into(),
+        Reply::new(
+            403,
+            json!({"message":"Resource not accessible by integration"}),
+        ),
+    );
+    assert!(matches!(
+        forge.get_issue("org/app", 6002).unwrap(),
+        IssueLookup::Inaccessible(_)
+    ));
+    // Reads use the observation token, never the issue-write one.
+    let state = fixture.state.lock().unwrap();
+    for request in state
+        .requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.starts_with("/repos/org/app/issues"))
+    {
+        let token = request.headers["authorization"]
+            .strip_prefix("Bearer ")
+            .unwrap();
+        assert_eq!(
+            state.token_permissions[token],
+            crate::github::fixture::observation_permissions()
+        );
+    }
+}

@@ -23,8 +23,9 @@ use super::{
 };
 use crate::{
     CheckResult, CheckResultKind, ChecksState, CiJobLog, ExpectedProposal, ForgeAdapter,
-    ForgeError, MergeMethod, MergeRequestInfo, MergeRequestListing, MergeRequestState,
-    MergeRequestSummary, NewMergeRequest, Result, SourceActionsWithoutChecks, SourceMergeAuthors,
+    ForgeError, Issue, IssueComment, IssueLookup, IssueState, IssueWriteRepositories, MergeMethod,
+    MergeRequestInfo, MergeRequestListing, MergeRequestState, MergeRequestSummary, NewIssue,
+    NewMergeRequest, Result, RetryCause, SourceActionsWithoutChecks, SourceMergeAuthors,
     source_checks_permit,
 };
 use artidezi_contract::common::CommitSha;
@@ -102,6 +103,9 @@ pub struct GithubForge {
     adaptation_merge_repositories: BTreeSet<String>,
     write_tokens: Mutex<BTreeMap<String, Token>>,
     workflow_write_tokens: Mutex<BTreeMap<String, Token>>,
+    /// Repositories where ArtiDezi may write improvement issues, with their own token cache.
+    issue_repositories: IssueWriteRepositories,
+    issue_write_tokens: Mutex<BTreeMap<String, Token>>,
     http: Arc<Http>,
 }
 
@@ -113,6 +117,8 @@ enum TokenScope {
     ActionsRead,
     Publication,
     WorkflowPublication,
+    /// Issues write and Metadata read only, for improvement issues.
+    IssueWrite,
 }
 
 impl GithubForge {
@@ -204,6 +210,8 @@ impl GithubForge {
             adaptation_merge_repositories: BTreeSet::new(),
             write_tokens: Mutex::new(BTreeMap::new()),
             workflow_write_tokens: Mutex::new(BTreeMap::new()),
+            issue_repositories: IssueWriteRepositories::default(),
+            issue_write_tokens: Mutex::new(BTreeMap::new()),
             http: Arc::new(Http::new(api)),
         })
     }
@@ -254,6 +262,17 @@ impl GithubForge {
         }
         self.adaptation_merge_repositories =
             repositories.into_iter().map(|r| r.to_lowercase()).collect();
+        Ok(self)
+    }
+
+    /// Repositories where ArtiDezi may open, comment on and close improvement issues, derived
+    /// from configuration. Independent of publication: a read-only repository can receive issues,
+    /// and its issue token never includes Contents or Pull requests write.
+    pub fn with_issue_writes(mut self, repositories: IssueWriteRepositories) -> Result<Self> {
+        for remote in repositories.remotes() {
+            self.remote(remote)?;
+        }
+        self.issue_repositories = repositories;
         Ok(self)
     }
 
@@ -316,6 +335,9 @@ impl GithubForge {
         ) {
             self.require_publication(remote)?;
         }
+        if scope == TokenScope::IssueWrite {
+            self.issue_repositories.require(remote)?;
+        }
         let remote = remote.to_lowercase();
         let mut tokens = match scope {
             TokenScope::Read => self.tokens.lock().unwrap(),
@@ -323,6 +345,7 @@ impl GithubForge {
             TokenScope::Observation => self.observation_tokens.lock().unwrap(),
             TokenScope::Publication => self.write_tokens.lock().unwrap(),
             TokenScope::WorkflowPublication => self.workflow_write_tokens.lock().unwrap(),
+            TokenScope::IssueWrite => self.issue_write_tokens.lock().unwrap(),
         };
         if let Some(token) = tokens.get(&remote)
             && token.expires_at > Timestamp::now() + SignedDuration::from_secs(120)
@@ -374,6 +397,12 @@ impl GithubForge {
                 ("pull_requests".into(), "read".into()),
             ]
             .into()
+        } else if scope == TokenScope::IssueWrite {
+            [
+                ("metadata".into(), "read".into()),
+                ("issues".into(), "write".into()),
+            ]
+            .into()
         } else if scope == TokenScope::WorkflowPublication {
             [
                 ("metadata".into(), "read".into()),
@@ -401,6 +430,11 @@ impl GithubForge {
                             .into(),
                     ));
                 }
+                if scope == TokenScope::IssueWrite {
+                    return Err(invalid(
+                        "GitHub installation lacks Issues: Write, which improvement issues need",
+                    ));
+                }
                 return Err(invalid(LACKS_PERMISSIONS));
             }
         }
@@ -424,7 +458,8 @@ impl GithubForge {
             || reply.permissions.keys().any(|k| {
                 !READ_PERMISSIONS.contains(&k.as_str())
                     && !(scope == TokenScope::ActionsRead && k == "actions")
-                    && !(scope == TokenScope::Observation && k == "issues")
+                    && !(matches!(scope, TokenScope::Observation | TokenScope::IssueWrite)
+                        && k == "issues")
                     && !(scope == TokenScope::WorkflowPublication && k == "workflows")
             })
             || reply.token.is_empty()
@@ -506,6 +541,71 @@ impl GithubForge {
         result
     }
 
+    /// An issue write with the issue-only token. Never retried, like every mutation.
+    fn issue_mutate<T: serde::de::DeserializeOwned>(
+        &self,
+        remote: &str,
+        method: &str,
+        path: &str,
+        body: &serde_json::Value,
+        expected: u16,
+    ) -> Result<T> {
+        let token = self.scoped_token(remote, TokenScope::IssueWrite)?;
+        let result = self.http.mutate(method, path, &token, body, expected);
+        if matches!(result, Err(ForgeError::AuthenticationRejected)) {
+            self.issue_write_tokens
+                .lock()
+                .unwrap()
+                .remove(&remote.to_lowercase());
+            self.http.clear_cache();
+        }
+        result
+    }
+
+    /// Every page of an issue listing, without pull requests, refused as too large past the
+    /// observation limit.
+    fn issue_pages(&self, reader: &GithubReader, path: &str) -> Result<Vec<Issue>> {
+        let mut seen = BTreeSet::new();
+        let mut issues = Vec::new();
+        for page in 1..=super::MAX_OBSERVATION_PAGES {
+            let records: Vec<IssueRecord> =
+                reader.get(&format!("{path}&per_page=100&page={page}"))?;
+            let count = records.len();
+            for record in records {
+                if record.number == 0 {
+                    return Err(invalid("GitHub issue listing has an invalid number"));
+                }
+                if record.pull_request.is_none() && seen.insert(record.number) {
+                    issues.push(record.into_issue()?);
+                }
+            }
+            if count < 100 {
+                return Ok(issues);
+            }
+        }
+        Err(ForgeError::TooLarge(format!(
+            "GitHub issue listing has more than {} entries; too large to read in one pass",
+            super::MAX_OBSERVATION_PAGES * 100
+        )))
+    }
+
+    /// ArtiDezi's own issue, for a write to it.
+    fn own_issue(&self, remote: &str, number: u64) -> Result<Issue> {
+        match self.get_issue(remote, number)? {
+            IssueLookup::Found(issue) => {
+                crate::require_own_issue(&issue, &self.identity.bot_login)?;
+                Ok(issue)
+            }
+            IssueLookup::Gone => Err(ForgeError::NotFound {
+                entity: "issue",
+                id: number.to_string(),
+            }),
+            IssueLookup::Inaccessible(reason) => Err(invalid(&format!(
+                "issue #{number} is inaccessible: {reason}"
+            ))),
+        }
+    }
+
     /// Live preflight: verify auth and selected repositories without scheduling a task or publishing.
     /// Installation-token issuance is the only POST performed.
     pub fn verify_installation(&self) -> Result<Vec<String>> {
@@ -513,6 +613,9 @@ impl GithubForge {
             self.read(remote, |_| Ok(()))?;
             if self.publication_repositories.contains(remote) {
                 self.scoped_token(remote, TokenScope::Publication)?;
+            }
+            if self.issue_repositories.permits(remote) {
+                self.scoped_token(remote, TokenScope::IssueWrite)?;
             }
         }
         Ok(self.repositories.iter().cloned().collect())
@@ -1166,6 +1269,252 @@ impl ForgeAdapter for GithubForge {
     }
     fn create_tag(&self, _: &str, _: &str, _: &CommitSha) -> Result<()> {
         Err(read_only())
+    }
+    fn issue_writes_allowed_for(&self, remote: &str) -> bool {
+        self.issue_repositories.permits(remote)
+    }
+    fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
+        // Oldest first: an issue opened during pagination is appended, so none is skipped.
+        let path = format!(
+            "/repos/{remote}/issues?state=open&labels={}&sort=created&direction=asc",
+            crate::encode_component(label)
+        );
+        self.read_as(remote, TokenScope::Observation, |reader| {
+            Ok(self
+                .issue_pages(reader, &path)?
+                .into_iter()
+                .filter(|issue| issue.state == IssueState::Open && issue.has_label(label))
+                .collect())
+        })
+    }
+    fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
+        if number == 0 {
+            return Err(invalid("issue number must be positive"));
+        }
+        // The repository itself was read first, so a missing issue is gone from it.
+        self.read_as(remote, TokenScope::Observation, |reader| {
+            match reader.get::<IssueRecord>(&format!("/repos/{remote}/issues/{number}")) {
+                Ok(record) if record.number == number => {
+                    Ok(IssueLookup::Found(record.into_issue()?))
+                }
+                Ok(_) => Err(invalid("GitHub returned another issue")),
+                Err(ForgeError::NotFound { .. }) => Ok(IssueLookup::Gone),
+                // 410 for a deleted issue; a redirect for one moved to another repository.
+                Err(ForgeError::Other(reason))
+                    if reason.starts_with("GitHub HTTP 410")
+                        || reason.starts_with("GitHub HTTP 3") =>
+                {
+                    Ok(IssueLookup::Gone)
+                }
+                Err(ForgeError::RetryAfter {
+                    cause: RetryCause::Refused,
+                    ..
+                }) => Ok(IssueLookup::Inaccessible("GitHub refused the read".into())),
+                Err(error) => Err(error),
+            }
+        })
+    }
+    fn find_own_issues_with_marker(
+        &self,
+        remote: &str,
+        marker: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        // `since` compares the update time, which is never before the creation time.
+        let path = format!(
+            "/repos/{remote}/issues?state=all&since={}&sort=created&direction=asc",
+            crate::query_time(since)
+        );
+        self.read_as(remote, TokenScope::Observation, |reader| {
+            Ok(self
+                .issue_pages(reader, &path)?
+                .into_iter()
+                .filter(|issue| {
+                    issue.author.login == self.identity.bot_login && issue.body.contains(marker)
+                })
+                .collect())
+        })
+    }
+    fn list_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<IssueComment>> {
+        let query = since
+            .map(|since| format!("since={}&", crate::query_time(since)))
+            .unwrap_or_default();
+        self.read_as(remote, TokenScope::Observation, |reader| {
+            let mut seen = BTreeSet::new();
+            let mut comments = Vec::new();
+            for page in 1..=super::MAX_OBSERVATION_PAGES {
+                let batch: Vec<IssueCommentRecord> = reader.get(&format!(
+                    "/repos/{remote}/issues/{number}/comments?{query}per_page=100&page={page}"
+                ))?;
+                let count = batch.len();
+                for comment in batch {
+                    if comment.id != 0 && seen.insert(comment.id) {
+                        comments.push(comment.into_comment(number));
+                    }
+                }
+                if count < 100 {
+                    return Ok(comments);
+                }
+            }
+            Err(ForgeError::TooLarge(format!(
+                "GitHub comment listing has more than {} entries; too large to read in one pass",
+                super::MAX_OBSERVATION_PAGES * 100
+            )))
+        })
+    }
+    fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
+        self.remote(remote)?;
+        self.issue_repositories.require(remote)?;
+        // GitHub creates a missing label along with the issue.
+        let record: IssueRecord = self.issue_mutate(
+            remote,
+            "POST",
+            &format!("/repos/{remote}/issues"),
+            &json!({"title": issue.title, "body": issue.body, "labels": [issue.label]}),
+            201,
+        )?;
+        let created = record.into_issue()?;
+        // GitHub silently drops labels a token may not set, so the receipt is checked.
+        if created.author.login != self.identity.bot_login
+            || created.title != issue.title
+            || created.state != IssueState::Open
+            || !created.has_label(&issue.label)
+        {
+            return Err(invalid(
+                "GitHub issue receipt differs from the requested issue",
+            ));
+        }
+        Ok(created)
+    }
+    fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment> {
+        self.remote(remote)?;
+        self.issue_repositories.require(remote)?;
+        self.own_issue(remote, number)?;
+        let record: IssueCommentRecord = self.issue_mutate(
+            remote,
+            "POST",
+            &format!("/repos/{remote}/issues/{number}/comments"),
+            &json!({ "body": body }),
+            201,
+        )?;
+        let comment = record.into_comment(number);
+        if comment.id == 0 || comment.author.login != self.identity.bot_login {
+            return Err(invalid(
+                "GitHub comment receipt differs from the requested comment",
+            ));
+        }
+        Ok(comment)
+    }
+    fn close_issue(&self, remote: &str, number: u64) -> Result<Issue> {
+        self.remote(remote)?;
+        self.issue_repositories.require(remote)?;
+        let current = self.own_issue(remote, number)?;
+        if current.state != IssueState::Open {
+            return Ok(current);
+        }
+        let record: IssueRecord = self.issue_mutate(
+            remote,
+            "PATCH",
+            &format!("/repos/{remote}/issues/{number}"),
+            &json!({"state": "closed"}),
+            200,
+        )?;
+        let closed = record.into_issue()?;
+        if closed.number != number || !matches!(closed.state, IssueState::Closed { .. }) {
+            return Err(invalid("GitHub did not confirm closing the issue"));
+        }
+        Ok(closed)
+    }
+}
+
+/// An issue as the issue endpoints report it, labels included.
+#[derive(Deserialize)]
+struct IssueRecord {
+    number: u64,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    user: super::Author,
+    state: String,
+    #[serde(default)]
+    labels: Vec<LabelRecord>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    #[serde(default)]
+    closed_at: Option<Timestamp>,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct LabelRecord {
+    name: String,
+}
+
+impl IssueRecord {
+    /// The issue, refusing a pull request that the issue endpoints also report.
+    fn into_issue(self) -> Result<Issue> {
+        if self.pull_request.is_some() {
+            return Err(invalid(
+                "GitHub reported a pull request instead of an issue",
+            ));
+        }
+        let state = match self.state.as_str() {
+            "open" => IssueState::Open,
+            "closed" => IssueState::Closed {
+                at: self.closed_at.unwrap_or(self.updated_at),
+            },
+            _ => return Err(invalid("GitHub returned an unknown issue state")),
+        };
+        Ok(Issue {
+            number: self.number,
+            url: self.html_url,
+            title: self.title,
+            body: self.body.unwrap_or_default(),
+            author: crate::Actor {
+                bot: self.user.is_bot(),
+                login: self.user.login,
+            },
+            labels: self.labels.into_iter().map(|label| label.name).collect(),
+            state,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct IssueCommentRecord {
+    id: u64,
+    #[serde(default)]
+    html_url: String,
+    user: super::Author,
+    #[serde(default)]
+    body: String,
+    created_at: Timestamp,
+}
+
+impl IssueCommentRecord {
+    fn into_comment(self, number: u64) -> IssueComment {
+        IssueComment {
+            id: self.id,
+            number,
+            url: self.html_url,
+            author: crate::Actor {
+                bot: self.user.is_bot(),
+                login: self.user.login,
+            },
+            body: self.body,
+            created_at: self.created_at,
+        }
     }
 }
 

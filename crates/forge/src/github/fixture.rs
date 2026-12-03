@@ -76,6 +76,15 @@ pub struct State {
     pub fail_reopen: bool,
     pub lose_create_response: bool,
     pub lose_review_response: bool,
+    /// The installation grants Issues: Write, which improvement issues need.
+    pub issue_write_permission: bool,
+    /// Issues by number, opened through the API or put there by a test.
+    pub issues: BTreeMap<u64, Value>,
+    pub issue_comments: Vec<Value>,
+    /// GitHub silently drops labels a token may not set.
+    pub drop_issue_labels: bool,
+    /// The permissions of every token issued, by token.
+    pub token_permissions: BTreeMap<String, Value>,
 }
 
 pub struct Fixture {
@@ -123,6 +132,11 @@ impl Fixture {
             fail_reopen: false,
             lose_create_response: false,
             lose_review_response: false,
+            issue_write_permission: false,
+            issues: BTreeMap::new(),
+            issue_comments: vec![],
+            drop_issue_labels: false,
+            token_permissions: BTreeMap::new(),
         }));
         let server = state.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -296,7 +310,21 @@ fn reply(r: &Request, state: &mut State) -> Reply {
     let body = match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/app") => json!({"id":17,"client_id":"Iv.fixture","slug":"artidezi-fixture"}),
         ("GET", "/app/installations/42") => {
-            json!({"id":42,"app_id":17,"account":{"login":"org"},"repository_selection":"selected","permissions":if state.issues_permission { installation_with_issues_permissions() } else if state.workflow_permission { installation_with_workflow_permissions() } else if state.actions_permission { installation_with_actions_permissions() } else if state.publication { write_permissions() } else { permissions() },"suspended_at":null})
+            let mut granted = if state.issues_permission {
+                installation_with_issues_permissions()
+            } else if state.workflow_permission {
+                installation_with_workflow_permissions()
+            } else if state.actions_permission {
+                installation_with_actions_permissions()
+            } else if state.publication {
+                write_permissions()
+            } else {
+                permissions()
+            };
+            if state.issue_write_permission {
+                granted["issues"] = json!("write");
+            }
+            json!({"id":42,"app_id":17,"account":{"login":"org"},"repository_selection":"selected","permissions":granted,"suspended_at":null})
         }
         ("POST", "/app/installations/42/access_tokens") => {
             assert_eq!(r.body["repositories"], json!(["app"]));
@@ -307,10 +335,16 @@ fn reply(r: &Request, state: &mut State) -> Reply {
                         && r.body["permissions"] == workflow_write_permissions())
                     || (state.actions_permission
                         && r.body["permissions"] == actions_read_permissions())
-                    || (state.issues_permission
+                    || ((state.issues_permission || state.issue_write_permission)
                         && r.body["permissions"] == observation_permissions())
+                    || (state.issue_write_permission
+                        && r.body["permissions"] == issue_write_permissions())
             );
             state.issued += 1;
+            let token = format!("fixture-installation-token-{}", state.issued);
+            state
+                .token_permissions
+                .insert(token, r.body["permissions"].clone());
             return Reply::new(
                 201,
                 json!({"token":format!("fixture-installation-token-{}",state.issued),"expires_at":(Timestamp::now()+SignedDuration::from_hours(1)).to_rfc3339(),"permissions":r.body["permissions"],"repositories":[{"full_name":"org/app"}]}),
@@ -373,6 +407,72 @@ fn reply(r: &Request, state: &mut State) -> Reply {
                 proposal["body"] = r.body["body"].clone();
             }
             proposal.clone()
+        }
+        ("POST", "/repos/org/app/issues") => {
+            issue_writer(r, state);
+            let number = 200 + state.issues.len() as u64;
+            let labels = if state.drop_issue_labels {
+                json!([])
+            } else {
+                json!(
+                    r.body["labels"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|name| json!({"name": name}))
+                        .collect::<Vec<_>>()
+                )
+            };
+            let value = json!({"number":number,"html_url":format!("https://github.com/org/app/issues/{number}"),"title":r.body["title"],"body":r.body["body"],"user":{"login":"artidezi-fixture[bot]","type":"Bot"},"state":"open","labels":labels,"created_at":Timestamp::now().to_rfc3339(),"updated_at":Timestamp::now().to_rfc3339(),"closed_at":null});
+            state.issues.insert(number, value.clone());
+            return Reply::new(201, value);
+        }
+        ("GET", path) if path.starts_with("/repos/org/app/issues?") => {
+            let page: usize = query(path, "page").parse().unwrap();
+            let open_only = query(path, "state") == "open";
+            let issues: Vec<Value> = state
+                .issues
+                .values()
+                .filter(|issue| !open_only || issue["state"] == "open")
+                .skip((page - 1) * 100)
+                .take(100)
+                .cloned()
+                .collect();
+            json!(issues)
+        }
+        ("GET", path) if issue_number(path, state).is_some() && !path.contains("/comments") => {
+            state.issues[&issue_number(path, state).unwrap()].clone()
+        }
+        ("GET", path)
+            if path.starts_with("/repos/org/app/issues/") && !path.contains("/comments") =>
+        {
+            return Reply::new(404, json!({"message":"Not Found"}));
+        }
+        ("PATCH", path) if issue_number(path, state).is_some() => {
+            issue_writer(r, state);
+            let number = issue_number(path, state).unwrap();
+            let issue = state.issues.get_mut(&number).unwrap();
+            issue["state"] = r.body["state"].clone();
+            issue["closed_at"] = json!(Timestamp::now().to_rfc3339());
+            issue.clone()
+        }
+        ("GET", path) if issue_number(path, state).is_some() && path.contains("/comments?") => {
+            let number = issue_number(path, state).unwrap();
+            json!(
+                state
+                    .issue_comments
+                    .iter()
+                    .filter(|c| c["number"] == number)
+                    .collect::<Vec<_>>()
+            )
+        }
+        ("POST", path) if issue_number(path, state).is_some() && path.ends_with("/comments") => {
+            issue_writer(r, state);
+            let number = issue_number(path, state).unwrap();
+            let id = state.issue_comments.len() + 1;
+            let value = json!({"id":id,"number":number,"html_url":format!("https://github.com/org/app/issues/{number}#issuecomment-{id}"),"user":{"login":"artidezi-fixture[bot]","type":"Bot"},"body":r.body["body"],"created_at":Timestamp::now().to_rfc3339()});
+            state.issue_comments.push(value.clone());
+            return Reply::new(201, value);
         }
         ("POST", path)
             if path.starts_with("/repos/org/app/issues/") && path.ends_with("/comments") =>
@@ -545,6 +645,35 @@ fn reply(r: &Request, state: &mut State) -> Reply {
         ),
     };
     Reply::new(200, body)
+}
+
+/// The issue number of an issue path, when the fixture holds that issue.
+fn issue_number(path: &str, state: &State) -> Option<u64> {
+    path.strip_prefix("/repos/org/app/issues/")?
+        .split(['/', '?'])
+        .next()?
+        .parse()
+        .ok()
+        .filter(|n| state.issues.contains_key(n))
+}
+
+fn query<'a>(path: &'a str, name: &str) -> &'a str {
+    path.split_once('?')
+        .unwrap()
+        .1
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(&format!("{name}=")))
+        .unwrap()
+}
+
+/// Issue writes must use the issue-only token.
+fn issue_writer(r: &Request, state: &State) {
+    let token = r.headers["authorization"].strip_prefix("Bearer ").unwrap();
+    assert_eq!(state.token_permissions[token], issue_write_permissions());
+}
+
+pub fn issue_write_permissions() -> Value {
+    json!({"metadata":"read", "issues":"write"})
 }
 
 pub fn write_permissions() -> Value {
