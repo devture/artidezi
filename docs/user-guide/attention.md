@@ -25,13 +25,13 @@ Items are grouped by project, oldest first, under these tabs:
 
 | Tab | What it lists |
 | --- | --- |
-| **Needs a decision** | Something only a person can move on: an agent's question, a used-up run budget, a delivery that stopped, a hold ArtiDezi cannot classify, an adaptation PR waiting for review, including one ArtiDezi was to merge but no longer can (its merge was switched off, needed your authorization or was refused), or a finished assessment whose source PR still waits for someone to merge it |
+| **Needs a decision** | Something only a person can move on: an agent's question, a used-up run budget, a delivery that stopped, a hold ArtiDezi cannot classify, an adaptation PR waiting for review, including one ArtiDezi was to merge but no longer can (its merge was switched off, needed your authorization or was refused), a finished assessment whose source PR still waits for someone to merge it, or an [improvement](improvements.md#attention-and-digests) fix PR or issue that waits for a person |
 | **From people** | What people did in the repositories your projects discover pull requests in, and nobody answered yet: a new, reopened or ready-for-review issue or pull request, a comment or change request on a bot's pull request, a bot's pull request that no handler assesses, and a thread whose author has waited for a reply (see [From people](#from-people)) |
 | **Stuck** | Automatic waits and retries that have not recovered within their grace period: delivery retries, failed runs and temporary blockers being tried again, failed checks being rechecked, CI waits, changes waiting for a rebase, and adaptations waiting to merge automatically. Also [Renovate problems](#renovate-health): **Renovate config error** and **No recent Renovate activity** |
 | **System** | Instance problems, for administrators only: a worker pool with waiting work that no worker can take, because its workers are offline, quarantined, cooling down or never connected, or the online ones lack the harness, version or tags the work requires |
 | **Snoozed** | Items you snoozed, with when each snooze ends |
 
-Each row links to the task, or to the incoming change or [improvement issue](../architecture/improvements.md#visibility)
+Each row links to the task, or to the incoming change or [improvement issue](improvements.md#the-improvements-panel-and-page)
 when no task exists yet; both are named by their repository and number. Rows from observation link
 to the issue or pull request on the forge, marked with ↗, in a new tab. A pill says what is needed,
 for example **Review needed**, **Merge needed** or **Resume or close**. The quoted text in italics
@@ -60,6 +60,7 @@ automatic work is paused.
 | **New issue**, **New pull request** | A person opened it, and nobody else has answered |
 | **Reopened** | A closed issue or pull request was opened again, and nobody has answered since |
 | **Ready for review** | A person's draft pull request left draft (on Forgejo and Gitea: lost its `WIP:` prefix) |
+| **Reply on improvement issue** | A person commented on one of ArtiDezi's [improvement issues](improvements.md#attention-and-digests); it stays until someone else answers or the issue closes |
 | **Comment on bot PR**, **Changes requested** | A person commented on or reviewed a bot's pull request; it stays until someone else answers or the pull request closes. Requesting changes asks again even right after answering someone |
 | **Bot PR, no handler** | A bot opened a pull request that no `assess` handler of the project takes, for example a bot no handler names or another target branch |
 | **Waiting for a reply** | The author has waited three days for anyone but themselves and bots, for example after replying to a maintainer's question, or since opening it |

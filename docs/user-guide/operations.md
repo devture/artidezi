@@ -256,7 +256,7 @@ one without an address.
 | `model_endpoints` | Provider/auth mode and worker-side credential reference |
 | `worker_pools` | The workers allowed to serve each pool, their tokens, and intended execution capabilities |
 | `agent_profiles` | Harness/version constraint, model/settings, endpoint and pool |
-| `projects` | Description, shared agent instructions, repository scope, profiles, delivery/effects, network policy, limits, optional discovery and Attention overrides (grace periods, observed signals, wait for a reply) |
+| `projects` | Description, shared agent instructions, repository scope, profiles, delivery/effects, network policy, limits, optional discovery, [improvements](improvements.md) and Attention overrides (grace periods, observed signals, wait for a reply) |
 
 `artidezi schema config` exports the current schema. Configuration parsing rejects unknown fields
 and validation checks cross-references and permission bounds. Validation alone does not prove the

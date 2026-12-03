@@ -17,6 +17,7 @@ Start with the [user guide](user-guide/README.md) to operate an instance, the
 | Operators | [Tasks and reviews](user-guide/tasks.md) | Manual work, revisions, evidence and dry-run evaluations |
 | Operators | [GitHub enrollment](user-guide/github-enrollment.md) | App setup, dry runs and scoped publication |
 | Operators | [Incoming changes](user-guide/pr-discovery.md) | Optional matching, polling, reactivation and holds |
+| Operators | [Improvements](user-guide/improvements.md) | Issues for debt that assessments find, and the fix PRs that close them |
 | Operators | [Attention](user-guide/attention.md) | What needs a person, grace periods and per-user snoozes |
 | Operators | [Configuration and operation](user-guide/operations.md) | Configuration, credentials, UI authentication and durable state |
 | Operators | [Artifact retention](user-guide/artifact-retention.md) | Completed-task input expiry, orphan cleanup and preserved evidence |

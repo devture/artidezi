@@ -584,3 +584,10 @@ A merge that failed temporarily or was interrupted by a restart is tried again u
 one after another once all are ready, and the conditions above are checked again before each one; a
 failure or change part-way leaves the remaining ones open. The original change is not merged or closed by
 ArtiDezi: once the adaptation lands, the updater usually closes or rebases it.
+
+## Report debt as improvement issues
+
+An assessment can also report debt that does not make the change unsafe, such as a deprecated
+setting or a now-wrong comment. With a project's `improvements` block, ArtiDezi opens an issue for
+each finding after the verdict is delivered, and later fixes each issue in a PR of its own for a
+person to review. The verdict does not wait for any of it. See [Improvements](improvements.md).

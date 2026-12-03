@@ -104,7 +104,7 @@ supplies the controller's private-key file. Registration alone does not activate
 | Actions | Recommended read | Recommended read | Ignoring manually started or scheduled runs on a source head; selected failed-job log excerpts when enabled |
 | Checks | Read | Read | GitHub Actions and other check runs |
 | Commit statuses | Read | Read | Traditional CI status contexts |
-| Issues | Recommended read | Recommended read; write when a project publishes improvements | [Attention observation](attention.md#from-people) of issues, comments and the Renovate dashboard; [improvement issues](../architecture/improvements.md) |
+| Issues | Recommended read | Recommended read; write when a project publishes improvements | [Attention observation](attention.md#from-people) of issues, comments and the Renovate dashboard; [improvement issues](improvements.md#forge-permissions) |
 
 Prefer **Only select repositories** when installing. **All repositories** is also supported: ArtiDezi
 still issues tokens for one explicitly configured repository at a time and verifies their returned
