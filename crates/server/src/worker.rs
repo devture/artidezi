@@ -385,6 +385,17 @@ pub async fn improvements(
                 "this attempt's job does not offer improvements",
             ));
         }
+        // Only the first offer is stored, so a worker cannot grow the store by offering again.
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        if let Some(existing) = o.db.improvement_findings(&attempt_id)? {
+            return match existing.document {
+                Some(document) if document.sha256 == sha256 => Ok(()),
+                _ => Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "the attempt already offered other findings",
+                )),
+            };
+        }
         let document = o.artifacts.put(&bytes)?;
         if !o.db.receive_improvement_document(
             &attempt_id,
@@ -395,7 +406,7 @@ pub async fn improvements(
         )? {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
-                "the attempt's findings were already settled",
+                "the attempt already offered other findings",
             ));
         }
         Ok(())

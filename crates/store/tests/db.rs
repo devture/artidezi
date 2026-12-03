@@ -1163,7 +1163,7 @@ fn open_sources_left_to_people_by_a_dry_run_are_listed() {
 }
 
 #[test]
-fn received_findings_documents_are_replaced_until_settled_and_kept_by_retention() {
+fn the_first_findings_document_is_final_and_kept_by_retention() {
     let mut db = Db::open_in_memory().unwrap();
     let task = task();
     db.insert_task(&task).unwrap();
@@ -1175,16 +1175,26 @@ fn received_findings_documents_are_replaced_until_settled_and_kept_by_retention(
         db.receive_improvement_document(&a.id, &task.id, &artifact('c'), "worker-1", now)
             .unwrap()
     );
+    // Repeating the same offer is fine; another document is refused.
     assert!(
-        db.receive_improvement_document(&a.id, &task.id, &artifact('d'), "worker-1", now)
+        db.receive_improvement_document(&a.id, &task.id, &artifact('c'), "worker-1", now)
+            .unwrap()
+    );
+    assert!(
+        !db.receive_improvement_document(&a.id, &task.id, &artifact('d'), "worker-1", now)
             .unwrap()
     );
     let findings = db.improvement_findings(&a.id).unwrap().unwrap();
     assert_eq!(findings.state, FindingsState::Received);
-    assert_eq!(findings.document, Some(artifact('d')));
+    assert_eq!(findings.document, Some(artifact('c')));
     let metadata = db.retention_metadata().unwrap();
     assert!(
         metadata
+            .iter()
+            .any(|value| value == &serde_json::json!({"sha256": artifact('c').sha256, "size": 10}))
+    );
+    assert!(
+        !metadata
             .iter()
             .any(|value| value == &serde_json::json!({"sha256": artifact('d').sha256, "size": 10}))
     );

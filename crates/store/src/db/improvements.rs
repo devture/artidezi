@@ -194,8 +194,8 @@ impl ConnectionDb {
             .collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Stores a worker's findings document for an attempt whose result is not accepted yet. A
-    /// repeated offer replaces it until then. Returns whether it was stored.
+    /// Stores a worker's findings document for an attempt. The first offer is final: offering the
+    /// same document again returns true without a change, and any other document returns false.
     pub fn receive_improvement_document(
         &mut self,
         attempt_id: &str,
@@ -209,10 +209,7 @@ impl ConnectionDb {
             "INSERT INTO improvement_findings
                  (attempt_id, task_id, sha256, size, state, received_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, 'received', ?5, ?5)
-             ON CONFLICT (attempt_id) DO UPDATE SET sha256 = excluded.sha256,
-                 size = excluded.size, received_at = excluded.received_at,
-                 updated_at = excluded.updated_at
-             WHERE improvement_findings.state = 'received'",
+             ON CONFLICT (attempt_id) DO NOTHING",
             params![
                 attempt_id,
                 task_id,
@@ -231,8 +228,20 @@ impl ConnectionDb {
                 serde_json::json!({"document": document}),
             )?;
         }
+        // The first offer is final, so retries cannot pile up documents in the store. Repeating
+        // that same document is accepted again; any other one is refused.
+        let accepted = changed == 1
+            || tx
+                .query_row(
+                    "SELECT sha256 = ?2 AND size = ?3 FROM improvement_findings
+                     WHERE attempt_id = ?1",
+                    params![attempt_id, document.sha256, document.size as i64],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false);
         tx.commit()?;
-        Ok(changed == 1)
+        Ok(accepted)
     }
 
     pub fn improvement_findings(&self, attempt_id: &str) -> Result<Option<ImprovementFindings>> {
