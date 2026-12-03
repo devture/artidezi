@@ -1160,6 +1160,10 @@ pub(super) fn detail(
         body,
         r#"</section><div id="live-content" data-refresh="{}">"#,
         !task.state.is_terminal()
+            || detail
+                .improvements
+                .as_ref()
+                .is_some_and(|improvements| improvements.changing())
     )
     .unwrap();
     if let Some(hold) = detail.hold.as_ref().filter(|hold| {

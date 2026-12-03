@@ -582,7 +582,8 @@ has no open fix PR; it clears the `declined` flag and records `fix.retry_request
 **Task page.** The assessing task has an **Improvements** panel under "Published changes": one row
 per finding with the issue link and title and its state (Would open, Waiting, Opened, Already
 covered, Skipped as duplicate, Dropped as superseded, Refused, Failed), the fix PR and its state, or
-why the fix waits. A task offered the feature that found nothing says "None found (level: …)"; one
+why the fix waits. The page keeps refreshing after the assessment finished while a row can still
+change: its verdict awaits delivery, its issue is open or a fix PR is open. A task offered the feature that found nothing says "None found (level: …)"; one
 whose findings were rejected or not offered says why. Fix tasks link both ways ("Fixes #12 · found
 in Task #31"), and the task list shows their origin as **Improvement**. A held fix task whose
 accepted result is a proposal or "no longer applies" offers **Retry publication** beside revision

@@ -580,3 +580,26 @@ async fn a_held_fix_with_an_accepted_result_offers_retry_publication() {
     // A person can still ask the worker for a revision instead.
     assert!(detail.contains("Request revision"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_done_assessment_keeps_refreshing_while_its_improvements_can_change() {
+    let (w, task) = assessed(PullRequestMode::Publish, TWO_FINDINGS).await;
+    // The assessment is done, but its issue rows still wait for the change to land.
+    assert_eq!(task.state, TaskState::Done);
+    assert!(rows(&w, &task).iter().all(|row| row.gate.is_none()));
+    let cookie = login_browser(&w.base_url);
+    let page = |w: &World| {
+        let (status, _, detail) = browser_request(
+            &w.base_url,
+            &format!("/tasks/{}", task.number),
+            Some(&cookie),
+            None,
+            None,
+        );
+        assert_eq!(status, 200);
+        detail
+    };
+    let detail = page(&w);
+    assert!(detail.contains("Waiting for #1 to land"));
+    assert!(detail.contains(r#"id="live-content" data-refresh="true""#));
+}

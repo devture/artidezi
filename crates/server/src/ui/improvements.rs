@@ -329,6 +329,20 @@ fn preview_markdown(body: &str) -> String {
 }
 
 /// The Improvements panel of an assessing task.
+impl TaskImprovements {
+    /// Whether a row can still change without anyone acting on this page: its verdict waits for
+    /// delivery, its issue is open, or a fix PR is still open. A finished assessment's page keeps
+    /// refreshing while one can.
+    pub(in super::super) fn changing(&self) -> bool {
+        self.rows.iter().any(|row| {
+            matches!(
+                row.view.row.state,
+                ImprovementIssueState::Pending | ImprovementIssueState::Open
+            ) || row.view.open_fix_pr().is_some()
+        })
+    }
+}
+
 pub(in super::super) fn panel(improvements: &TaskImprovements) -> String {
     let mut body = format!(
         r#"<section class="panel improvements-panel" id="improvements"><header class="card-header"><h2>Improvements</h2>{}</header>"#,
