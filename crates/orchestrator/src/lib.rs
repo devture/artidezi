@@ -121,6 +121,9 @@ pub struct Orchestrator {
     fix_conflict_checks: BTreeMap<(String, u64), (String, String)>,
     /// The deadline of each improvement reporting pass; see [`ImprovementReporter::deadline`].
     pub improvement_reporting_deadline: std::time::Duration,
+    /// How long the reread of a fix task's issue before an effect on its behalf may take inside
+    /// the controller operation; past it the effect is postponed like after a temporary failure.
+    pub fix_issue_read_deadline: std::time::Duration,
 }
 
 impl Orchestrator {
@@ -183,6 +186,7 @@ impl Orchestrator {
             improvement_checks: Arc::default(),
             fix_conflict_checks: BTreeMap::new(),
             improvement_reporting_deadline: improvement_issues::REPORTING_DEADLINE,
+            fix_issue_read_deadline: fix_tasks::FIX_ISSUE_READ_DEADLINE,
         };
         orchestrator.adopt_untyped_holds()?;
         // A crash can occur after accepting an upload but before finishing remote publication.
@@ -232,14 +236,16 @@ impl Orchestrator {
             .ok_or_else(|| OrchestratorError::Invalid(format!("unknown forge {name}")))
     }
 
-    /// The forge's client for improvement issue requests of the controller, such as fix tasks'
-    /// issue rereads: on the improvement lane, like [`ImprovementReporter`]'s. Task preparation
-    /// sends none; it uses the reporting job's cached issue listings. They wait for the forge's backoff and for their own, which only
-    /// improvement requests set (see [`issue_backoff_key`]), so that they never hold up pull
-    /// request work.
+    /// The forge's client for improvement issue requests of the controller, which only fix tasks'
+    /// issue rereads before their effects send: on the improvement lane, like
+    /// [`ImprovementReporter`]'s, with every request ending by `deadline`. Task preparation and
+    /// fix admission send none; they use the reporting job's stored reads. The requests wait for
+    /// the forge's backoff and for their own, which only improvement requests set (see
+    /// [`issue_backoff_key`]), so that they never hold up pull request work.
     pub(crate) fn improvement_forge(
         &self,
         name: &str,
+        deadline: artidezi_forge::Deadline,
     ) -> Result<Box<dyn artidezi_forge::ImprovementClient + '_>> {
         for key in [name.to_owned(), issue_backoff_key(name)] {
             if let Some(retry_at) = self.db.forge_retry_after(&key)?
@@ -254,7 +260,7 @@ impl Orchestrator {
         }
         Ok(artidezi_forge::improvement_client(
             self.forge_adapter(name)?,
-            artidezi_forge::Deadline::NONE,
+            deadline,
         ))
     }
 

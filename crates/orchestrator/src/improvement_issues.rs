@@ -451,6 +451,10 @@ impl Pass<'_> {
         if !self.stopped() {
             self.check_fixes(now, &mut errors)?;
         }
+        // After the gate checks, so that a batch that just settled is read in the same pass.
+        if !self.stopped() {
+            self.gather_fix_contexts(now, &mut errors)?;
+        }
         // Last, so that a listing includes the issues this pass opened or closed.
         if !self.stopped() {
             self.refresh_issue_snapshots(now, &mut errors)?;

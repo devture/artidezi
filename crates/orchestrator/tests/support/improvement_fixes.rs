@@ -344,14 +344,21 @@ fn oversized_batches_start_only_when_no_slot_is_taken_and_later_batches_wait() {
 #[test]
 fn fix_tasks_fix_one_issue_and_publish_a_pr_that_closes_it() {
     let mut w = World::new();
-    let task = landed(&mut w, FIX_FINDINGS);
+    let task = reported(&mut w, FIX_FINDINGS);
     let row = &rows(&w, &task)[0];
     let number = row.issue_number.unwrap();
     // A comment on the issue reaches the fix as data.
     w.forge
         .comment_on_issue("org/role", number, "Also check the docs.")
         .unwrap();
-    pass(&mut w.orchestrator, later(10));
+    // The reporter reads the issue once the change landed; admission sends no issue request.
+    let source = source_pull(&w, &task);
+    merge_as_person(&w, "org/role", source.number);
+    pass(&mut w.orchestrator, later(5));
+    let requests = w.forge.issue_requests();
+    let report = w.orchestrator.tick_at(later(10)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(w.forge.issue_requests(), requests);
     let fix = fix_tasks(&w, &task)[0].clone().unwrap();
     let policy: artidezi_config::ResolvedProjectPolicy =
         serde_json::from_str(&fix.policy_snapshot).unwrap();
@@ -788,8 +795,11 @@ fn a_declined_fix_can_be_tried_again_once_its_pr_is_closed() {
     let row = w.orchestrator.try_fix_again(&finding, "operator").unwrap();
     assert!(!row.declined && row.fix_task_id.is_none());
     assert_eq!(events_of(&w, &task, "fix.retry_requested").len(), 1);
-    // Only once.
+    // The new fix starts from a fresh read of the issue: the reporter reads it, the next
+    // maintenance admits it.
     pass(&mut w.orchestrator, later(30));
+    assert!(fix_tasks(&w, &task)[0].is_none());
+    pass(&mut w.orchestrator, later(31));
     let again = fix_tasks(&w, &task)[0].clone().unwrap();
     assert_ne!(again.id, fix.id);
     assert_eq!(again.kind, TaskKind::Improvement);
@@ -1089,5 +1099,88 @@ fn a_conflict_revision_that_fails_before_it_is_queued_uses_no_revision() {
     assert_eq!(
         revisions[0].attempt_id.as_deref(),
         Some(attempts[1].id.as_str())
+    );
+}
+
+#[test]
+fn admission_uses_the_reporters_recent_read_of_the_issue_and_waits_without_one() {
+    let mut w = World::new();
+    let task = reported(&mut w, ONE_FINDING);
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    for n in 1..=25 {
+        w.forge
+            .comment_on_issue("org/role", number, &format!("Note {n:02}"))
+            .unwrap();
+    }
+    let source = source_pull(&w, &task);
+    merge_as_person(&w, "org/role", source.number);
+    pass(&mut w.orchestrator, later(5));
+    // Too old a read: the batch waits for the reporter's next one.
+    w.orchestrator.tick_at(later(60)).unwrap();
+    assert!(fix_tasks(&w, &task)[0].is_none());
+    // The next read finds that the issue is no longer ArtiDezi's: left out.
+    let mut issue = w.forge.issue("org/role", number).unwrap();
+    let original = issue.clone();
+    issue.body = "Rewritten by someone.".into();
+    w.forge.put_issue("org/role", issue);
+    pass(&mut w.orchestrator, later(61));
+    w.orchestrator.tick_at(later(62)).unwrap();
+    assert!(fix_tasks(&w, &task)[0].is_none());
+    // Restored, read again and admitted.
+    w.forge.put_issue("org/role", original);
+    pass(&mut w.orchestrator, later(75));
+    w.orchestrator.tick_at(later(76)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let attempt = w.orchestrator.db.latest_attempt(&fix.id).unwrap().unwrap();
+    let job = w.orchestrator.load_job(&attempt).unwrap();
+    let prompt =
+        String::from_utf8(w.orchestrator.artifacts.get(&job.task_document).unwrap()).unwrap();
+    assert!(prompt.contains("Latest comments, oldest first (20 of 25):"));
+    assert!(prompt.contains("Note 06") && prompt.contains("Note 25"));
+    assert!(!prompt.contains("Note 05"));
+}
+
+#[test]
+fn a_slow_issue_forge_postpones_a_fix_effect_instead_of_holding_up_the_controller() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    // Admission uses the stored read, however slow the issue forge is now.
+    let delay = std::time::Duration::from_secs(3);
+    w.forge.delay_issue_requests(delay);
+    let started = std::time::Instant::now();
+    w.orchestrator.tick_at(later(10)).unwrap();
+    assert!(started.elapsed() < delay);
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    // The reread before publication gives up at its deadline: nothing is published yet.
+    w.orchestrator.fix_issue_read_deadline = std::time::Duration::from_millis(200);
+    let started = std::time::Instant::now();
+    let worked = {
+        let script = fix_agent(&w, "fix.sh");
+        work_fix(&mut w, &script)
+    };
+    assert!(started.elapsed() < delay);
+    assert_eq!(worked.id, fix.id);
+    assert_eq!(worked.state, TaskState::WaitingToRetry);
+    assert!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&fix.id)
+            .unwrap()
+            .is_empty()
+    );
+    // Once the forge answers in time, the retry publishes.
+    w.forge.delay_issue_requests(std::time::Duration::ZERO);
+    w.orchestrator.tick_at(later(60)).unwrap();
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::AwaitingReview
+    );
+    assert_eq!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&fix.id)
+            .unwrap()
+            .len(),
+        1
     );
 }

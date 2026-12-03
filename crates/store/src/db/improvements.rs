@@ -387,18 +387,54 @@ impl ConnectionDb {
             .collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Stores the reporter's read of a waiting fix row's issue, unless the row stopped waiting
+    /// meanwhile. Returns whether it stored it.
+    pub fn store_fix_context(
+        &self,
+        finding_id: &str,
+        context: &FixContext,
+        read_at: Timestamp,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE improvement_issues SET fix_context = ?2, fix_context_read_at = ?3
+             WHERE finding_id = ?1 AND kind = 'fix' AND state = 'open' AND fix_task_id IS NULL",
+            params![finding_id, serde_json::to_string(context)?, ts(read_at)],
+        )? == 1)
+    }
+
+    /// The reporter's last read of a row's issue for admission, with the time it started.
+    pub fn fix_context(&self, finding_id: &str) -> Result<Option<(FixContext, Timestamp)>> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT fix_context, fix_context_read_at FROM improvement_issues
+                 WHERE finding_id = ?1",
+                [finding_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(context), Some(read_at))) = row else {
+            return Ok(None);
+        };
+        Ok(Some((serde_json::from_str(&context)?, parse_ts(&read_at)?)))
+    }
+
     /// Admits one batch: creates each fix task with its first attempt and links it to its row, all
-    /// in one transaction. Nothing is stored when any row is no longer waiting.
-    pub fn admit_fix_batch(&mut self, batch: &[(String, Task, Attempt)]) -> Result<bool> {
+    /// in one transaction. Each entry names the time of the issue read its task was built from;
+    /// nothing is stored when any row is no longer waiting or its issue was read again since.
+    pub fn admit_fix_batch(
+        &mut self,
+        batch: &[(String, Task, Attempt, Timestamp)],
+    ) -> Result<bool> {
         let tx = self.conn.transaction()?;
-        for (finding_id, task, attempt) in batch {
+        for (finding_id, task, attempt, read_at) in batch {
             let row: Option<(String, String)> = tx
                 .query_row(
                     "SELECT task_id, attempt_id FROM improvement_issues
                      WHERE finding_id = ?1 AND kind = 'fix' AND state = 'open'
                          AND gate IS NOT NULL AND fixed = 0 AND declined = 0
-                         AND fix_task_id IS NULL",
-                    [finding_id],
+                         AND fix_task_id IS NULL AND fix_context_read_at = ?2",
+                    params![finding_id, ts(*read_at)],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
@@ -542,7 +578,7 @@ impl ConnectionDb {
                     "UPDATE improvement_issues
                      SET fix_task_id = NULL, declined = 0, fix_queued_at = ?2,
                          retry_count = 0, next_attempt_at = NULL, observation = NULL,
-                         updated_at = ?2
+                         fix_context = NULL, fix_context_read_at = NULL, updated_at = ?2
                      WHERE finding_id = ?1 AND kind = 'fix' AND state = 'open' AND fixed = 0
                          AND (fix_task_id IS NOT NULL OR declined = 1)
                          AND NOT {}

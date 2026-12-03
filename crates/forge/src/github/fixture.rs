@@ -81,6 +81,8 @@ pub struct State {
     /// Issues by number, opened through the API or put there by a test.
     pub issues: BTreeMap<u64, Value>,
     pub issue_comments: Vec<Value>,
+    /// Paths of issue comment listings, in order.
+    pub issue_comment_reads: Vec<String>,
     /// GitHub silently drops labels a token may not set.
     pub drop_issue_labels: bool,
     /// Issues closed just before an issue listing page is served, as (page, issue number), in
@@ -143,6 +145,7 @@ impl Fixture {
             issue_write_permission: false,
             issues: BTreeMap::new(),
             issue_comments: vec![],
+            issue_comment_reads: vec![],
             drop_issue_labels: false,
             close_before_issue_page: Vec::new(),
             issue_listings: 0,
@@ -479,7 +482,16 @@ fn reply(r: &Request, state: &mut State) -> Reply {
             json!(issues)
         }
         ("GET", path) if issue_number(path, state).is_some() && !path.contains("/comments") => {
-            state.issues[&issue_number(path, state).unwrap()].clone()
+            let number = issue_number(path, state).unwrap();
+            let mut issue = state.issues[&number].clone();
+            issue["comments"] = json!(
+                state
+                    .issue_comments
+                    .iter()
+                    .filter(|c| c["number"] == number)
+                    .count()
+            );
+            issue
         }
         ("GET", path)
             if path.starts_with("/repos/org/app/issues/") && !path.contains("/comments") =>
@@ -496,11 +508,16 @@ fn reply(r: &Request, state: &mut State) -> Reply {
         }
         ("GET", path) if issue_number(path, state).is_some() && path.contains("/comments?") => {
             let number = issue_number(path, state).unwrap();
+            state.issue_comment_reads.push(path.to_owned());
+            let per_page: usize = query(path, "per_page").parse().unwrap();
+            let page: usize = query(path, "page").parse().unwrap();
             json!(
                 state
                     .issue_comments
                     .iter()
                     .filter(|c| c["number"] == number)
+                    .skip((page - 1) * per_page)
+                    .take(per_page)
                     .collect::<Vec<_>>()
             )
         }

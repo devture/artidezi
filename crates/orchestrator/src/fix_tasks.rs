@@ -15,8 +15,8 @@ use artidezi_config::resolve::{ImprovementFix, TaskSelection};
 use artidezi_contract::common::{Outcome, RepositoryAccess};
 use artidezi_contract::improvements::Finding;
 use artidezi_contract::result::AgentResult;
-use artidezi_contract::time::Timestamp;
-use artidezi_forge::{IssueLookup, IssueState};
+use artidezi_contract::time::{SignedDuration, Timestamp};
+use artidezi_forge::{Issue, IssueLookup, IssueState, LatestIssueComments};
 use artidezi_store::model::*;
 use artidezi_store::new_id;
 
@@ -29,7 +29,7 @@ use artidezi_contract::improvements::TEXT_MAX_BYTES;
 use artidezi_forge::{ExpectedProposal, MergeRequestState as RemoteState};
 
 /// Comments of the issue a fix task sees, the latest ones.
-const ISSUE_COMMENTS: usize = 20;
+pub(crate) const ISSUE_COMMENTS: usize = 20;
 /// Bounds of the issue text a fix task sees, in bytes.
 const ISSUE_BODY_BYTES: usize = 16 * 1024;
 const ISSUE_COMMENT_BYTES: usize = 4 * 1024;
@@ -52,6 +52,30 @@ fn bounded(text: &str, limit: usize) -> String {
         &text[..end],
         text.len() - end
     )
+}
+
+/// What a fix task sees of its issue: its title, the start of its body and its latest comments,
+/// bounded.
+pub(crate) fn fix_context(issue: &Issue, comments: LatestIssueComments) -> FixContext {
+    FixContext {
+        url: issue.url.clone(),
+        title: issue.title.clone(),
+        body: bounded(&issue.body, ISSUE_BODY_BYTES),
+        total_comments: comments.total,
+        comments: comments
+            .comments
+            .into_iter()
+            .rev()
+            .take(ISSUE_COMMENTS)
+            .rev()
+            .map(|comment| FixContextComment {
+                author: comment.author.login,
+                created_at: comment.created_at,
+                body: bounded(&comment.body, ISSUE_COMMENT_BYTES),
+            })
+            .collect(),
+        foreign: None,
+    }
 }
 
 /// The fix a task's frozen policy names, if it is a fix task.
@@ -189,30 +213,69 @@ pub(crate) fn standing(
     }
 }
 
+/// How long the reread of a fix task's issue before an effect may take; see
+/// [`Orchestrator::fix_issue_read_deadline`].
+pub(crate) const FIX_ISSUE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a stored read of an issue may be when admission builds a fix task from it.
+pub(crate) const FIX_CONTEXT_MAX_AGE: SignedDuration = SignedDuration::from_mins(30);
+
+/// Projects whose current configuration admits fix tasks, with their number of slots: they have
+/// improvements with a `publish` assessing handler and permit `publish_adaptation_merge_requests`.
+pub(crate) fn fix_projects(config: &artidezi_config::Config) -> Vec<(String, u32)> {
+    config
+        .projects
+        .iter()
+        .filter(|(_, project)| {
+            project.effects.publish_adaptation_merge_requests
+                && !project.improvement_issue_write_repositories().is_empty()
+        })
+        .filter_map(|(name, project)| {
+            Some((
+                name.clone(),
+                project.improvements.as_ref()?.max_open_fix_prs,
+            ))
+        })
+        .collect()
+}
+
+/// The earliest batch of waiting rows, in [`artidezi_store::Db::waiting_fix_rows`] order: the
+/// rows of one assessment that settled together.
+pub(crate) fn head_batch(waiting: &[ImprovementIssue]) -> &[ImprovementIssue] {
+    let Some(first) = waiting.first() else {
+        return &[];
+    };
+    let len = waiting
+        .iter()
+        .take_while(|row| row.task_id == first.task_id && row.fix_queued_at == first.fix_queued_at)
+        .count();
+    &waiting[..len]
+}
+
+/// What admission makes of one waiting row.
+enum Prepared {
+    /// Its task and first attempt, and the time of the issue read they were built from.
+    Task(Box<(Task, Attempt)>, Timestamp),
+    /// The issue is no longer the one ArtiDezi opened for the row: left out until a person acts.
+    Foreign,
+    /// No recent enough read of the issue: the batch waits for the reporter's next one.
+    Unread,
+}
+
 impl Orchestrator {
     /// Admits waiting fix rows in batches, per project, into the free fix slots. A batch is the
     /// waiting rows of one assessment that settled together; it is admitted whole when it fits,
     /// or, when no slot is taken at all, as many of its rows as there are slots. A later batch
     /// never starts before an earlier one. Returns the created tasks and problems.
+    ///
+    /// Admission sends no issue request: it runs in the serialized controller operation, where a
+    /// slow issue forge must not keep worker results and verdicts waiting. The reporting job reads
+    /// the issues of each project's earliest batch instead and stores them; a batch waits until
+    /// every row has such a read at most [`FIX_CONTEXT_MAX_AGE`] old.
     pub(crate) fn admit_fix_tasks_at(&mut self, now: Timestamp) -> (Vec<String>, Vec<String>) {
         let mut admitted = Vec::new();
         let mut errors = Vec::new();
-        let projects: Vec<(String, u32)> = self
-            .config
-            .projects
-            .iter()
-            .filter(|(_, project)| {
-                project.effects.publish_adaptation_merge_requests
-                    && !project.improvement_issue_write_repositories().is_empty()
-            })
-            .filter_map(|(name, project)| {
-                Some((
-                    name.clone(),
-                    project.improvements.as_ref()?.max_open_fix_prs,
-                ))
-            })
-            .collect();
-        for (project, slots) in projects {
+        for (project, slots) in fix_projects(&self.config) {
             if let Err(error) = self.admit_project_fixes(&project, slots, now, &mut admitted) {
                 errors.push(format!("fix admission in {project}: {error}"));
             }
@@ -230,18 +293,13 @@ impl Orchestrator {
         loop {
             let taken = self.db.fix_slots_taken(project)?;
             let waiting = self.db.waiting_fix_rows(project)?;
-            let Some(first) = waiting.first() else {
+            let batch = head_batch(&waiting);
+            if batch.is_empty() {
                 return Ok(());
-            };
-            let batch: Vec<&ImprovementIssue> = waiting
-                .iter()
-                .take_while(|row| {
-                    row.task_id == first.task_id && row.fix_queued_at == first.fix_queued_at
-                })
-                .collect();
+            }
             let free = slots.saturating_sub(taken) as usize;
             let rows = if batch.len() <= free {
-                &batch[..]
+                batch
             } else if taken == 0 {
                 &batch[..slots as usize]
             } else {
@@ -249,58 +307,46 @@ impl Orchestrator {
             };
             let mut prepared = Vec::with_capacity(rows.len());
             for row in rows {
-                if let Some((task, attempt)) = self.prepare_fix_task(row, now)? {
-                    prepared.push((row.finding_id.clone(), task, attempt));
+                match self.prepare_fix_task(row, now)? {
+                    Prepared::Task(built, read_at) => {
+                        let (task, attempt) = *built;
+                        prepared.push((row.finding_id.clone(), task, attempt, read_at));
+                    }
+                    Prepared::Foreign => {}
+                    Prepared::Unread => return Ok(()),
                 }
             }
             if prepared.is_empty() || !self.db.admit_fix_batch(&prepared)? {
-                // Rows whose issue ended wait for reconciliation to end them.
+                // Rows whose issue is no longer ArtiDezi's wait for a person; a row that changed
+                // since its read waits for the next one.
                 return Ok(());
             }
-            admitted.extend(prepared.into_iter().map(|(_, task, _)| task.id));
+            admitted.extend(prepared.into_iter().map(|(_, task, ..)| task.id));
         }
     }
 
-    /// The task and first attempt that fix a row, or `None` when its issue is no longer the one
-    /// ArtiDezi opened for it, open and labelled.
-    fn prepare_fix_task(
-        &mut self,
-        row: &ImprovementIssue,
-        now: Timestamp,
-    ) -> Result<Option<(Task, Attempt)>> {
+    /// The task and first attempt that fix a row, built from the reporter's stored read of its
+    /// issue. Sends no issue request.
+    fn prepare_fix_task(&mut self, row: &ImprovementIssue, now: Timestamp) -> Result<Prepared> {
         let number = row
             .issue_number
             .ok_or_else(|| invalid("the row has no issue"))?;
-        let project = self
+        let Some((issue, read_at)) = self.db.fix_context(&row.finding_id)? else {
+            return Ok(Prepared::Unread);
+        };
+        if read_at < now - FIX_CONTEXT_MAX_AGE || read_at > now + FIX_CONTEXT_MAX_AGE {
+            return Ok(Prepared::Unread);
+        }
+        if issue.foreign.is_some() {
+            return Ok(Prepared::Foreign);
+        }
+        let label = self
             .config
             .projects
             .get(&row.project)
-            .ok_or_else(|| invalid("the project is no longer configured"))?;
-        let label = project
-            .improvements
-            .as_ref()
+            .and_then(|project| project.improvements.as_ref())
             .map(|improvements| improvements.label.clone())
             .ok_or_else(|| invalid("the project no longer has improvements"))?;
-        let bot_login = self
-            .config
-            .forges
-            .get(&row.forge)
-            .map(|forge| forge.bot_login.clone())
-            .ok_or_else(|| invalid("the forge is no longer configured"))?;
-        let client = self.improvement_forge(&row.forge)?;
-        let lookup = client.get_issue(&row.remote, number)?;
-        let IssueLookup::Found(issue) = &lookup else {
-            return Ok(None);
-        };
-        let issue = issue.clone();
-        if !matches!(
-            standing(row, lookup, &label, &bot_login)?,
-            IssueStanding::Current
-        ) {
-            return Ok(None);
-        }
-        let comments = client.list_issue_comments(&row.remote, number, None)?;
-        drop(client);
 
         let assessment = self.db.get_task(&row.task_id)?;
         let assessed: ResolvedProjectPolicy = serde_json::from_str(&assessment.policy_snapshot)
@@ -383,25 +429,22 @@ impl Orchestrator {
             "\nSuggested fix:\n{}\n\n## Issue #{number} as it stands now\n\nTitle: {}\n\nBody:\n{}\n",
             finding.suggested_fix,
             issue.title,
-            bounded(&issue.body, ISSUE_BODY_BYTES),
+            issue.body,
         )
         .unwrap();
-        let latest = comments.len().saturating_sub(ISSUE_COMMENTS);
-        if comments.len() > latest {
+        if !issue.comments.is_empty() {
             writeln!(
                 instructions,
                 "\nLatest comments, oldest first ({} of {}):",
-                comments.len() - latest,
-                comments.len()
+                issue.comments.len(),
+                issue.total_comments.max(issue.comments.len() as u64)
             )
             .unwrap();
-            for comment in &comments[latest..] {
+            for comment in &issue.comments {
                 writeln!(
                     instructions,
                     "\n{} at {}:\n{}",
-                    comment.author.login,
-                    comment.created_at,
-                    bounded(&comment.body, ISSUE_COMMENT_BYTES)
+                    comment.author, comment.created_at, comment.body
                 )
                 .unwrap();
             }
@@ -425,7 +468,7 @@ impl Orchestrator {
         };
         task.repositories = self.resolve_bases(&policy)?;
         let (attempt, _) = self.build_attempt(&task, &policy, 1, None)?;
-        Ok(Some((task, attempt)))
+        Ok(Prepared::Task(Box::new((task, attempt)), read_at))
     }
 
     /// Whether current configuration still lets this fix task publish: the project still has
@@ -479,7 +522,10 @@ impl Orchestrator {
         }
     }
 
-    /// Rereads a fix task's issue before an effect on its behalf. Uses the improvement lane.
+    /// Rereads a fix task's issue before an effect on its behalf, on the improvement lane. It runs
+    /// in the controller operation, so its requests end by [`Self::fix_issue_read_deadline`]:
+    /// past it the read fails as temporary and the effect waits for a retry, never acting
+    /// without a fresh confirmation.
     pub(crate) fn fix_issue_standing(
         &self,
         task: &Task,
@@ -498,7 +544,9 @@ impl Orchestrator {
             .get(&row.forge)
             .map(|forge| forge.bot_login.clone())
             .ok_or_else(|| invalid("the forge is no longer configured"))?;
-        let client = self.improvement_forge(&row.forge)?;
+        let deadline =
+            artidezi_forge::Deadline::at(std::time::Instant::now() + self.fix_issue_read_deadline);
+        let client = self.improvement_forge(&row.forge, deadline)?;
         let lookup = client.get_issue(&row.remote, fix.issue_number)?;
         // Forges also answer "not found" when the repository's issues are not readable: an issue
         // counts as gone only when a listing of the same repository succeeds.

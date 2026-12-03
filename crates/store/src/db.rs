@@ -218,8 +218,22 @@ impl Db {
         self.connection().waiting_fix_rows(project)
     }
 
-    pub fn admit_fix_batch(&self, batch: &[(String, Task, Attempt)]) -> Result<bool> {
+    pub fn admit_fix_batch(&self, batch: &[(String, Task, Attempt, Timestamp)]) -> Result<bool> {
         self.connection().admit_fix_batch(batch)
+    }
+
+    pub fn store_fix_context(
+        &self,
+        finding_id: &str,
+        context: &FixContext,
+        read_at: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .store_fix_context(finding_id, context, read_at)
+    }
+
+    pub fn fix_context(&self, finding_id: &str) -> Result<Option<(FixContext, Timestamp)>> {
+        self.connection().fix_context(finding_id)
     }
 
     pub fn fix_row_of(&self, fix_task_id: &str) -> Result<Option<ImprovementIssue>> {

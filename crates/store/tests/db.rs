@@ -1390,10 +1390,33 @@ fn fix_awaiting_review(db: &mut Db) -> (String, Task, PublishedMergeRequest) {
     let mut fix = task();
     fix.kind = TaskKind::Improvement;
     let fix_attempt = attempt(&fix.id, 1);
+    let context = FixContext {
+        url: "https://forge.example.org/org/role/issues/7".into(),
+        title: "Drop a setting".into(),
+        body: "Details".into(),
+        comments: vec![],
+        total_comments: 0,
+        foreign: None,
+    };
+    assert!(db.store_fix_context(&finding_id, &context, now).unwrap());
+    // Built from an older read: the issue was read again since, so nothing is admitted.
+    let earlier = now - SignedDuration::from_secs(60);
     assert!(
-        db.admit_fix_batch(&[(finding_id.clone(), fix.clone(), fix_attempt)])
+        !db.admit_fix_batch(&[(
+            finding_id.clone(),
+            fix.clone(),
+            fix_attempt.clone(),
+            earlier
+        )])
+        .unwrap()
+    );
+    assert!(
+        db.admit_fix_batch(&[(finding_id.clone(), fix.clone(), fix_attempt, now)])
             .unwrap()
     );
+    let (stored, read_at) = db.fix_context(&finding_id).unwrap().unwrap();
+    assert_eq!(stored, context);
+    assert!(read_at <= now && now.duration_since(read_at) < SignedDuration::from_millis(1));
     db.set_task_state(&fix.id, TaskState::AwaitingReview, "orchestrator")
         .unwrap();
     let mr = PublishedMergeRequest {

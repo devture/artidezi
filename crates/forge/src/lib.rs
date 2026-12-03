@@ -418,6 +418,25 @@ pub struct IssueComment {
     pub created_at: Timestamp,
 }
 
+/// The latest conversation comments of an issue, oldest first, and how many it has in total.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatestIssueComments {
+    pub comments: Vec<IssueComment>,
+    pub total: u64,
+}
+
+impl LatestIssueComments {
+    /// The last `limit` of a complete listing, oldest first.
+    pub fn of(mut all: Vec<IssueComment>, limit: usize) -> Self {
+        let total = all.len() as u64;
+        all.drain(..all.len().saturating_sub(limit));
+        Self {
+            comments: all,
+            total,
+        }
+    }
+}
+
 /// Lowercased repositories where an adapter may write issues: open them with their label, create
 /// that label, comment on and close ArtiDezi's own issues. Empty refuses every issue write.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -854,6 +873,20 @@ pub trait ForgeAdapter: Send + Sync {
             "this forge adapter does not read issues".into(),
         ))
     }
+    /// The latest `limit` conversation comments of one issue, oldest first, with its total
+    /// count. Forges that page comment listings read only the pages holding them; the default
+    /// lists every comment and keeps the latest.
+    fn latest_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        limit: usize,
+    ) -> Result<LatestIssueComments> {
+        Ok(LatestIssueComments::of(
+            self.list_issue_comments(remote, number, None)?,
+            limit,
+        ))
+    }
     /// Opens an issue with its label, creating the label first where the forge needs that.
     /// Refused unless `issue_writes_allowed_for(remote)`. Never retried: a lost response may
     /// still have opened the issue.
@@ -899,6 +932,12 @@ pub trait ImprovementClient {
         number: u64,
         since: Option<Timestamp>,
     ) -> Result<Vec<IssueComment>>;
+    fn latest_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        limit: usize,
+    ) -> Result<LatestIssueComments>;
     fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue>;
     fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment>;
     fn close_issue(&self, remote: &str, number: u64) -> Result<Issue>;
@@ -965,6 +1004,16 @@ where
         self.1.check()?;
         self.1
             .bound(self.0.list_issue_comments(remote, number, since))
+    }
+    fn latest_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        limit: usize,
+    ) -> Result<LatestIssueComments> {
+        self.1.check()?;
+        self.1
+            .bound(self.0.latest_issue_comments(remote, number, limit))
     }
     fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
         self.1.check()?;

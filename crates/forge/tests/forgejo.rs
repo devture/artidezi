@@ -1005,6 +1005,15 @@ fn forgejo_improvement_issue_contract() {
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0].body, "New evidence <!-- marker -->");
     assert_eq!(comments[0].id, comment.id);
+    // Forgejo does not page an issue's comments: the latest are the tail of the full listing.
+    let second = forge
+        .comment_on_issue(&remote, first.number, "More evidence")
+        .unwrap();
+    let latest = forge
+        .latest_issue_comments(&remote, first.number, 1)
+        .unwrap();
+    assert_eq!(latest.total, 2);
+    assert_eq!(latest.comments, vec![second]);
 
     // Reads tell open, closed, unlabelled and gone apart.
     let closed = forge.close_issue(&remote, first.number).unwrap();

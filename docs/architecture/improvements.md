@@ -343,9 +343,21 @@ open fix PR never gets another fix task. The oldest waiting batch is admitted:
 A later batch never starts before an earlier one. Admission creates all of a batch's tasks in one
 transaction. It runs in the maintenance pass, for projects whose current configuration still grants
 the issue writes (a `publish` assessing handler) and permits `publish_adaptation_merge_requests`,
-which fix PRs need like any other PR ArtiDezi publishes. Each row's issue is read first, with its
-comments; a row whose issue is no longer open, labelled and ArtiDezi's with the marker is left out
-until reconciliation ends it. Fix tasks are queued like other work and run as workers free up; they do not count
+which fix PRs need like any other PR ArtiDezi publishes.
+
+Admission sends no issue request: it runs inside the serialized controller operation, and a slow
+or heavily commented issue must not keep worker results and verdicts waiting there. The
+[reporting job](#reporting-is-its-own-delivery) instead reads the issues of each project's earliest
+waiting batch, under its lane, deadline and pause rules, at most 8 rows per pass, again once a read
+is ten minutes old: the issue must still be open, labelled and the planned issue by the bot with
+the marker, and the read keeps its title, body and latest 20 comments (on GitHub only the comment
+pages holding those; Forgejo and Gitea do not page an issue's comments, so they list them all). An
+issue that ended ends its row as reconciliation does; one that is no longer ArtiDezi's is stored as
+such. Admission builds each task from that stored read when it is at most 30 minutes old, and
+otherwise lets the batch wait for the next pass; a row whose issue is no longer ArtiDezi's is left
+out until a person acts. The transaction that admits the batch checks again that every row still
+waits and that its issue was not read again since the read its task was built from. **Try again**
+clears the row's read, so its new task starts from a fresh one. Fix tasks are queued like other work and run as workers free up; they do not count
 against discovery's `max_active_tasks`. There is no publication barrier: each fix PR is published
 when ready. A batch usually finishes within hours, so its PRs reach the same daily digest and can be
 reviewed in one sitting.
@@ -356,14 +368,18 @@ The task freezes a policy with the issue's repository as its only `read_write` r
 project's other repositories become `read_only` context), `merge_request` delivery and no merge,
 approval or tag effects. It freezes the current target base, the finding's structured fields from
 the accepted result (the controller's record of what the agent proposed, still rendered as data,
-not instructions), and the issue's current title, body and latest 20 comments as untrusted forge
-data. People can add context in comments; no comment is a command. The prompt asks for one focused
+not instructions), and the issue's title, body and latest 20 comments as untrusted forge data, from
+the reporting job's read that admission used. People can add context in comments; no comment is a command. The prompt asks for one focused
 change and to re-locate the anchors on the current base.
 
 Before a fix task's effects that act on the issue's behalf (publishing or updating its PR,
 commenting on or closing the issue as "no longer applies") the controller rereads the issue: it must
 still be open, carry the label and be the planned issue by the bot with the marker. Otherwise the
-task is retired as below. Retirement and recovery have gates of their own: a confirmed closure of the
+task is retired as below. This reread runs inside the controller operation, so its requests end
+within 15 seconds (on GitHub each request's timeout is shortened to what is left; Forgejo and Gitea
+check before each request): a read that does not finish in time fails as temporary, and the effect
+waits for the [delivery retry](lifecycle.md#delivery-retries) like after any temporary failure. No
+effect acts without a fresh confirmation. Retirement and recovery have gates of their own: a confirmed closure of the
 issue permits closing the task's own PR under the ownership checks below, and a recorded issue-close
 plan is completed by reading the issue: closed by the bot after the plan records the receipt and
 finishes the task without another write.
@@ -513,7 +529,9 @@ repository and frozen forge identity, kind (fix or report-only), entry (`new`, o
 the issue it names), title, state, issue number and URL, retry count and next retry time, declined
 flag, current fix task, last observation and its result. Migration
 `0027_improvement_issue_snapshots.sql` adds the reporting job's cached issue listings
-(`improvement_issue_snapshots`, per forge, repository and label). Events remain the
+(`improvement_issue_snapshots`, per forge, repository and label). Migration
+`0028_improvement_fix_contexts.sql` adds the reporting job's read of a waiting fix row's issue to
+its row (`fix_context`, `fix_context_read_at`). Events remain the
 audit trail; the table is the index the reporting step, scheduler, page and attention projection
 read. Every state change and its event are written in one transaction.
 

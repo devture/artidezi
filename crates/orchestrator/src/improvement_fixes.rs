@@ -456,6 +456,122 @@ impl Pass<'_> {
     }
 }
 
+/// Issue reads per pass at most for fix admission; each row takes two or three requests.
+const CONTEXTS_PER_PASS: usize = 8;
+/// A stored read of a waiting row's issue is repeated once it is this old, well within
+/// [`crate::fix_tasks::FIX_CONTEXT_MAX_AGE`], so that admission finds a recent one.
+const CONTEXT_REFRESH: SignedDuration = SignedDuration::from_mins(10);
+
+impl Pass<'_> {
+    /// Reads the issues of each project's earliest waiting batch for fix admission, which sends
+    /// no issue request of its own: the issue must still be open, labelled and the planned issue
+    /// by the bot with the marker, and the task sees its title, body and latest comments. An issue
+    /// that ended ends its row, as reconciliation does; one that is no longer ArtiDezi's is
+    /// stored as such and left out by admission. A failed read leaves the row's last read, which
+    /// admission accepts only while it is recent.
+    pub(crate) fn gather_fix_contexts(
+        &self,
+        now: Timestamp,
+        errors: &mut Vec<String>,
+    ) -> Result<()> {
+        let db = &self.state.db;
+        let mut remaining = CONTEXTS_PER_PASS;
+        for (project, _) in crate::fix_tasks::fix_projects(&self.state.config) {
+            let waiting = db.waiting_fix_rows(&project)?;
+            for row in crate::fix_tasks::head_batch(&waiting) {
+                if db
+                    .fix_context(&row.finding_id)?
+                    .is_some_and(|(_, read_at)| read_at > now - CONTEXT_REFRESH && read_at <= now)
+                {
+                    continue;
+                }
+                if remaining == 0 {
+                    return Ok(());
+                }
+                if self.stopped() {
+                    errors.push(self.stop_reason().into());
+                    return Ok(());
+                }
+                remaining -= 1;
+                match self.read_fix_context(row, now) {
+                    Ok(()) => {}
+                    Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                    Err(error) if self.stopped() => {
+                        errors.push(format!("issue of {}: {error}", row.finding_id));
+                        errors.push(self.stop_reason().into());
+                        return Ok(());
+                    }
+                    Err(error) => errors.push(format!("issue of {}: {error}", row.finding_id)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_fix_context(&self, row: &ImprovementIssue, now: Timestamp) -> Result<()> {
+        let db = &self.state.db;
+        let number = row
+            .issue_number
+            .ok_or_else(|| invalid("the row has no issue"))?;
+        let label = self
+            .state
+            .config
+            .projects
+            .get(&row.project)
+            .and_then(|project| project.improvements.as_ref())
+            .map(|improvements| improvements.label.clone())
+            .ok_or_else(|| invalid("the project no longer has improvements"))?;
+        let bot_login = self
+            .state
+            .config
+            .forges
+            .get(&row.forge)
+            .map(|forge| forge.bot_login.clone())
+            .ok_or_else(|| invalid("the forge is no longer configured"))?;
+        let lookup = self.client(&row.forge)?.get_issue(&row.remote, number)?;
+        // Forges also answer "not found" when the repository's issues are not readable: an issue
+        // counts as gone only when a listing of the same repository succeeds.
+        if matches!(lookup, artidezi_forge::IssueLookup::Gone) {
+            self.client(&row.forge)?
+                .list_open_issues_with_label(&row.remote, &label)?;
+        }
+        let issue = match &lookup {
+            artidezi_forge::IssueLookup::Found(issue) => Some(issue.clone()),
+            _ => None,
+        };
+        let context = match standing(row, lookup, &label, &bot_login)? {
+            IssueStanding::Ended(change) => {
+                db.change_improvement_issue(
+                    &row.finding_id,
+                    ImprovementIssueState::Open,
+                    &change,
+                    now,
+                )?;
+                return Ok(());
+            }
+            IssueStanding::Foreign(reason) => FixContext {
+                url: String::new(),
+                title: String::new(),
+                body: String::new(),
+                comments: Vec::new(),
+                total_comments: 0,
+                foreign: Some(reason),
+            },
+            IssueStanding::Current => {
+                let issue = issue.ok_or_else(|| invalid("the issue read found no issue"))?;
+                let comments = self.client(&row.forge)?.latest_issue_comments(
+                    &row.remote,
+                    number,
+                    crate::fix_tasks::ISSUE_COMMENTS,
+                )?;
+                crate::fix_tasks::fix_context(&issue, comments)
+            }
+        };
+        db.store_fix_context(&row.finding_id, &context, now)?;
+        Ok(())
+    }
+}
+
 impl Pass<'_> {
     /// Reconciles the project's rows whose issue is not known to be closed, report-only and
     /// declined ones included. A failed listing leaves its repository's rows for the next check;

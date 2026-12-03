@@ -1264,6 +1264,14 @@ impl ImprovementClient for FakeLane {
     ) -> Result<Vec<IssueComment>> {
         self.0.list_issue_comments(remote, number, since)
     }
+    fn latest_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        limit: usize,
+    ) -> Result<LatestIssueComments> {
+        self.0.latest_issue_comments(remote, number, limit)
+    }
     fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
         self.0.create_issue(remote, issue)
     }

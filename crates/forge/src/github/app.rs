@@ -24,9 +24,9 @@ use super::{
 use crate::{
     CheckResult, CheckResultKind, ChecksState, CiJobLog, Deadline, ExpectedProposal, ForgeAdapter,
     ForgeError, ImprovementClient as _, Issue, IssueComment, IssueLookup, IssueState,
-    IssueWriteRepositories, MergeMethod, MergeRequestInfo, MergeRequestListing, MergeRequestState,
-    MergeRequestSummary, NewIssue, NewMergeRequest, Result, RetryCause, SourceActionsWithoutChecks,
-    SourceMergeAuthors, source_checks_permit,
+    IssueWriteRepositories, LatestIssueComments, MergeMethod, MergeRequestInfo,
+    MergeRequestListing, MergeRequestState, MergeRequestSummary, NewIssue, NewMergeRequest, Result,
+    RetryCause, SourceActionsWithoutChecks, SourceMergeAuthors, source_checks_permit,
 };
 use artidezi_contract::common::CommitSha;
 use artidezi_git::cache::HttpsCredentials;
@@ -1036,6 +1036,49 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
                 .collect())
         })
     }
+    fn latest_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        limit: usize,
+    ) -> Result<LatestIssueComments> {
+        if limit == 0 || limit > 100 {
+            return Err(invalid("latest issue comments: limit must be 1 to 100"));
+        }
+        self.forge.issue_read(remote, self.deadline, |reader| {
+            // GitHub lists an issue's comments oldest first and in no other order, so the issue's
+            // comment count tells which pages hold the latest: the last one, and the one before
+            // when the last is not full. A comment added meanwhile may be missed; the result is
+            // the latest as of the count.
+            let issue: IssueRecord = reader.get(&format!("/repos/{remote}/issues/{number}"))?;
+            if issue.number != number || issue.pull_request.is_some() {
+                return Err(invalid("GitHub returned another issue"));
+            }
+            let size = limit as u64;
+            let last = issue.comments.div_ceil(size).max(1);
+            let page = |page: u64| {
+                reader.get::<Vec<IssueCommentRecord>>(&format!(
+                    "/repos/{remote}/issues/{number}/comments?per_page={limit}&page={page}"
+                ))
+            };
+            let mut records = page(last)?;
+            if records.len() < limit && last > 1 {
+                let mut earlier = page(last - 1)?;
+                earlier.append(&mut records);
+                records = earlier;
+            }
+            let mut seen = BTreeSet::new();
+            let mut comments: Vec<IssueComment> = records
+                .into_iter()
+                .filter(|comment| comment.id != 0 && seen.insert(comment.id))
+                .map(|comment| comment.into_comment(number))
+                .collect();
+            comments.sort_by_key(|comment| (comment.created_at, comment.id));
+            let total = issue.comments.max(comments.len() as u64);
+            comments.drain(..comments.len().saturating_sub(limit));
+            Ok(LatestIssueComments { comments, total })
+        })
+    }
     fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
         self.forge.remote(remote)?;
         self.forge.issue_repositories.require(remote)?;
@@ -1656,6 +1699,15 @@ impl ForgeAdapter for GithubForge {
         self.lane(Deadline::NONE)
             .list_issue_comments(remote, number, since)
     }
+    fn latest_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        limit: usize,
+    ) -> Result<LatestIssueComments> {
+        self.lane(Deadline::NONE)
+            .latest_issue_comments(remote, number, limit)
+    }
     fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
         self.lane(Deadline::NONE).create_issue(remote, issue)
     }
@@ -1688,6 +1740,9 @@ struct IssueRecord {
     closed_at: Option<Timestamp>,
     #[serde(default)]
     pull_request: Option<serde_json::Value>,
+    /// How many conversation comments the issue has.
+    #[serde(default)]
+    comments: u64,
 }
 
 #[derive(Deserialize)]

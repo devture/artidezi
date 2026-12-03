@@ -1586,3 +1586,55 @@ fn paged_issue_listings_start_over_when_an_earlier_page_changes() {
         .unwrap();
     assert_eq!(listing_requests(&single.state.lock().unwrap()), 1);
 }
+
+#[test]
+fn the_latest_issue_comments_are_read_from_the_last_pages_only() {
+    let fixture = fixture();
+    fixture.state.lock().unwrap().issue_write_permission = true;
+    let forge = fixture
+        .forge()
+        .with_issue_writes(["org/app".to_owned()].into_iter().collect())
+        .unwrap();
+    let opened = forge.create_issue("org/app", &new_issue(1)).unwrap();
+    let latest = forge
+        .latest_issue_comments("org/app", opened.number, 20)
+        .unwrap();
+    assert_eq!((latest.comments.len(), latest.total), (0, 0));
+    for n in 1..=45 {
+        forge
+            .comment_on_issue("org/app", opened.number, &format!("Comment {n}"))
+            .unwrap();
+    }
+    fixture.state.lock().unwrap().issue_comment_reads.clear();
+    let latest = forge
+        .latest_issue_comments("org/app", opened.number, 20)
+        .unwrap();
+    assert_eq!(latest.total, 45);
+    let bodies: Vec<String> = latest.comments.into_iter().map(|c| c.body).collect();
+    assert_eq!(
+        bodies,
+        (26..=45)
+            .map(|n| format!("Comment {n}"))
+            .collect::<Vec<_>>()
+    );
+    // Pages of 20: the last holds 5, the one before the other 15. The first is never read.
+    let number = opened.number;
+    assert_eq!(
+        fixture.state.lock().unwrap().issue_comment_reads,
+        [3, 2]
+            .map(|page| format!("/repos/org/app/issues/{number}/comments?per_page=20&page={page}"))
+    );
+    // A full last page needs no other.
+    for n in 46..=60 {
+        forge
+            .comment_on_issue("org/app", opened.number, &format!("Comment {n}"))
+            .unwrap();
+    }
+    fixture.state.lock().unwrap().issue_comment_reads.clear();
+    let latest = forge
+        .latest_issue_comments("org/app", opened.number, 20)
+        .unwrap();
+    assert_eq!(latest.total, 60);
+    assert_eq!(latest.comments[0].body, "Comment 41");
+    assert_eq!(fixture.state.lock().unwrap().issue_comment_reads.len(), 1);
+}

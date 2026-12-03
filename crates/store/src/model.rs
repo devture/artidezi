@@ -1524,6 +1524,30 @@ impl FixRowChange {
     }
 }
 
+/// An issue as the improvement reporter read it for a fix row waiting for admission; admission
+/// freezes it into the fix task. Forge text is untrusted and already bounded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixContext {
+    pub url: String,
+    pub title: String,
+    pub body: String,
+    /// The latest comments, oldest first.
+    pub comments: Vec<FixContextComment>,
+    /// How many comments the issue has.
+    pub total_comments: u64,
+    /// Set when the issue is open and labelled but no longer the one ArtiDezi opened for the
+    /// row: why. Admission leaves such a row out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixContextComment {
+    pub author: String,
+    pub created_at: Timestamp,
+    pub body: String,
+}
+
 /// A fix PR's observed terminal state and what follows from it, stored together; see
 /// `Db::record_fix_pr_outcome`.
 #[derive(Clone, Debug)]
