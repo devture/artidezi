@@ -430,7 +430,12 @@ only on a confirmation for the same task and attempt that is at most ten minutes
 ended or an issue that is no longer ArtiDezi's retires the task as below. Without one, the accepted
 result waits (`fix.confirmation_awaited`, `waiting_to_retry` under a delivery hold that uses none of
 the [delivery retries](lifecycle.md#delivery-retries)) and maintenance resumes it once a
-confirmation exists or the row ended. No effect acts without a fresh confirmation. Retirement and recovery have gates of their own: a confirmed closure of the
+confirmation exists or the row ended. No effect acts without a fresh confirmation, including
+a person's **Retry publication** (and the workflow authorization that retries it): a fix task's
+retry delivers its validated result through the same gates as on arrival (current fix authority,
+a fresh confirmation, retirement of a fix whose row ended), so it also takes back a "no longer
+applies" result. **Revise** applies only to incoming changes; a fix's revision queues an attempt
+under the current fix authority, and its result passes the same gates. Retirement and recovery have gates of their own: a confirmed closure of the
 issue permits closing the task's own PR under the ownership checks below, and a recorded issue-close
 plan is completed by reading the issue: closed by the bot after the plan records the receipt and
 finishes the task without another write.

@@ -1748,3 +1748,83 @@ fn a_confirmation_that_succeeds_again_ends_the_run_of_failures() {
         TaskState::AwaitingReview
     );
 }
+
+#[test]
+fn retrying_a_fix_publication_waits_for_its_issue_like_its_first_delivery() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let script = fix_agent(&w, "fix.sh");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let state = |w: &World| w.orchestrator.db.get_task(&fix.id).unwrap().state;
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    // The issue is closed while the result waits; a person retries the publication before the
+    // reporting job saw it.
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    w.forge.close_issue("org/role", number).unwrap();
+    let requests = w.forge.issue_requests();
+    w.orchestrator
+        .retry_publication(&fix.id, "operator")
+        .unwrap();
+    // Without a fresh confirmation the result waits again, and the controller reads no issue.
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    assert_eq!(w.forge.issue_requests(), requests);
+    assert_eq!(events_of(&w, &fix, "fix.confirmation_awaited").len(), 2);
+    let no_pr = |w: &World| {
+        assert!(
+            w.orchestrator
+                .db
+                .list_merge_requests(&fix.id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            w.forge
+                .proposals_for_branch("org/role", &format!("artidezi/{}", fix.id))
+                .unwrap()
+                .is_empty()
+        );
+    };
+    no_pr(&w);
+    // The reporting job sees the closure: the next retry retires the fix instead.
+    confirm(&w, Timestamp::now());
+    assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
+    w.orchestrator
+        .retry_publication(&fix.id, "operator")
+        .unwrap();
+    assert_eq!(state(&w), TaskState::Closed);
+    assert_eq!(events_of(&w, &fix, "fix.retired").len(), 1);
+    no_pr(&w);
+}
+
+#[test]
+fn retrying_an_escalated_fix_confirms_its_issue_first_and_gives_it_another_interval() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let script = unchanged_agent(&w, "approve_untouched");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    w.forge.deny_issue_reads("org/role", number);
+    let state = |w: &World| w.orchestrator.db.get_task(&fix.id).unwrap().state;
+    assert_eq!(confirm_with_errors(&w, later(-200)).len(), 1);
+    w.orchestrator.tick_at(later(1)).unwrap();
+    assert_eq!(state(&w), TaskState::NeedsHuman);
+    // A person retries: the "no longer applies" result waits for a confirmation again, and the
+    // reads that failed before do not hand it straight back.
+    w.orchestrator
+        .retry_publication(&fix.id, "operator")
+        .unwrap();
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    w.orchestrator.tick_at(later(2)).unwrap();
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    assert_eq!(events_of(&w, &fix, "fix.confirmation_escalated").len(), 1);
+    // Once the issue can be read again, the result is delivered.
+    w.forge.allow_issue_reads("org/role", number);
+    confirm(&w, Timestamp::now());
+    w.orchestrator.tick_at(later(3)).unwrap();
+    assert_eq!(state(&w), TaskState::Done);
+    assert!(rows(&w, &task)[0].close_comment.is_some());
+}

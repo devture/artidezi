@@ -113,6 +113,9 @@ fn render_body(
 
 impl Orchestrator {
     /// Re-attempt a publication from a validated manual result without invoking another worker.
+    /// A fix task's result goes through the same gates as on arrival (the fix's current
+    /// authority, a fresh confirmation of its issue, retirement of a fix whose issue ended), so
+    /// it also takes back a "no longer applies" result.
     pub(crate) fn retry_manual_publication(&mut self, task_id: &str, actor: &str) -> Result<Task> {
         let mut task = self.db.get_task(task_id)?;
         if !matches!(task.kind, TaskKind::Manual | TaskKind::Improvement)
@@ -150,7 +153,10 @@ impl Orchestrator {
                 .as_ref()
                 .ok_or_else(|| OrchestratorError::Invalid("missing result".into()))?,
         )?;
-        if result.outcome != Outcome::Proposal {
+        let fix = task.kind == TaskKind::Improvement;
+        if result.outcome != Outcome::Proposal
+            && !(fix && result.outcome == Outcome::ApproveUntouched)
+        {
             return Err(OrchestratorError::Invalid(
                 "agent needs a new decision, not a publication retry".into(),
             ));
@@ -165,7 +171,12 @@ impl Orchestrator {
         )?;
         self.db.set_task_state(task_id, TaskState::Working, actor)?;
         task.state = TaskState::Working;
-        if let Err(error) = self.publish_proposal(&task, &attempt, &job, &record, &result) {
+        let delivered = if fix {
+            self.apply_fix_outcome(&task, &attempt, &job, &record, &result)
+        } else {
+            self.publish_proposal(&task, &attempt, &job, &record, &result)
+        };
+        if let Err(error) = delivered {
             self.delivery_failed(
                 &task,
                 &attempt,
