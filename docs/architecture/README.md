@@ -43,6 +43,7 @@ is locked only for database work. See [lifecycle constraints](lifecycle.md#recov
 - [Security and storage](security-and-storage.md): what each boundary does and does not establish.
 - [Project composition proposal](project-composition.md): shared metadata and explicit consumer access.
 - [Attention and notifications](attention.md): attention items, the Attention page, email and ntfy digests, observation and the coverage preview (implemented); model commentary (proposal).
+- [Improvement issues and fix PRs](improvements.md): debt found during assessments, recorded as forge issues and fixed in separate PRs (proposal).
 - [Web access](web-access.md): local users, project grants, attribution and future SSO.
 - [GitHub integration](github-integration.md): App authentication, intake and scoped delivery.
 - [Future directions](roadmap.md): unimplemented steps, kept separate from current guarantees.

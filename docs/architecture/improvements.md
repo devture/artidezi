@@ -1,0 +1,370 @@
+<!--
+SPDX-FileCopyrightText: 2026 Slavi Pantaleev
+
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Improvement issues and fix PRs
+
+Status: design proposal, not implemented.
+
+## Goal
+
+An assessment of an incoming change often notices debt that does not make the change unsafe: a
+setting the new release ignores, a deprecated API that still works, a comment that is now wrong.
+Today that debt survives only as prose in the review, and nobody reads reviews once
+[digests](attention.md) replace forge notifications.
+
+With this feature the assessing agent proposes such debt as structured findings next to its verdict.
+The controller records them as forge issues with one fixed label, and later fixes each issue in a
+task of its own, which opens a PR that closes the issue. Forge issues are the record; ArtiDezi keeps
+no separate debt tracker, only what it needs to link, deduplicate and schedule its own issues.
+
+The verdict is independent of this. A safe update is still approved or merged, so security fixes do
+not wait for cleanup, and nothing about improvements can hold, delay or invalidate the verdict's
+delivery. An adaptation remains the exception, for debt that makes the update unsafe as-is.
+
+## Configuration
+
+Off unless a project configures it. Harmless settings have defaults; volume and risk are explicit:
+
+```yaml
+improvements:
+  level: important          # required: important | thorough
+  max_open_fix_prs: 3       # required: fix tasks and fix PRs open at once (1 to 20)
+  max_issues_per_review: 20 # optional runaway guard, default 20, at most 50
+  label: artidezi-improvement      # optional, default shown
+  report_repositories: [auth-module]  # optional read_only repositories that may receive issues
+  instructions: >-          # optional, trusted, added to the level's prompt
+    Skip cosmetic changes in vendored files.
+```
+
+- `important` asks for deprecations, dated removals, security-relevant configuration and anything
+  that breaks on a later update. `thorough` adds smaller cleanups such as stale comments and settings
+  without effect. Each level is a fixed prompt section; `instructions` add to it, as project
+  `agent_instructions` do, and cannot widen authority.
+- The block applies to every `assess` handler of the project. A handler in `dry_run` records
+  proposed issues on the task only. A `publish` handler opens them and lets fix tasks publish.
+- Issues are opened in the project's `read_write` repositories, where the fix can land too. A
+  `read_only` repository receives issues only when `report_repositories` lists it; those issues are
+  never fixed by ArtiDezi (**Report only**). Debt in a repository the project does not configure
+  is shown on the task page and in the review only, never reported on the forge.
+
+Validation rejects `report_repositories` that are not `read_only` repositories of the project, a
+forge whose adapter cannot write issues, and the block on a project without `assess` handlers.
+
+### Authority
+
+The block is the opt-in for both new kinds of forge write, and grants nothing beyond them:
+
+- **Issue writes** (create, comment, close, and creating the label) form a capability of their own,
+  derived from current configuration only: per forge, the set of repositories that a project with
+  improvements and at least one `publish` handler may write issues to (its `read_write` repositories
+  plus its `report_repositories`). Adapters refuse issue writes outside that set, like the existing
+  approval and merge sets. On GitHub they use a separate single-repository token with Issues write
+  and Metadata read only; ordinary publication tokens stay unchanged and never reach `read_only`
+  repositories. `github-check` verifies `Issues: write` for those repositories.
+- **Fix PRs** use ordinary publication of the project's `read_write` repositories with the
+  `merge_request` delivery mode; fix tasks clear every merge, approval and tag effect.
+
+Every issue write, including each retry, repeats these checks immediately before the request: the
+current configuration still grants issue writes for that repository, at least one of the project's
+handlers is still `publish`, and the frozen forge, API base URL, bot login and remote equal the
+current ones. A failed check records `improvement.write_refused` and drops that write without a
+retry; it is shown on the task and the Improvements page. Existing tasks keep their frozen policy,
+but frozen policy never authorizes a write that current configuration no longer allows.
+
+## Assessment
+
+### Job and prompt
+
+Jobs of an assessing handler with improvements carry a new `improvements` section (job schema
+version 5): the level, the trusted instructions, the runaway limit, the repositories that may
+receive issues, and a frozen snapshot of the label's open issues in those repositories. The prompt
+template adds the level's section and renders the snapshot as untrusted forge data, like
+[CI context](pr-discovery.md#frozen-input-and-result-handling).
+
+The snapshot is bounded: at most 100 issues per repository, each with number, title, author, whether
+ArtiDezi opened it, and the first 2 KiB of its body; at most 64 KiB in total, newest first, with the
+omitted count stated. It comes from one labelled-issue listing per repository during task
+preparation. If a listing fails, the job is prepared without the `improvements` section, the agent
+is not offered findings, and the task page says why ("Not offered: the issue listing failed"). The
+assessment itself is never delayed for it.
+
+The prompt asks the agent to:
+
+- report only debt it verified in the assessed target and change, not speculation;
+- group related findings into one issue and keep unrelated ones apart, since each issue becomes one
+  PR;
+- name stable anchors (a file plus the setting, function, class or heading) rather than line numbers;
+- say "already covered by #N" instead of proposing a duplicate, optionally with new evidence;
+- keep the verdict independent: debt alone does not justify an adaptation or `needs_human`.
+
+### Findings document
+
+Findings never travel in `result.json`. A job that offers improvements names a second output path
+(`ARTIDEZI_IMPROVEMENTS_PATH`) for `improvements.json`, which the agent always writes (an empty list
+when it found nothing), with its own schema and a 256 KiB limit. The
+result contract is unchanged, so the result is read, size-checked and validated exactly as without
+the feature. The findings document is optional in transport too: it is not one of the attempt's
+artifacts and is not listed in the attempt record, so the existing upload and integrity checks never
+see it. Before its ordinary uploads, the supervisor offers it in a separate best-effort request
+(`/worker/v1/attempts/{id}/improvements`) under the same lease, a single try with a 30-second
+overall timeout (the document is at most 256 KiB); whatever happens, it then uploads the artifacts
+and submits the record as without the feature, so the verdict waits at most those 30 seconds. The
+controller stores the document under its hash, bound to the attempt (`improvement_findings`, state
+`received`), and ingestion ignores it.
+
+The transaction that accepts the attempt's result marks that row `pending`, or records a row
+`missing` when nothing arrived. A separate maintenance step, which survives restarts because it works
+only from these rows, decodes and validates each `pending` document and then, in one transaction,
+inserts its finding rows (unique per finding ID, so a repeated run inserts nothing twice) and marks
+the document `processed` or `rejected` with the reason. `missing` and `rejected` record a findings
+diagnostic on the task (**Fix needs attention**); the verdict is never affected. The document holds an `improvements` list; each entry is one of:
+
+```json
+{"kind": "new", "repository": "app", "title": "…", "what": "…", "why": "…",
+ "where": [{"path": "settings.php", "anchor": "$legacyOption", "line": 57}],
+ "suggested_fix": "…", "evidence": [ … ]}
+{"kind": "covered", "repository": "app", "issue": 9, "new_evidence": "…"}
+```
+
+`line` is optional and refers to the assessed commit. `evidence` uses the existing evidence type,
+at most five entries. Field lengths are capped (title 120 characters, `what`/`why`/`suggested_fix`
+4 KiB each, at most 20 anchors).
+
+The findings are checked on their own, after the verdict was accepted: valid JSON within the
+limit and schema, at most
+the runaway limit, only repositories that may receive issues, `covered` only for issues in the
+snapshot, and only with the outcomes `approve_untouched` and `proposal` (findings with other
+outcomes are ignored and noted). A document that fails is
+dropped as a whole and recorded as `improvement.findings_rejected` with the reason, shown on the
+task page and as a **Fix needs attention** item; the verdict is unaffected. A `covered` entry may
+name any snapshot issue, also one a person opened, but ArtiDezi comments only on its own issues; a
+reference to someone else's issue is recorded on the task and writes nothing.
+
+Each accepted entry gets an immutable finding ID, `<attempt id>:<index>`. Revisions and reruns of a
+task produce new attempts and therefore new IDs, so a marker never names two different findings.
+
+## Opening issues
+
+The controller renders every issue body itself from the structured fields, with the same
+sanitizing as reviews (mentions neutralized, raw HTML escaped, links limited to HTTP(S)):
+
+- a first line naming the change it was found on and its assessed commit, and saying the change was
+  not held back;
+- **What**, **Why it matters**, **Where** (each anchor in code style, linked to its line or file at
+  the assessed commit, under "as of `<commit>`"), **Suggested fix**;
+- the evidence in a collapsed `<details>` block, as in reviews;
+- "ArtiDezi will open a PR that fixes this issue once #N lands. Close the issue to skip it." (for
+  report-only issues: "ArtiDezi does not change this repository.");
+- a marker `<!-- artidezi:improvement:<finding id> -->`.
+
+### Reporting is its own delivery
+
+Processing a findings document inserts one `improvement_issues` row per finding, state `pending`.
+These rows are processed by their own
+maintenance step, not by the task's delivery: they never change the task's state, gates or holds,
+and the task completes, waits or is held exactly as without the feature.
+
+A pending row becomes due once its assessment delivered its verdict: `assessment.published`,
+`source.merge_accepted` or `source.merge_observed`, or a recorded receipt for every adaptation
+proposal. It needs neither an open source nor an unchanged head after that point: the debt was
+found in what the assessment saw. A task retired before any delivery (superseded, closed, or held
+until a person closes it) drops its pending rows as `superseded`; the next assessment reports them
+again, and the snapshot deduplicates. Dry-run tasks record their rows as `would_open` and are never
+due.
+
+For each due row, after the [authority checks](#authority):
+
+1. The controller rereads the label's open issues in that repository and records the row as
+   `duplicate_title` when an open issue has exactly the same title.
+2. It records `improvement.issue_planned` with the finding ID, repository, title and a digest of the
+   rendered body, then creates the issue with the label.
+3. It records `improvement.issue_opened` with number and URL, and the row becomes `open`.
+
+A retry after an interrupted request first looks for an issue by the bot carrying the finding's
+marker in any state. An issue counts as this row's only when its author, marker and title equal the
+plan; a marker found on a different title or author stops the row as `conflict` for a person.
+Temporary forge failures retry on the [delivery retry](lifecycle.md#delivery-retries) schedule,
+counted per row. Permanent failures record `improvement.issue_failed` and give a **Fix needs
+attention** item. A `covered` entry with new evidence on an ArtiDezi issue posts one comment with its
+own plan, receipt, marker and the same recovery.
+
+The label must exist or be creatable: Forgejo and Gitea need its ID, so the adapter looks it up and
+creates it if missing; GitHub creates it with the issue.
+
+## Fix tasks
+
+A new task kind, `improvement`, fixes one issue. Fix tasks exist only for rows ArtiDezi opened in a
+`read_write` repository; people's issues with the label are never fixed, and acting on them is a
+separate trust decision.
+
+### When a fix is due
+
+A fix starts only after the assessed change's delivery has settled, so the agent sees the debt on
+the target. That is the case when none of the task's adaptation proposals is still open and either
+one of them was merged or the source is closed (merged or not). Until then the row shows **Waiting
+for #N to land**. If nothing was merged (the source closed unmerged and every adaptation was closed),
+the fixes become due anyway and the agent is told the change did not land: much of that debt may no
+longer exist on the target, and "no longer applies" is then the expected answer.
+
+This gate reads its own observations rather than the assessing task's state, since discovery retires
+assessments when their source closes and ordinary reconciliation skips terminal tasks. While any row
+of an assessment waits for it, the reporting step refreshes that task's recorded proposals and
+publication plans (including plans without a receipt, looked up by branch) and the source's state
+on each discovery scan, with read-only requests. A failed or incomplete read leaves the gate
+unsettled; a plan whose proposal cannot be found counts as open until a read shows its branch has
+no open proposal.
+
+### Admission and batches
+
+Fix tasks are admitted per project by the maintenance step, in batches. A batch is the due open rows
+of one assessment. A **slot** is taken by every row that has a fix task that is not terminal
+(`working`, `waiting_to_retry`, `needs_human`, `awaiting_review`) or a fix PR that is not merged or
+closed, whatever its task's state; a row counts once. So a waiting retry keeps its slot, and so does
+an open fix PR whose task a person closed. `max_open_fix_prs` is the number of slots. A row with an
+open fix PR never gets another fix task. The oldest waiting batch is admitted:
+
+- whole, when it fits into the free slots;
+- otherwise, only when no slot is taken at all, with as many rows as there are slots, oldest index
+  first; its remaining rows form the next batch of the same assessment.
+
+A later batch never starts before an earlier one. Admission creates all of a batch's tasks in one
+transaction. Fix tasks are queued like other work and run as workers free up; they do not count
+against discovery's `max_active_tasks`. There is no publication barrier: each fix PR is published
+when ready. A batch usually finishes within hours, so its PRs reach the same daily digest and can be
+reviewed in one sitting.
+
+### Input and outcome
+
+The task freezes a policy with the issue's repository as its only `read_write` repository (the
+project's other repositories become `read_only` context), `merge_request` delivery and no merge,
+approval or tag effects. It freezes the current target base, the finding's structured fields from
+the accepted result (the controller's record of what the agent proposed, still rendered as data,
+not instructions), and the issue's current title, body and latest 20 comments as untrusted forge
+data. People can add context in comments; no comment is a command. The prompt asks for one focused
+change and to re-locate the anchors on the current base.
+
+Before a fix task's effects that act on the issue's behalf (publishing or updating its PR,
+commenting on or closing the issue as "no longer applies") the controller rereads the issue: it must
+still be open, carry the label and be the planned issue by the bot with the marker. Otherwise the
+task is retired as below. Retirement and recovery have gates of their own: a confirmed closure of the
+issue permits closing the task's own PR under the ownership checks below, and a recorded issue-close
+plan is completed by reading the issue: closed by the bot after the plan records the receipt and
+finishes the task without another write.
+
+Outcomes:
+
+- `proposal`: one commit series in the issue's repository. The controller publishes a PR titled
+  `Fix #<n>: <issue title>` from `artidezi/<task id>`, labelled like the issue, with `Fixes #<n>.`,
+  the summary, collapsed evidence and "Human review and merge are required." Verification recipes,
+  `allowed_paths`, protected CI paths and publication recovery apply as for any proposal. An
+  observed merge of the fix PR marks the row `fixed`, which permanently ends fix scheduling for it,
+  and the task is `done`. The forge usually closes the issue itself, but not always (GitHub ignores
+  closing keywords for PRs into a non-default branch). If the issue is still open at the next
+  reconciliation, the controller closes it with a comment naming the merged PR, as an authorized,
+  planned and receipted issue write; a failure gives **Fix needs attention**.
+- `approve_untouched` means "no longer applies": the controller closes the task's own open fix PR if
+  it has one (below), comments on the issue with the agent's summary and the base commit, closes the
+  issue, and the task is `done`. Each step has a plan and receipt, so an interrupted sequence
+  continues where it stopped.
+- `needs_human` and `failed` follow manual-task handling and give **Fix needs attention** items.
+  Fix tasks have no automatic reevaluation.
+
+Fix PRs always wait for human review in this version. A later `merge_fix_prs` setting could reuse
+[adaptation merges](pr-discovery.md#adaptation-merges).
+
+### Conflicts
+
+During reconciliation of open fix PRs, the controller runs the in-memory merge check used for
+[incoming changes](pr-discovery.md#frozen-input-and-result-handling) against the current target.
+When the PR no longer merges cleanly, it starts a revision of the same task on the new base: the
+agent redoes the fix and the existing PR is updated with a lease on its recorded head, as a proposal
+revision does today. A revision that answers "no longer applies" closes the PR and the issue as
+above. Each fix task gets at most two such revisions; after that, or when someone else pushed to
+the branch, the PR waits for a person (**Fix needs attention**).
+
+### Closing, declining and retiring
+
+ArtiDezi reconciles every row whose issue is not known to be closed, report-only and declined ones
+included, on each discovery scan of
+its project: one complete listing of the label's open issues per repository, then an individual
+read of each recorded issue missing from it. The read tells closed (with the closing time), open
+without the label, deleted (not found) and inaccessible apart. Closed, unlabelled and deleted rows
+end as `closed`, `unlabelled` and `gone`; an inaccessible read keeps the last state and is retried on
+the next scan, shown on the row.
+
+When a row ends, its fix task (if not terminal) is retired: queued or leased attempts are cancelled
+with their leases revoked and a result arriving later is not published. Independently of any task
+state, including a task a person closed, every open fix PR of the row is closed with the comment "Closed because #N was closed" under the
+[supersession close](pr-discovery.md#frozen-input-and-result-handling) ownership checks (bot author,
+`artidezi/` branch, recorded head) and its branch is cleaned up. The close has a plan
+(`fix.close_planned`) and receipt, so a restart repeats only an unfinished close. A PR that someone
+else changed is left open and recorded on the row as an ownership conflict (**Fix needs attention**),
+without reopening a terminal task; it keeps its slot until it is merged or closed.
+
+A fix PR closed without merging, while its issue stays open, sets the row's `declined` flag, which
+is separate from the issue's state: no new fix task starts for it, and reconciliation continues. A fix task
+closed by a person, by contrast, leaves its PR open; the PR keeps its slot until it is merged or
+closed. The Improvements page offers **Try again** (a new fix task in the next batch);
+closing the issue resolves it.
+
+## Visibility
+
+**Task page.** The assessing task has an **Improvements** panel under "Published changes": one row
+per finding with the issue link and title and its state (Would open, Waiting, Opened, Already
+covered, Skipped as duplicate, Dropped as superseded, Refused, Failed), the fix PR and its state, or
+why the fix waits. A task offered the feature that found nothing says "None found (level: …)"; one
+whose findings were rejected or not offered says why. Fix tasks link both ways ("Fixes #12 · found
+in Task #31"), and the task list shows their origin as **Improvement**.
+
+**Improvements page.** A new navigation entry, styled like Incoming changes: project filter, search,
+**Open** and **Closed** tabs, 25 rows per page. Each row is one issue ArtiDezi opened: repository and
+number, title, "found in Task #N" and a badge:
+
+- **Waiting**: for its change to land, for a free slot or for an earlier batch; the reason is shown.
+- **Fix in progress**: a fix task is working.
+- **Fix ready for review**: a fix PR is open.
+- **Needs attention**: the fix task needs a person, its PR was declined, or a write failed.
+- **Report only**: the issue is in a repository ArtiDezi does not change.
+- **Closed**: the issue is closed, unlabelled or gone, fixed or not.
+
+The page reads only ArtiDezi's records, updated by the scans above; it makes no forge request.
+
+**Attention and digests.** Only steps that need a person become [attention items](attention.md),
+all of kind Decision:
+
+- **Fix ready for review**: an open fix PR, from the `awaiting_review` classification of the fix
+  task, labelled for fixes.
+- **Report only**: an open report-only issue, subject `improvement:<row id>`, until it is closed.
+- **Fix needs attention**: a fix task needing a person, a declined fix, a conflicting or failed
+  write, or rejected findings.
+
+Opening an issue notifies nobody by itself: its fix PR follows, and the PRs of one batch usually
+reach the same digest.
+
+People's comments: observation skips threads ArtiDezi authored today, and bots' issues get no
+history reads. ArtiDezi's improvement issues (recorded rows) in observed repositories are instead
+handled like bots' pull requests in every step: enrollment, history backfill, catch-up after a
+listing too large, and overflow. Recording a row marks an already stored thread's history for
+reading. Classification gives `bot_comment` when a person replies, resolved by a later reply from
+someone else or by closing the issue. This item stands on its own, also while a fix PR is open, so
+a reply is never hidden behind an already delivered review item. Report-only repositories are
+observed only when a project watches them.
+
+## Storage
+
+Migration `0025_improvements.sql` adds `improvement_findings` (attempt, document hash, state and
+reason) and `improvement_issues`: finding ID, task, attempt, entry index,
+repository and frozen forge identity, kind (fix or report-only), title, state, issue number and URL,
+retry count, declined flag, current fix task, last observation and its result. Events remain the
+audit trail; the table is the index the reporting step, scheduler, page and attention projection
+read. Every state change and its event are written in one transaction.
+
+## Out of scope
+
+- Fixing issues opened by people, or acting on comments as commands.
+- Fixing debt in repositories outside the project.
+- Automatic merging of fix PRs.
+- Improvements from manual tasks.
