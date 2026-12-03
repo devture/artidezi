@@ -417,7 +417,8 @@ impl Orchestrator {
     }
 
     /// Deliver the validated result again. The task leaves its waiting state first: a crash from
-    /// here on is an interrupted delivery, which startup schedules as the next retry.
+    /// here on is an interrupted delivery, which startup schedules as the next retry. A fix's
+    /// rejected result is not delivered: it goes from waiting to a person directly.
     /// A fix waiting for its issue's confirmation used no retry, so it resumes also when delivery
     /// retries are used up or turned off.
     fn retry_delivery(&mut self, task: &Task, awaited_confirmation: bool) -> Result<()> {
@@ -425,17 +426,21 @@ impl Orchestrator {
             .db
             .latest_attempt(&task.id)?
             .ok_or_else(|| OrchestratorError::Invalid("missing attempt to deliver".into()))?;
+        // A fix's rejected result waited only for the fix's forge instance. It leaves its waiting
+        // state in the same step that hands it to a person, as startup recovers only a validated
+        // result left working.
+        if task.kind == TaskKind::Improvement
+            && attempt.state.is_terminal()
+            && attempt.state != AttemptState::Valid
+        {
+            self.reject_run(task, &attempt, "The worker result was rejected")?;
+            return self.clear_delivery_hold(task);
+        }
         self.db
             .set_task_state(&task.id, TaskState::Working, "orchestrator")?;
         if !attempt.state.is_terminal() {
             // A crash while queuing a revision left its state behind; the revision replaces the retry.
             return self.clear_delivery_hold(task);
-        }
-        // A fix's rejected result waited only for the fix's forge instance.
-        if task.kind == TaskKind::Improvement && attempt.state != AttemptState::Valid {
-            let task = self.db.get_task(&task.id)?;
-            self.reject_run(&task, &attempt, "The worker result was rejected")?;
-            return self.clear_delivery_hold(&task);
         }
         let used = self.delivery_retries_used(task, &attempt)?;
         let max = self.delivery_retries(task).max;

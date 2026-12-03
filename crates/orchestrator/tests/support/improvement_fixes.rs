@@ -2511,6 +2511,7 @@ fn a_rejected_fix_result_waits_for_its_instance() {
     assert_eq!(state(&w), TaskState::WaitingToRetry);
     // Once the forge points back, it goes to a person like on its own instance.
     repoint(&mut w, &original);
+    let before = events_of(&w, &fix, "task.state_changed").len();
     w.orchestrator.tick_at(later(30)).unwrap();
     assert_eq!(state(&w), TaskState::NeedsHuman);
     assert!(
@@ -2520,5 +2521,15 @@ fn a_rejected_fix_result_waits_for_its_instance() {
             .unwrap()
             .iter()
             .all(|(task, _)| task != &fix.id)
+    );
+    // In one step: startup recovers no rejected result left working by a crash.
+    let moves: Vec<_> = events_of(&w, &fix, "task.state_changed")
+        .into_iter()
+        .skip(before)
+        .map(|event| event.payload)
+        .collect();
+    assert_eq!(
+        moves,
+        [serde_json::json!({"from": "waiting_to_retry", "to": "needs_human"})]
     );
 }
