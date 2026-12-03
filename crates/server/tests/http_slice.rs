@@ -26,6 +26,9 @@ use git2::{Oid, Repository};
 #[path = "support/responsiveness.rs"]
 mod responsiveness;
 
+#[path = "support/improvements_ui.rs"]
+mod improvements_ui;
+
 const CONFIG: &str = r#"
 schema_version: 1
 instance:

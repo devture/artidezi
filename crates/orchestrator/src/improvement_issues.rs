@@ -213,6 +213,55 @@ pub(crate) fn stored_finding(
         .ok_or_else(|| invalid("the finding is missing from its document"))
 }
 
+/// The issue a row's finding would open, or the comment it would post on the issue it covers,
+/// as the reporter renders it: the title (empty for a comment) and the Markdown body. For the
+/// task page of dry-run assessments, which open nothing. Reads only stored state.
+pub fn improvement_issue_preview(
+    state: &StateAccess,
+    row: &ImprovementIssue,
+) -> Result<(String, String)> {
+    let task = state.db.get_task(&row.task_id)?;
+    let attempt = state.db.get_attempt(&row.attempt_id)?;
+    let job = state.load_job(&attempt)?;
+    let finding = stored_finding(&state.db, &state.artifacts, row)?;
+    let policy: ResolvedProjectPolicy =
+        serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
+    let found = Pass::found(&policy, &job, &row.repository_id)?;
+    match &finding {
+        Finding::New(new) => {
+            let repository = policy
+                .repositories
+                .get(&row.repository_id)
+                .ok_or_else(|| invalid("the repository is not in the task's policy"))?;
+            let forge = state
+                .config
+                .forges
+                .get(&repository.forge)
+                .ok_or_else(|| invalid("the repository's forge is no longer configured"))?;
+            Ok((
+                issue_title(new),
+                issue_body(
+                    new,
+                    &found,
+                    repository,
+                    forge,
+                    row.kind == ImprovementIssueKind::ReportOnly,
+                    &row.finding_id,
+                ),
+            ))
+        }
+        Finding::Covered(covered) => Ok((
+            String::new(),
+            covered
+                .new_evidence
+                .as_deref()
+                .filter(|evidence| !evidence.trim().is_empty())
+                .map(|evidence| covered_comment(evidence, &found, &row.finding_id))
+                .unwrap_or_default(),
+        )),
+    }
+}
+
 /// Reports improvement findings outside the serialized controller operation; see the module
 /// documentation. Clones share one pass at a time.
 #[derive(Clone)]

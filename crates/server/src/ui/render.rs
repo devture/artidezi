@@ -25,6 +25,7 @@ pub(super) use notifications::{
 mod diff;
 #[path = "improvements.rs"]
 mod improvements;
+pub(super) use improvements::{FixOrigin, TaskImprovements, fix_origin, task_improvements};
 #[path = "markdown.rs"]
 mod markdown;
 
@@ -68,6 +69,21 @@ fn task_origin(task: &Task, tracking: Option<&TrackedPullRequest>, linked: bool)
             format!(
                 r#"<span class="task-origin compact manual" title="Manual task" aria-label="Manual task">{}</span>"#,
                 icon("account")
+            )
+        };
+    }
+    if task.kind == TaskKind::Improvement {
+        let note = "Fixes an improvement issue ArtiDezi opened";
+        return if linked {
+            format!(
+                r#"<a class="badge task-origin improvement" href="/improvements?project={}" title="{note}">{}Improvement</a>"#,
+                url(&task.project),
+                icon("forge-issue")
+            )
+        } else {
+            format!(
+                r#"<span class="task-origin compact improvement" title="Improvement" aria-label="Improvement">{}</span>"#,
+                icon("forge-issue")
             )
         };
     }
@@ -1099,6 +1115,9 @@ pub(super) fn detail(
         }
         body.push_str("</div>");
     }
+    if let Some(origin) = &detail.fix_origin {
+        body.push_str(&improvements::origin_row(origin));
+    }
     let excerpt = instruction_excerpt(&task.instructions);
     body.push_str(r#"</section><section class="panel instructions-panel" id="task-instructions"><header class="card-header"><h2>Task instructions</h2>"#);
     if excerpt != task.instructions {
@@ -1286,6 +1305,9 @@ pub(super) fn detail(
             write!(body, r#"<a class="proposal forge-link" href="{}" target="_blank" rel="noopener noreferrer"><span class="proposal-icon">{}</span><div><strong>{} <span>#{}</span></strong><p>{} · {}</p></div>{}</a>"#, e(link), icon("forge"), e(&mr.repository_id), mr.number, e(&mr.source_branch), mr.state.as_str(), icon("external")).unwrap();
         }
         body.push_str("</section>");
+    }
+    if let Some(improvements) = &detail.improvements {
+        body.push_str(&improvements::panel(improvements));
     }
     body.push_str(r#"<div id="results">"#);
     if detail.attempts.len() > 1 {
@@ -1992,7 +2014,23 @@ fn task_title(task: &Task) -> String {
                 None => format!("Evaluate {remote} #{number}"),
             })
         });
-    source.unwrap_or_else(|| {
+    let fix = || {
+        let policy = serde_json::from_str::<serde_json::Value>(&task.policy_snapshot).ok()?;
+        let fix = policy.get("improvement_fix")?;
+        let number = fix.get("issue_number")?.as_u64()?;
+        let remote = policy
+            .get("repositories")?
+            .get(fix.get("repository_id")?.as_str()?)?
+            .get("remote")?
+            .as_str()?;
+        let title = fix.get("issue_title")?.as_str()?.trim();
+        Some(if title.is_empty() {
+            format!("Fix {remote} #{number}")
+        } else {
+            format!("Fix {remote} #{number} ({})", short(title, 140))
+        })
+    };
+    source.or_else(fix).unwrap_or_else(|| {
         short(
             task.instructions.lines().next().unwrap_or("Untitled task"),
             140,

@@ -1,9 +1,410 @@
 // SPDX-FileCopyrightText: 2026 Slavi Pantaleev
 // SPDX-License-Identifier: Apache-2.0
 
-//! Improvement issues and their fixes: event labels for a task's activity.
+//! Improvement issues and their fixes: the Improvements panel of assessing tasks, the origin of
+//! fix tasks and event labels for a task's activity.
 
 use super::*;
+use artidezi_orchestrator::improvement_view::{self, Badge, RowView, Standings};
+use artidezi_orchestrator::state::StateAccess;
+
+/// A row of an assessing task's Improvements panel.
+pub(in super::super) struct PanelRow {
+    pub view: RowView,
+    /// The issue's forge page, built from configuration.
+    pub issue_link: Option<String>,
+    /// What a dry run would have opened: title and Markdown body.
+    pub preview: Option<(String, String)>,
+}
+
+/// An assessing task's improvements: its rows, or why it has none.
+pub(in super::super) struct TaskImprovements {
+    /// The level the task's policy asked for, such as `important`.
+    pub level: Option<String>,
+    pub rows: Vec<PanelRow>,
+    /// Why findings are missing, for each attempt that has a reason; trusted controller text.
+    pub notices: Vec<String>,
+}
+
+/// The issue a fix task fixes, and the assessment that found it.
+pub(in super::super) struct FixOrigin {
+    pub row: ImprovementIssue,
+    pub issue_link: Option<String>,
+    pub assessment_number: Option<i64>,
+}
+
+fn issue_link(config: &Config, row: &ImprovementIssue, number: u64) -> Option<String> {
+    match config.forges.get(&row.forge) {
+        Some(forge) => Some(forge.thread_web_url(&row.remote, number, false)),
+        None => row
+            .issue_url
+            .clone()
+            .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
+    }
+}
+
+/// Loads the Improvements panel of an assessment, `None` when it has nothing to show.
+pub(in super::super) fn task_improvements(
+    o: &StateAccess,
+    task: &Task,
+    attempts: &[(String, u32)],
+    events: &[Event],
+) -> Result<Option<TaskImprovements>, ApiError> {
+    if task.kind != TaskKind::PullRequest {
+        return Ok(None);
+    }
+    let policy: Option<artidezi_config::ResolvedProjectPolicy> =
+        serde_json::from_str(&task.policy_snapshot).ok();
+    let level = policy
+        .as_ref()
+        .and_then(|policy| policy.improvements.as_ref())
+        .and_then(|improvements| serde_json::to_value(improvements.level).ok())
+        .and_then(|level| level.as_str().map(str::to_owned));
+    let rows = o.db.list_improvement_issues(&task.id)?;
+    let findings = o.db.task_improvement_findings(&task.id)?;
+    if level.is_none() && rows.is_empty() && findings.is_empty() {
+        return Ok(None);
+    }
+    let number = |attempt: &str| {
+        attempts
+            .iter()
+            .find(|(id, _)| id == attempt)
+            .map(|(_, number)| *number)
+    };
+    let several = attempts.len() > 1;
+    let of_attempt = |attempt: &str| match number(attempt) {
+        Some(number) if several => format!(" (attempt {number})"),
+        _ => String::new(),
+    };
+    let mut notices = Vec::new();
+    for event in events
+        .iter()
+        .filter(|event| event.kind == "improvement.not_offered")
+    {
+        let attempt = event.attempt_id.as_deref().unwrap_or_default();
+        notices.push(format!(
+            "Not offered{}: {}",
+            of_attempt(attempt),
+            event.payload["reason"].as_str().unwrap_or("unknown reason")
+        ));
+    }
+    for document in &findings {
+        let attempt = of_attempt(&document.attempt_id);
+        let reason = document.reason.as_deref().unwrap_or("no reason recorded");
+        match document.state {
+            FindingsState::Rejected => {
+                notices.push(format!("Findings rejected{attempt}: {reason}"))
+            }
+            FindingsState::Missing => {
+                notices.push(format!("Findings did not arrive{attempt}: {reason}"))
+            }
+            FindingsState::Ignored => notices.push(format!("Not reported{attempt}: {reason}")),
+            FindingsState::Received | FindingsState::Pending => {
+                notices.push(format!("Findings are being processed{attempt}"))
+            }
+            FindingsState::Processed
+                if !rows.iter().any(|row| row.attempt_id == document.attempt_id) =>
+            {
+                notices.push(format!(
+                    "None found{attempt} (level: {})",
+                    level.as_deref().unwrap_or("unknown")
+                ))
+            }
+            FindingsState::Processed => {}
+        }
+    }
+    let mut standings = Standings::new(&o.db, &o.config).with_tasks([task.clone()]);
+    let mut panel = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let view = standings.view(row)?;
+        let preview = (row.state == ImprovementIssueState::WouldOpen)
+            .then(|| artidezi_orchestrator::improvement_issue_preview(o, row).ok())
+            .flatten()
+            .filter(|(_, body)| !body.is_empty());
+        panel.push(PanelRow {
+            issue_link: row
+                .issue_number
+                .or(row.covered_issue)
+                .and_then(|number| issue_link(&o.config, row, number)),
+            view,
+            preview,
+        });
+    }
+    if panel.is_empty() && notices.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(TaskImprovements {
+        level,
+        rows: panel,
+        notices,
+    }))
+}
+
+/// Loads what a fix task fixes.
+pub(in super::super) fn fix_origin(
+    o: &StateAccess,
+    task: &Task,
+) -> Result<Option<FixOrigin>, ApiError> {
+    if task.kind != TaskKind::Improvement {
+        return Ok(None);
+    }
+    let Some(row) = o.db.fix_row_of(&task.id)?.or_else(|| {
+        // An earlier fix task of a row tried again: the row names its newest fix task only.
+        let policy: artidezi_config::ResolvedProjectPolicy =
+            serde_json::from_str(&task.policy_snapshot).ok()?;
+        let fix = policy.improvement_fix?;
+        o.db.get_improvement_issue(&fix.finding_id).ok().flatten()
+    }) else {
+        return Ok(None);
+    };
+    let assessment_number = match o.db.get_task(&row.task_id) {
+        Ok(assessment) => Some(assessment.number),
+        Err(artidezi_store::StoreError::NotFound { .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(FixOrigin {
+        issue_link: row
+            .issue_number
+            .and_then(|number| issue_link(&o.config, &row, number)),
+        row,
+        assessment_number,
+    }))
+}
+
+/// The status pill of a row's state, as the task's panel names it.
+fn state_pill(row: &ImprovementIssue) -> String {
+    let (tone, symbol) = match row.state {
+        ImprovementIssueState::Pending => ("working", "clock"),
+        ImprovementIssueState::WouldOpen => ("closed", "search"),
+        ImprovementIssueState::Open => ("done", "check"),
+        ImprovementIssueState::Covered => ("closed", "check"),
+        ImprovementIssueState::DuplicateTitle | ImprovementIssueState::Superseded => {
+            ("closed", "minus")
+        }
+        ImprovementIssueState::Refused
+        | ImprovementIssueState::Failed
+        | ImprovementIssueState::Conflict => ("needs_human", "alert"),
+        ImprovementIssueState::Closed if row.fixed => ("done", "check"),
+        _ => ("closed", "closed"),
+    };
+    format!(
+        r#"<span class="status {tone}">{}{}</span>"#,
+        icon(symbol),
+        improvement_view::state_label(row)
+    )
+}
+
+/// A link to a fix PR, as published changes show forge links.
+fn pr_link(mr: &PublishedMergeRequest) -> String {
+    let link = if mr.url.starts_with("https://") || mr.url.starts_with("http://") {
+        mr.url.as_str()
+    } else {
+        "#"
+    };
+    format!(
+        r#"<a class="text-link forge-link" href="{}" target="_blank" rel="noopener noreferrer">{}<span>Fix PR #{}</span>{}</a><span>{}</span>"#,
+        e(link),
+        icon("forge"),
+        mr.number,
+        icon("external"),
+        mr.state.as_str()
+    )
+}
+
+fn task_link(task: &Task) -> String {
+    format!(
+        r#"<a class="text-link" href="/tasks/{0}">Task #{0}</a>"#,
+        task.number
+    )
+}
+
+/// What a row's fix stands at, for the meta line under its title.
+pub(in super::super) fn fix_line(view: &RowView) -> String {
+    let row = &view.row;
+    let pr = view
+        .open_fix_pr()
+        .or_else(|| {
+            view.fix_prs
+                .iter()
+                .find(|mr| mr.state == MergeRequestState::Merged)
+        })
+        .or_else(|| view.fix_prs.first());
+    let task = view.fix_task.as_ref().map(task_link).unwrap_or_default();
+    let parts: Vec<String> = match (&view.badge, row.state) {
+        (Badge::ReportOnly, _) => vec!["ArtiDezi does not change this repository".into()],
+        (Badge::NeedsAttention(problem), _) => {
+            let mut parts = vec![format!(
+                r#"<span class="improvement-problem">{}</span>"#,
+                e(&problem.reason)
+            )];
+            parts.extend(pr.map(pr_link));
+            parts.push(task);
+            parts
+        }
+        (Badge::FixReady | Badge::FixInProgress, _) => {
+            let mut parts: Vec<String> = pr.map(pr_link).into_iter().collect();
+            if pr.is_none() {
+                parts.push("Fix in progress".into());
+            }
+            parts.push(task);
+            parts
+        }
+        (Badge::Closed, _) => match pr {
+            Some(mr) => vec![pr_link(mr), task],
+            None => vec![],
+        },
+        (Badge::Waiting(reason), ImprovementIssueState::Open) => {
+            let mut parts = vec![e(reason)];
+            parts.extend(pr.map(pr_link));
+            parts.push(task);
+            parts
+        }
+        (_, ImprovementIssueState::Pending) => {
+            vec!["Opens once the assessment's verdict is delivered".into()]
+        }
+        (_, ImprovementIssueState::WouldOpen) => vec!["Dry run: nothing was opened".into()],
+        (_, ImprovementIssueState::Covered) => {
+            vec![format!(
+                "Covered by #{}",
+                row.covered_issue.unwrap_or_default()
+            )]
+        }
+        _ => vec![],
+    };
+    parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(r#"<span aria-hidden="true">·</span>"#)
+}
+
+/// The issue's reference and title, linked to the forge when known.
+fn heading(row: &PanelRow) -> String {
+    let issue = &row.view.row;
+    let title = issue
+        .title
+        .as_deref()
+        .map(|title| e(&short(title, 220)))
+        .unwrap_or_else(|| match issue.covered_issue {
+            Some(number) => format!("Already covered by #{number}"),
+            None => "Untitled finding".into(),
+        });
+    let number = issue.issue_number.or(issue.covered_issue);
+    match (number, &row.issue_link) {
+        (Some(number), Some(link)) => format!(
+            r#"<a class="forge-link" href="{}" target="_blank" rel="noopener noreferrer">{}<span>{} #{number}</span>{}</a> <span class="source-title">{title}</span>"#,
+            e(link),
+            icon("forge-issue"),
+            e(&issue.remote),
+            icon("external")
+        ),
+        _ => format!(
+            r#"<span class="source-repository">{}<span>{}</span></span> <span class="source-title">{title}</span>"#,
+            icon("forge"),
+            e(&issue.remote)
+        ),
+    }
+}
+
+/// Issue text as the controller renders it, for display: the collapsed evidence block becomes a
+/// heading and the marker is left out, since the page shows Markdown with inert HTML.
+fn preview_markdown(body: &str) -> String {
+    body.lines()
+        .filter(|line| {
+            !matches!(line.trim(), "<details>" | "</details>")
+                && !line.trim_start().starts_with("<!-- artidezi:")
+        })
+        .map(|line| {
+            match line
+                .trim()
+                .strip_prefix("<summary>")
+                .and_then(|rest| rest.strip_suffix("</summary>"))
+            {
+                Some(summary) => format!("**{summary}**"),
+                None => line.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The Improvements panel of an assessing task.
+pub(in super::super) fn panel(improvements: &TaskImprovements) -> String {
+    let mut body = format!(
+        r#"<section class="panel improvements-panel" id="improvements"><header class="card-header"><h2>Improvements</h2>{}</header>"#,
+        improvements.level.as_deref().map_or_else(String::new, |level| format!(
+            r#"<span class="badge" title="The level the project asks assessments for">Level: {}</span>"#,
+            e(level)
+        ))
+    );
+    for notice in &improvements.notices {
+        write!(body, r#"<p class="improvement-notice">{}</p>"#, e(notice)).unwrap();
+    }
+    if !improvements.rows.is_empty() {
+        body.push_str(r#"<div class="improvement-list">"#);
+    }
+    for row in &improvements.rows {
+        let line = fix_line(&row.view);
+        write!(
+            body,
+            r#"<div class="improvement-row" id="finding-{}"><div class="improvement-main"><h3 class="source-heading">{}</h3>{}"#,
+            e(&row.view.row.finding_id),
+            heading(row),
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="task-meta source-meta">{line}</div>"#)
+            }
+        )
+        .unwrap();
+        if let Some((title, markdown_body)) = &row.preview {
+            write!(
+                body,
+                r#"<details class="improvement-preview"><summary>{}</summary><div class="markdown">{}{}</div></details>"#,
+                if title.is_empty() {
+                    "Show the comment it would post"
+                } else {
+                    "Show the issue it would open"
+                },
+                if title.is_empty() {
+                    String::new()
+                } else {
+                    format!("<h3>{}</h3>", e(title))
+                },
+                markdown::render(&preview_markdown(markdown_body))
+            )
+            .unwrap();
+        }
+        write!(body, "</div>{}</div>", state_pill(&row.view.row)).unwrap();
+    }
+    if !improvements.rows.is_empty() {
+        body.push_str("</div>");
+    }
+    body.push_str("</section>");
+    body
+}
+
+/// The fix task's origin: the issue it fixes and the assessment that found it.
+pub(in super::super) fn origin_row(origin: &FixOrigin) -> String {
+    let number = origin.row.issue_number.unwrap_or_default();
+    let issue = match &origin.issue_link {
+        Some(link) => format!(
+            r#"<a class="text-link forge-link" href="{}" target="_blank" rel="noopener noreferrer">{}<span>Fixes {} #{number}</span>{}</a>"#,
+            e(link),
+            icon("forge-issue"),
+            e(&origin.row.remote),
+            icon("external")
+        ),
+        None => format!("<span>Fixes {} #{number}</span>", e(&origin.row.remote)),
+    };
+    let found = origin.assessment_number.map_or_else(String::new, |task| {
+        format!(
+            r##"<a class="text-link" href="/tasks/{task}#finding-{}">Found in Task #{task}</a>"##,
+            e(&origin.row.finding_id)
+        )
+    });
+    format!(r#"<div class="source-row fix-origin">{issue}{found}</div>"#)
+}
 
 /// The issue an event names, as `#N`, when it names one.
 fn issue_ref(event: &Event) -> String {

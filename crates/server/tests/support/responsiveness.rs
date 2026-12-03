@@ -123,6 +123,22 @@ impl ForgeAdapter for GatedForge {
     fn writes_allowed(&self) -> bool {
         self.inner.writes_allowed()
     }
+    fn list_reviews(
+        &self,
+        remote: &str,
+        number: u64,
+    ) -> artidezi_forge::Result<Vec<artidezi_forge::MergeRequestReview>> {
+        self.inner.list_reviews(remote, number)
+    }
+    fn create_comment_review(
+        &self,
+        remote: &str,
+        number: u64,
+        head: &CommitSha,
+        body: &str,
+    ) -> artidezi_forge::Result<artidezi_forge::MergeRequestReview> {
+        self.inner.create_comment_review(remote, number, head, body)
+    }
 
     fn clone_url(&self, remote: &str) -> String {
         self.gate.block_once();

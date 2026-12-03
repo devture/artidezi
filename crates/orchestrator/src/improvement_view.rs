@@ -1,0 +1,808 @@
+// SPDX-FileCopyrightText: 2026 Slavi Pantaleev
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where each improvement issue row stands for people: the badge of the Improvements page, the
+//! fix column of a task's Improvements panel and the row's attention items. Derived from stored
+//! state only (the row, the events about it, its fix task and that task's PRs), never from the
+//! forge, so the pages and the attention projection agree.
+
+use std::collections::BTreeMap;
+
+use artidezi_config::Config;
+use artidezi_contract::time::Timestamp;
+use artidezi_store::Db;
+use artidezi_store::model::*;
+
+use crate::Result;
+
+/// The badge of a row on the Improvements page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Badge {
+    /// For its change to land, a free slot or an earlier batch; the reason is shown.
+    Waiting(String),
+    /// A fix task is working on it.
+    FixInProgress,
+    /// A fix PR is open and waits for review.
+    FixReady,
+    /// Something only a person can resolve; why.
+    NeedsAttention(Problem),
+    /// The issue is in a repository ArtiDezi does not change.
+    ReportOnly,
+    /// The issue ended, fixed or not.
+    Closed,
+}
+
+impl Badge {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Waiting(_) => "Waiting",
+            Self::FixInProgress => "Fix in progress",
+            Self::FixReady => "Fix ready for review",
+            Self::NeedsAttention(_) => "Needs attention",
+            Self::ReportOnly => "Report only",
+            Self::Closed => "Closed",
+        }
+    }
+}
+
+/// Why a row needs a person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub reason: String,
+    /// When it began, for attention episodes.
+    pub since: Timestamp,
+    /// The fix task carries the problem as an attention item of its own (`task:<id>`), so the
+    /// row's item leaves it out.
+    pub on_fix_task: bool,
+    /// **Try again** resolves it.
+    pub try_again: bool,
+}
+
+/// Everything stored about one row that its standing depends on.
+pub struct RowFacts<'a> {
+    pub row: &'a ImprovementIssue,
+    /// Events of the assessing task about this row, oldest first.
+    pub events: Vec<&'a Event>,
+    pub fix_task: Option<&'a Task>,
+    /// The current fix task's PRs.
+    pub fix_prs: &'a [PublishedMergeRequest],
+    /// The current fix task's events, oldest first.
+    pub fix_events: &'a [Event],
+    /// Why the issue is no longer the one ArtiDezi opened, from the reporter's last read.
+    pub foreign: Option<&'a str>,
+    /// The source change's reference, such as `#6` or `org/app#6`, for "Waiting for #6 to land".
+    pub source: Option<String>,
+    /// Where the row stands in its project's admission queue.
+    pub queue: QueuePosition,
+}
+
+/// A waiting row's place in its project's admission queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueuePosition {
+    /// Its batch is the oldest waiting one.
+    pub first_batch: bool,
+    /// The rows of its batch.
+    pub batch_rows: u32,
+    pub slots_taken: u32,
+    /// `max_open_fix_prs`, when the project still has improvements.
+    pub slots: Option<u32>,
+}
+
+fn reason(event: &Event) -> Option<String> {
+    event.payload["reason"]
+        .as_str()
+        .map(str::to_owned)
+        .filter(|reason| !reason.trim().is_empty())
+}
+
+fn plural(count: u32, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// A row's open fix PR, if its current fix task has one.
+pub fn open_fix_pr<'a>(facts: &RowFacts<'a>) -> Option<&'a PublishedMergeRequest> {
+    facts
+        .fix_prs
+        .iter()
+        .find(|mr| mr.state == MergeRequestState::Open)
+}
+
+/// Why a row's issue could not be written, from the latest event that stopped it.
+fn write_problem(facts: &RowFacts<'_>) -> Problem {
+    let row = facts.row;
+    let event = facts.events.iter().rev().find(|event| {
+        matches!(
+            event.kind.as_str(),
+            "improvement.write_refused"
+                | "improvement.issue_failed"
+                | "improvement.issue_conflict"
+                | "improvement.comment_conflict"
+        )
+    });
+    let what = match row.state {
+        ImprovementIssueState::Refused => "Current configuration no longer allows the write",
+        ImprovementIssueState::Conflict => {
+            "The finding's marker is on an issue that does not match"
+        }
+        _ => "The forge refused the write",
+    };
+    Problem {
+        reason: match event.and_then(|event| reason(event)) {
+            Some(reason) => format!("{what}: {reason}"),
+            None => what.to_owned(),
+        },
+        since: event.map_or(row.updated_at, |event| event.at),
+        on_fix_task: false,
+        try_again: false,
+    }
+}
+
+/// The problem of an open fix row, if it has one.
+fn open_fix_problem(facts: &RowFacts<'_>) -> Option<Problem> {
+    let row = facts.row;
+    let problem = |reason: String, since: Timestamp, on_fix_task: bool, try_again: bool| Problem {
+        reason,
+        since,
+        on_fix_task,
+        try_again,
+    };
+    if let Some(task) = facts.fix_task {
+        if task.state == TaskState::NeedsHuman {
+            return Some(problem(
+                format!("Fix task #{} needs a person", task.number),
+                task.updated_at,
+                true,
+                false,
+            ));
+        }
+        // A fix PR that someone else changed, or that keeps conflicting, waits for a person
+        // until a new attempt of the task revises it.
+        let revised = facts
+            .fix_events
+            .iter()
+            .rev()
+            .find(|event| event.kind == "attempt.created")
+            .map_or(0, |event| event.id);
+        if let Some(mr) = open_fix_pr(facts)
+            && let Some(event) = facts.fix_events.iter().rev().find(|event| {
+                event.kind == "fix.needs_attention"
+                    && event.id > revised
+                    && event.payload["number"] == mr.number
+            })
+        {
+            return Some(problem(
+                format!(
+                    "Fix PR #{} waits for a person: {}",
+                    mr.number,
+                    reason(event).unwrap_or_else(|| "it cannot be revised".into())
+                ),
+                event.at,
+                true,
+                false,
+            ));
+        }
+    }
+    // The latest of the events that start or settle a fix decides whether a failed issue close
+    // or a declined fix still stands.
+    let latest = facts.events.iter().rev().find(|event| {
+        matches!(
+            event.kind.as_str(),
+            "fix.declined"
+                | "fix.issue_close_failed"
+                | "fix.issue_close_refused"
+                | "improvement.write_refused"
+                | "fix.retry_requested"
+                | "fix.admitted"
+                | "fix.merged"
+                | "fix.no_longer_applies"
+        )
+    });
+    if row.declined {
+        let event = latest.filter(|event| event.kind == "fix.declined");
+        return Some(problem(
+            match event.and_then(|event| event.payload["number"].as_u64()) {
+                Some(number) => format!("Fix PR #{number} was closed without merging"),
+                None => "The fix PR was closed without merging".into(),
+            },
+            event.map_or(row.updated_at, |event| event.at),
+            false,
+            true,
+        ));
+    }
+    if row.close_comment.is_none()
+        && let Some(event) = latest.filter(|event| {
+            matches!(
+                event.kind.as_str(),
+                "fix.issue_close_failed" | "fix.issue_close_refused" | "improvement.write_refused"
+            )
+        })
+    {
+        let detail = reason(event).unwrap_or_else(|| "the forge refused it".into());
+        return Some(problem(
+            format!("ArtiDezi could not close the issue: {detail}"),
+            event.at,
+            false,
+            false,
+        ));
+    }
+    if let Some(reason) = facts.foreign.filter(|_| row.fix_task_id.is_none()) {
+        return Some(problem(
+            format!("The issue is no longer the one ArtiDezi opened: {reason}"),
+            row.updated_at,
+            false,
+            false,
+        ));
+    }
+    if let Some(task) = facts.fix_task
+        && task.state == TaskState::Closed
+        && open_fix_pr(facts).is_none()
+        && !row.fixed
+        && row.close_comment.is_none()
+    {
+        return Some(problem(
+            format!("Fix task #{} was closed without a fix", task.number),
+            task.updated_at,
+            false,
+            true,
+        ));
+    }
+    None
+}
+
+/// The badge of a row whose issue ArtiDezi opened, or whose write failed.
+pub fn badge(facts: &RowFacts<'_>) -> Badge {
+    let row = facts.row;
+    match row.state {
+        state if state.issue_ended() => {
+            // A fix PR someone else changed is left open for a person.
+            if let Some(mr) = open_fix_pr(facts)
+                && let Some(event) = facts.events.iter().rev().find(|event| {
+                    event.kind == "improvement.fix_left_open"
+                        && event.payload["number"] == mr.number
+                })
+            {
+                return Badge::NeedsAttention(Problem {
+                    reason: format!(
+                        "Fix PR #{} was left open: {}",
+                        mr.number,
+                        reason(event).unwrap_or_else(|| "someone else changed it".into())
+                    ),
+                    since: event.at,
+                    on_fix_task: false,
+                    try_again: false,
+                });
+            }
+            Badge::Closed
+        }
+        ImprovementIssueState::Refused
+        | ImprovementIssueState::Failed
+        | ImprovementIssueState::Conflict => Badge::NeedsAttention(write_problem(facts)),
+        ImprovementIssueState::Open if row.kind == ImprovementIssueKind::ReportOnly => {
+            Badge::ReportOnly
+        }
+        ImprovementIssueState::Open => {
+            if let Some(problem) = open_fix_problem(facts) {
+                return Badge::NeedsAttention(problem);
+            }
+            if let Some(task) = facts.fix_task {
+                if open_fix_pr(facts).is_some() && task.state != TaskState::Working {
+                    return Badge::FixReady;
+                }
+                if !task.state.is_terminal() {
+                    return Badge::FixInProgress;
+                }
+            }
+            Badge::Waiting(waiting_reason(facts))
+        }
+        // Not reported on the forge (yet): the task page shows these with their state.
+        _ => Badge::Waiting(waiting_reason(facts)),
+    }
+}
+
+/// Why an open fix row waits.
+pub fn waiting_reason(facts: &RowFacts<'_>) -> String {
+    let row = facts.row;
+    if row.close_comment.is_some() || row.fixed {
+        return if row.fixed {
+            "Fix merged; closing the issue".into()
+        } else {
+            "No longer applies; closing the issue".into()
+        };
+    }
+    if row.state == ImprovementIssueState::Pending {
+        return "Waiting for the verdict's delivery".into();
+    }
+    if row.gate.is_none() {
+        return match &facts.source {
+            Some(source) => format!("Waiting for {source} to land"),
+            None => "Waiting for the change to land".into(),
+        };
+    }
+    let queue = facts.queue;
+    if !queue.first_batch {
+        return "Waiting for an earlier batch".into();
+    }
+    match queue.slots {
+        Some(slots) if queue.slots_taken > 0 && queue.slots_taken + queue.batch_rows > slots => {
+            plural(queue.slots_taken, "fix PR open", "fix PRs open")
+        }
+        Some(_) => "Starting soon".into(),
+        None => "Waiting: the project no longer fixes improvements".into(),
+    }
+}
+
+/// The state of a row as the assessing task's Improvements panel names it.
+pub fn state_label(row: &ImprovementIssue) -> &'static str {
+    match row.state {
+        ImprovementIssueState::Pending => "Waiting",
+        ImprovementIssueState::WouldOpen => "Would open",
+        ImprovementIssueState::Open => "Opened",
+        ImprovementIssueState::Covered => "Already covered",
+        ImprovementIssueState::DuplicateTitle => "Skipped as duplicate",
+        ImprovementIssueState::Superseded => "Dropped as superseded",
+        ImprovementIssueState::Refused => "Refused",
+        ImprovementIssueState::Failed => "Failed",
+        ImprovementIssueState::Conflict => "Conflict",
+        ImprovementIssueState::Closed if row.fixed => "Fixed",
+        ImprovementIssueState::Closed => "Closed",
+        ImprovementIssueState::Unlabelled => "Label removed",
+        ImprovementIssueState::Gone => "Deleted",
+    }
+}
+
+/// How a page refers to the assessed change from a row's repository.
+fn source_reference(task: &Task, row: &ImprovementIssue) -> Option<String> {
+    let policy: serde_json::Value = serde_json::from_str(&task.policy_snapshot).ok()?;
+    let source = policy.get("source_pull_request")?;
+    let number = source.get("number")?.as_u64()?;
+    let repository = source.get("repository_id")?.as_str()?;
+    let remote = policy
+        .get("repositories")?
+        .get(repository)?
+        .get("remote")?
+        .as_str()?;
+    Some(if remote.eq_ignore_ascii_case(&row.remote) {
+        format!("#{number}")
+    } else {
+        format!("{remote}#{number}")
+    })
+}
+
+/// A row with what its standing was derived from.
+#[derive(Clone, Debug)]
+pub struct RowView {
+    pub row: ImprovementIssue,
+    pub badge: Badge,
+    /// The assessing task's number.
+    pub task_number: Option<i64>,
+    pub fix_task: Option<Task>,
+    /// The current fix task's PRs.
+    pub fix_prs: Vec<PublishedMergeRequest>,
+}
+
+impl RowView {
+    pub fn open_fix_pr(&self) -> Option<&PublishedMergeRequest> {
+        self.fix_prs
+            .iter()
+            .find(|mr| mr.state == MergeRequestState::Open)
+    }
+}
+
+/// Loads the facts of rows from the database, reading each task's events and each project's
+/// queue once.
+pub struct Standings<'a> {
+    db: &'a Db,
+    config: &'a Config,
+    tasks: BTreeMap<String, Option<Task>>,
+    events: BTreeMap<String, Vec<Event>>,
+    prs: BTreeMap<String, Vec<PublishedMergeRequest>>,
+    queues: BTreeMap<String, (Vec<ImprovementIssue>, u32)>,
+}
+
+impl<'a> Standings<'a> {
+    pub fn new(db: &'a Db, config: &'a Config) -> Self {
+        Self {
+            db,
+            config,
+            tasks: BTreeMap::new(),
+            events: BTreeMap::new(),
+            prs: BTreeMap::new(),
+            queues: BTreeMap::new(),
+        }
+    }
+
+    /// Tasks already loaded, so that they are not read again.
+    pub fn with_tasks(mut self, tasks: impl IntoIterator<Item = Task>) -> Self {
+        for task in tasks {
+            self.tasks.insert(task.id.clone(), Some(task));
+        }
+        self
+    }
+
+    fn task(&mut self, id: &str) -> Result<Option<Task>> {
+        if !self.tasks.contains_key(id) {
+            let task = match self.db.get_task(id) {
+                Ok(task) => Some(task),
+                Err(artidezi_store::StoreError::NotFound { .. }) => None,
+                Err(error) => return Err(error.into()),
+            };
+            self.tasks.insert(id.to_owned(), task);
+        }
+        Ok(self.tasks[id].clone())
+    }
+
+    fn load_events(&mut self, task_id: &str) -> Result<()> {
+        if !self.events.contains_key(task_id) {
+            let events = self.db.list_events(task_id)?;
+            self.events.insert(task_id.to_owned(), events);
+        }
+        Ok(())
+    }
+
+    fn load_prs(&mut self, task_id: &str) -> Result<()> {
+        if !self.prs.contains_key(task_id) {
+            let prs = self.db.list_merge_requests(task_id)?;
+            self.prs.insert(task_id.to_owned(), prs);
+        }
+        Ok(())
+    }
+
+    fn queue(&mut self, project: &str) -> Result<&(Vec<ImprovementIssue>, u32)> {
+        if !self.queues.contains_key(project) {
+            let waiting = self.db.waiting_fix_rows(project)?;
+            let taken = self.db.fix_slots_taken(project)?;
+            self.queues.insert(project.to_owned(), (waiting, taken));
+        }
+        Ok(&self.queues[project])
+    }
+
+    fn position(&mut self, row: &ImprovementIssue) -> Result<QueuePosition> {
+        let slots = self
+            .config
+            .projects
+            .get(&row.project)
+            .and_then(|project| project.improvements.as_ref())
+            .map(|improvements| improvements.max_open_fix_prs);
+        let (waiting, taken) = self.queue(&row.project)?;
+        let batch = |other: &ImprovementIssue| (other.fix_queued_at, other.task_id.clone());
+        let first = waiting.first().map(batch);
+        let mine = waiting
+            .iter()
+            .find(|other| other.finding_id == row.finding_id);
+        Ok(QueuePosition {
+            first_batch: mine.is_some_and(|mine| Some(batch(mine)) == first),
+            batch_rows: mine.map_or(0, |mine| {
+                waiting
+                    .iter()
+                    .filter(|other| batch(other) == batch(mine))
+                    .count() as u32
+            }),
+            slots_taken: *taken,
+            slots,
+        })
+    }
+
+    /// The standing of one row.
+    pub fn view(&mut self, row: &ImprovementIssue) -> Result<RowView> {
+        let assessment = self.task(&row.task_id)?;
+        let fix_task = match &row.fix_task_id {
+            Some(id) => self.task(id)?,
+            None => None,
+        };
+        self.load_events(&row.task_id)?;
+        if let Some(task) = &fix_task {
+            self.load_events(&task.id)?;
+            self.load_prs(&task.id)?;
+        }
+        let foreign = if row.kind == ImprovementIssueKind::Fix
+            && row.state == ImprovementIssueState::Open
+            && row.fix_task_id.is_none()
+        {
+            self.db
+                .fix_context(&row.finding_id)?
+                .and_then(|(context, _)| context.foreign)
+        } else {
+            None
+        };
+        let queue = if row.gate.is_some() && row.fix_task_id.is_none() {
+            self.position(row)?
+        } else {
+            QueuePosition::default()
+        };
+        let empty = Vec::new();
+        let fix_prs = fix_task.as_ref().map_or(&empty, |task| &self.prs[&task.id]);
+        let fix_events = fix_task
+            .as_ref()
+            .map_or(&[][..], |task| &self.events[&task.id][..]);
+        let facts = RowFacts {
+            row,
+            events: self.events[&row.task_id]
+                .iter()
+                .filter(|event| event.payload["finding_id"] == row.finding_id.as_str())
+                .collect(),
+            fix_task: fix_task.as_ref(),
+            fix_prs,
+            fix_events,
+            foreign: foreign.as_deref(),
+            source: assessment
+                .as_ref()
+                .and_then(|task| source_reference(task, row)),
+            queue,
+        };
+        let badge = badge(&facts);
+        Ok(RowView {
+            row: row.clone(),
+            badge,
+            task_number: assessment.as_ref().map(|task| task.number),
+            fix_prs: fix_prs.clone(),
+            fix_task,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artidezi_contract::time::SignedDuration;
+
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::parse_rfc3339("2026-01-01T00:00:00Z").unwrap()
+            + SignedDuration::from_secs(seconds)
+    }
+
+    fn row() -> ImprovementIssue {
+        ImprovementIssue {
+            finding_id: "att:0".into(),
+            task_id: "assessment".into(),
+            attempt_id: "att".into(),
+            entry_index: 0,
+            project: "app".into(),
+            repository_id: "app".into(),
+            forge: "forge".into(),
+            forge_api_base_url: None,
+            forge_bot_login: Some("artidezi".into()),
+            remote: "org/app".into(),
+            kind: ImprovementIssueKind::Fix,
+            entry: ImprovementEntry::New,
+            covered_issue: None,
+            title: Some("Drop a setting".into()),
+            state: ImprovementIssueState::Open,
+            issue_number: Some(12),
+            issue_url: None,
+            retry_count: 0,
+            next_attempt_at: None,
+            declined: false,
+            fix_task_id: None,
+            created_at: at(0),
+            updated_at: at(10),
+            gate: None,
+            fix_queued_at: None,
+            fixed: false,
+            close_comment: None,
+            observed_at: None,
+            observation: None,
+        }
+    }
+
+    fn event(id: i64, kind: &str, payload: serde_json::Value) -> Event {
+        Event {
+            id,
+            at: at(100 + id),
+            task_id: Some("assessment".into()),
+            attempt_id: None,
+            actor: "orchestrator".into(),
+            kind: kind.into(),
+            payload,
+        }
+    }
+
+    fn fix_task(state: TaskState) -> Task {
+        Task {
+            id: "fix".into(),
+            number: 40,
+            project: "app".into(),
+            kind: TaskKind::Improvement,
+            created_at: at(50),
+            updated_at: at(60),
+            created_by: "orchestrator".into(),
+            instructions: "Fix #12".into(),
+            delivery_mode: artidezi_config::model::DeliveryMode::MergeRequest,
+            agent_profile: "default".into(),
+            policy_snapshot: "{}".into(),
+            policy_digest: String::new(),
+            state,
+            repositories: vec![],
+        }
+    }
+
+    fn pr(state: MergeRequestState) -> PublishedMergeRequest {
+        PublishedMergeRequest {
+            task_id: "fix".into(),
+            repository_id: "app".into(),
+            forge: "forge".into(),
+            number: 45,
+            url: "https://forge.example/org/app/pulls/45".into(),
+            source_branch: "artidezi/fix".into(),
+            head_commit: "a".repeat(40),
+            state,
+            updated_at: at(70),
+        }
+    }
+
+    fn facts<'a>(
+        row: &'a ImprovementIssue,
+        events: &'a [Event],
+        fix: Option<&'a Task>,
+        prs: &'a [PublishedMergeRequest],
+        fix_events: &'a [Event],
+    ) -> RowFacts<'a> {
+        RowFacts {
+            row,
+            events: events.iter().collect(),
+            fix_task: fix,
+            fix_prs: prs,
+            fix_events,
+            foreign: None,
+            source: Some("#6".into()),
+            queue: QueuePosition::default(),
+        }
+    }
+
+    fn label(badge: &Badge) -> String {
+        match badge {
+            Badge::Waiting(reason) => format!("Waiting: {reason}"),
+            Badge::NeedsAttention(problem) => format!("Needs attention: {}", problem.reason),
+            other => other.label().into(),
+        }
+    }
+
+    #[test]
+    fn waiting_rows_say_what_they_wait_for() {
+        let mut row = row();
+        assert_eq!(
+            label(&badge(&facts(&row, &[], None, &[], &[]))),
+            "Waiting: Waiting for #6 to land"
+        );
+        row.gate = Some(FixGate::Landed);
+        let mut queued = facts(&row, &[], None, &[], &[]);
+        queued.queue = QueuePosition {
+            first_batch: false,
+            batch_rows: 1,
+            slots_taken: 0,
+            slots: Some(3),
+        };
+        assert_eq!(
+            label(&badge(&queued)),
+            "Waiting: Waiting for an earlier batch"
+        );
+        queued.queue.first_batch = true;
+        queued.queue.slots_taken = 3;
+        assert_eq!(label(&badge(&queued)), "Waiting: 3 fix PRs open");
+        queued.queue.slots_taken = 0;
+        assert_eq!(label(&badge(&queued)), "Waiting: Starting soon");
+        row.fixed = true;
+        assert_eq!(
+            label(&badge(&facts(&row, &[], None, &[], &[]))),
+            "Waiting: Fix merged; closing the issue"
+        );
+    }
+
+    #[test]
+    fn fix_tasks_and_their_prs_decide_progress_and_review() {
+        let mut row = row();
+        row.gate = Some(FixGate::Landed);
+        row.fix_task_id = Some("fix".into());
+        let working = fix_task(TaskState::Working);
+        assert_eq!(
+            badge(&facts(&row, &[], Some(&working), &[], &[])),
+            Badge::FixInProgress
+        );
+        let review = fix_task(TaskState::AwaitingReview);
+        let open = [pr(MergeRequestState::Open)];
+        assert_eq!(
+            badge(&facts(&row, &[], Some(&review), &open, &[])),
+            Badge::FixReady
+        );
+        // A PR someone else pushed to waits for a person until a revision.
+        let pushed = [event(
+            5,
+            "fix.needs_attention",
+            serde_json::json!({"number": 45, "reason": "someone else pushed to the fix PR's branch"}),
+        )];
+        assert_eq!(
+            label(&badge(&facts(&row, &[], Some(&review), &open, &pushed))),
+            "Needs attention: Fix PR #45 waits for a person: someone else pushed to the fix PR's branch"
+        );
+        let revised = [
+            pushed[0].clone(),
+            event(6, "attempt.created", serde_json::json!({})),
+        ];
+        assert_eq!(
+            badge(&facts(&row, &[], Some(&review), &open, &revised)),
+            Badge::FixReady
+        );
+        let human = fix_task(TaskState::NeedsHuman);
+        let Badge::NeedsAttention(problem) = badge(&facts(&row, &[], Some(&human), &[], &[]))
+        else {
+            panic!("a fix task needing a person needs attention");
+        };
+        assert!(problem.on_fix_task && !problem.try_again);
+        let closed = fix_task(TaskState::Closed);
+        let Badge::NeedsAttention(problem) = badge(&facts(&row, &[], Some(&closed), &[], &[]))
+        else {
+            panic!("a fix task closed without a fix needs attention");
+        };
+        assert_eq!(problem.reason, "Fix task #40 was closed without a fix");
+        assert!(problem.try_again && !problem.on_fix_task);
+    }
+
+    #[test]
+    fn declined_fixes_and_failed_closes_stand_until_resolved() {
+        let mut row = row();
+        row.fix_task_id = Some("fix".into());
+        row.declined = true;
+        let done = fix_task(TaskState::Done);
+        let closed = [pr(MergeRequestState::Closed)];
+        let declined = [event(1, "fix.declined", serde_json::json!({"number": 45}))];
+        let Badge::NeedsAttention(problem) =
+            badge(&facts(&row, &declined, Some(&done), &closed, &[]))
+        else {
+            panic!("a declined fix needs attention");
+        };
+        assert_eq!(problem.reason, "Fix PR #45 was closed without merging");
+        assert!(problem.try_again);
+
+        row.declined = false;
+        row.fixed = true;
+        let failed = [
+            event(1, "fix.merged", serde_json::json!({})),
+            event(
+                2,
+                "fix.issue_close_failed",
+                serde_json::json!({"reason": "closing the issue failed: 403"}),
+            ),
+        ];
+        assert_eq!(
+            label(&badge(&facts(&row, &failed, Some(&done), &[], &[]))),
+            "Needs attention: ArtiDezi could not close the issue: closing the issue failed: 403"
+        );
+        // Ended issues are closed, whatever happened before.
+        row.state = ImprovementIssueState::Closed;
+        assert_eq!(
+            badge(&facts(&row, &failed, Some(&done), &[], &[])),
+            Badge::Closed
+        );
+        // Unless a fix PR someone else changed was left open.
+        let open = [pr(MergeRequestState::Open)];
+        let left = [event(
+            3,
+            "improvement.fix_left_open",
+            serde_json::json!({"number": 45, "reason": "the PR's head changed"}),
+        )];
+        assert_eq!(
+            label(&badge(&facts(&row, &left, Some(&done), &open, &[]))),
+            "Needs attention: Fix PR #45 was left open: the PR's head changed"
+        );
+    }
+
+    #[test]
+    fn report_only_and_unwritten_rows() {
+        let mut row = row();
+        row.kind = ImprovementIssueKind::ReportOnly;
+        assert_eq!(badge(&facts(&row, &[], None, &[], &[])), Badge::ReportOnly);
+        row.state = ImprovementIssueState::Refused;
+        let refused = [event(
+            1,
+            "improvement.write_refused",
+            serde_json::json!({"reason": "no publish handler"}),
+        )];
+        assert_eq!(
+            label(&badge(&facts(&row, &refused, None, &[], &[]))),
+            "Needs attention: Current configuration no longer allows the write: no publish handler"
+        );
+        assert_eq!(state_label(&row), "Refused");
+        row.state = ImprovementIssueState::WouldOpen;
+        assert_eq!(state_label(&row), "Would open");
+    }
+}

@@ -1017,6 +1017,10 @@ struct Detail {
     attempts: Vec<AttemptView>,
     merge_requests: Vec<PublishedMergeRequest>,
     events: Vec<Event>,
+    /// An assessment's improvement findings, or why it has none.
+    improvements: Option<render::TaskImprovements>,
+    /// The issue a fix task fixes.
+    fix_origin: Option<render::FixOrigin>,
 }
 
 async fn task_detail(
@@ -1139,6 +1143,13 @@ async fn load_detail(
                     .map(|(_, hold)| hold)
             }
         };
+        let events = o.db.list_events(&id)?;
+        let numbers: Vec<(String, u32)> = attempts
+            .iter()
+            .map(|view| (view.attempt.id.clone(), view.attempt.number))
+            .collect();
+        let improvements = render::task_improvements(o, &task, &numbers, &events)?;
+        let fix_origin = render::fix_origin(o, &task)?;
         Ok(Detail {
             can_write,
             hold,
@@ -1148,7 +1159,9 @@ async fn load_detail(
             task,
             attempts,
             merge_requests: o.db.list_merge_requests(&id)?,
-            events: o.db.list_events(&id)?,
+            events,
+            improvements,
+            fix_origin,
         })
     })
     .await?)

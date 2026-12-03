@@ -183,6 +183,10 @@ impl Db {
             .settle_improvement_findings(attempt_id, settlement, now)
     }
 
+    pub fn task_improvement_findings(&self, task_id: &str) -> Result<Vec<ImprovementFindings>> {
+        self.connection().task_improvement_findings(task_id)
+    }
+
     pub fn list_improvement_issues(&self, task_id: &str) -> Result<Vec<ImprovementIssue>> {
         self.connection().list_improvement_issues(task_id)
     }

@@ -773,6 +773,17 @@ impl ConnectionDb {
         Ok(stmt.query_row([finding_id], issue_from_row).optional()?)
     }
 
+    /// The findings documents of a task's attempts, by attempt.
+    pub fn task_improvement_findings(&self, task_id: &str) -> Result<Vec<ImprovementFindings>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {FINDINGS_COLUMNS} FROM improvement_findings WHERE task_id = ?1
+             ORDER BY updated_at, attempt_id"
+        ))?;
+        Ok(stmt
+            .query_map([task_id], findings_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn list_improvement_issues(&self, task_id: &str) -> Result<Vec<ImprovementIssue>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {ISSUE_COLUMNS} FROM improvement_issues WHERE task_id = ?1

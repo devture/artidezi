@@ -16,8 +16,10 @@ settled-delivery gate ([`improvement_fixes.rs`](../../crates/orchestrator/src/im
 admission of fix tasks in batches, their input and prompt (template version 18) and the
 publication of fix PRs ([`fix_tasks.rs`](../../crates/orchestrator/src/fix_tasks.rs)), their
 outcomes, closing issues after a fix, reconciliation of issue state with the retirement of fixes
-whose issue ended, **Try again** as an admin API operation, and conflict revisions. Not yet:
-attention items and the UI.
+whose issue ended, **Try again** as an admin API operation, conflict revisions, and the task
+page's Improvements panel with the links between fix tasks and their assessments
+([`improvement_view.rs`](../../crates/orchestrator/src/improvement_view.rs) derives each row's
+standing from stored state). Not yet: the Improvements page and attention items.
 
 ## Goal
 

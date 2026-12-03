@@ -221,6 +221,26 @@ select { min-height: 46px; }
 .proposal strong { font-size: 1rem; overflow-wrap: anywhere; }
 .proposal:hover strong { color: var(--accent); text-decoration: underline; }
 .proposal p { font-size: 1rem; color: var(--muted); margin: 4px 0 0; overflow-wrap: anywhere; }
+/* An assessment's improvement findings: one row per finding, its state at the end. */
+.improvement-notice { margin: 0 0 12px; color: var(--muted); overflow-wrap: anywhere; }
+.improvement-row { display: flex; align-items: flex-start; gap: 12px 16px; padding: 14px 0; border-top: 1px solid var(--line); }
+.card-header + .improvement-list > .improvement-row:first-child { border-top: 0; padding-top: 0; }
+.improvement-main { min-width: 0; flex: 1; }
+.improvement-main > h3 { font-size: 1rem; font-weight: 600; margin: 0 0 4px; line-height: 1.55; overflow-wrap: anywhere; }
+.improvement-main > h3 .forge-link { vertical-align: top; }
+.improvement-row > .status { flex-shrink: 0; }
+.improvement-problem { color: #934922; }
+.improvement-preview { margin-top: 10px; }
+.improvement-preview > summary { cursor: pointer; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; min-height: 44px; display: flex; align-items: center; }
+.improvement-preview > .markdown { margin-top: 8px; padding: 14px 16px; border: 1px solid var(--line); border-left: 3px solid #a6bbc9; border-radius: 8px; background: #f8fafb; overflow-wrap: anywhere; }
+.improvement-preview > .markdown h3 { margin-top: 0; font-size: 1.125rem; }
+.status.report_only { background: #eaf1f7; color: #47657c; }
+.task-origin.compact.improvement { background: #e7f2ee; color: #2c6a54; }
+.task-origin.improvement { color: #2c6a54; background: #e7f2ee; }
+a.task-origin.improvement:hover { background: #d6eadf; }
+@media (max-width: 720px) {
+  .improvement-row { flex-direction: column; gap: 8px; }
+}
 .attempt-heading { margin-bottom: 8px; display: flex; align-items: center; gap: 10px; list-style: none; }
 .attempt-number { font-size: 1rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .attempt-heading h2 { margin: 0; }
