@@ -213,7 +213,10 @@ outside the serialized controller operation: while it waits for a slow issue for
 results are still ingested and verdicts delivered. It reaches the database through the state
 handle with short transactions, and the forges through their improvement lanes (below) without
 the controller's lock. Passes never overlap: one runs at a time and the next starts after it.
-Pausing automatic work pauses reporting too.
+Pausing automatic work pauses reporting too: a pass checks for a pause before each of its forge
+requests and before recording a write's plan, also in the middle of a row, so no write follows a
+pause even after a slow listing. A pass stopped by a pause ends like one cut short by its deadline
+(below): the row stays as it was, without counting as a retry.
 Before acting on a row, the step reads it again and changes it only from the state it was read in,
 so a change made meanwhile by maintenance, such as its task retiring, wins. Later steps that send
 forge requests for these rows (fix scheduling, issue reconciliation) belong to the same job and

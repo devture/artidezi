@@ -23,7 +23,7 @@ use artidezi_forge::MergeRequestState as RemoteState;
 use artidezi_store::model::*;
 
 use crate::fix_tasks::{IssueStanding, standing};
-use crate::improvement_issues::{OUT_OF_TIME, Pass, finding_marker};
+use crate::improvement_issues::{Pass, finding_marker};
 use crate::improvements::standalone_marker;
 use crate::{OrchestratorError, Result};
 
@@ -67,19 +67,19 @@ impl Pass<'_> {
                 .map(|row| row.project),
         );
         for project in projects {
-            if self.deadline.passed() {
-                errors.push(OUT_OF_TIME.into());
+            if self.stopped() {
+                errors.push(self.stop_reason().into());
                 return Ok(());
             }
             if !self.project_due(&project, now) {
                 continue;
             }
             self.settle_delivery_gates(&project, now, errors)?;
-            if !self.deadline.passed() {
+            if !self.stopped() {
                 self.reconcile_issues(&project, now, errors)?;
             }
-            if self.deadline.passed() {
-                errors.push(OUT_OF_TIME.into());
+            if self.stopped() {
+                errors.push(self.stop_reason().into());
                 return Ok(());
             }
             self.checked
@@ -119,7 +119,7 @@ impl Pass<'_> {
     ) -> Result<()> {
         let db = &self.state.db;
         for task_id in db.unsettled_fix_tasks()? {
-            if self.deadline.passed() {
+            if self.stopped() {
                 return Ok(());
             }
             let task = db.get_task(&task_id)?;
@@ -244,8 +244,8 @@ impl Pass<'_> {
     fn close_issues(&self, now: Timestamp, errors: &mut Vec<String>) -> Result<()> {
         let db = &self.state.db;
         for row in db.issue_closes_due(now, CLOSES_PER_PASS)? {
-            if self.deadline.passed() {
-                errors.push(OUT_OF_TIME.into());
+            if self.stopped() {
+                errors.push(self.stop_reason().into());
                 return Ok(());
             }
             // Maintenance may have changed the row since it was listed.
@@ -259,9 +259,9 @@ impl Pass<'_> {
             match self.close_issue(&row) {
                 Ok(()) => {}
                 Err(error @ OrchestratorError::Store(_)) => return Err(error),
-                Err(error) if self.deadline.passed() => {
+                Err(error) if self.stopped() => {
                     errors.push(format!("issue close of {}: {error}", row.finding_id));
-                    errors.push(OUT_OF_TIME.into());
+                    errors.push(self.stop_reason().into());
                     return Ok(());
                 }
                 Err(error) => {
@@ -301,8 +301,7 @@ impl Pass<'_> {
             .map(|improvements| improvements.label.clone())
             .ok_or_else(|| invalid("the project no longer has improvements"))?;
         let bot_login = row.forge_bot_login.clone().unwrap_or_default();
-        let client = self.client(&row.forge)?;
-        let lookup = client.get_issue(&row.remote, number)?;
+        let lookup = self.client(&row.forge)?.get_issue(&row.remote, number)?;
         match standing(row, lookup, &label, &bot_login)? {
             IssueStanding::Current => {}
             // Already closed, also by a close whose response was lost: that is the receipt.
@@ -353,7 +352,8 @@ impl Pass<'_> {
             );
             let mut posted = None;
             if let Some(plan) = plan(COMMENT_PLANNED) {
-                posted = client
+                posted = self
+                    .client(&row.forge)?
                     .list_issue_comments(&row.remote, number, Some(plan.at))?
                     .into_iter()
                     .find(|comment| {
@@ -361,6 +361,7 @@ impl Pass<'_> {
                             && comment.author.login.eq_ignore_ascii_case(&bot_login)
                     });
             } else {
+                self.before_write()?;
                 db.record_event(
                     Some(&row.task_id),
                     Some(&row.attempt_id),
@@ -371,7 +372,9 @@ impl Pass<'_> {
             }
             let comment = match posted {
                 Some(comment) => comment,
-                None => client.comment_on_issue(&row.remote, number, &body)?,
+                None => self
+                    .client(&row.forge)?
+                    .comment_on_issue(&row.remote, number, &body)?,
             };
             db.record_event(
                 Some(&row.task_id),
@@ -382,6 +385,7 @@ impl Pass<'_> {
             )?;
         }
         if plan(CLOSE_PLANNED).is_none() {
+            self.before_write()?;
             db.record_event(
                 Some(&row.task_id),
                 Some(&row.attempt_id),
@@ -390,7 +394,7 @@ impl Pass<'_> {
                 serde_json::json!({"finding_id": row.finding_id, "issue": number}),
             )?;
         }
-        let closed = client.close_issue(&row.remote, number)?;
+        let closed = self.client(&row.forge)?.close_issue(&row.remote, number)?;
         let at = match closed.state {
             artidezi_forge::IssueState::Closed { at } => at,
             artidezi_forge::IssueState::Open => {
@@ -484,7 +488,7 @@ impl Pass<'_> {
             }
         }
         for ((forge, _), rows) in repositories {
-            if self.deadline.passed() {
+            if self.stopped() {
                 return Ok(());
             }
             let remote = rows[0].remote.clone();
@@ -507,7 +511,7 @@ impl Pass<'_> {
                 }
             };
             for row in rows {
-                if self.deadline.passed() {
+                if self.stopped() {
                     return Ok(());
                 }
                 // Maintenance may have changed the row since it was listed. A row with a queued
@@ -542,7 +546,7 @@ impl Pass<'_> {
                         db.observe_improvement_issue(&row.finding_id, Some(&reason), now)?;
                     }
                     Err(error @ OrchestratorError::Store(_)) => return Err(error),
-                    Err(error) if self.deadline.passed() => {
+                    Err(error) if self.stopped() => {
                         errors.push(format!("issue #{number} of {remote}: {error}"));
                         return Ok(());
                     }

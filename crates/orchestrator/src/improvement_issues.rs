@@ -258,10 +258,7 @@ impl ImprovementReporter {
         if self.state.db.discovery_paused()? {
             return Ok(Some(Vec::new()));
         }
-        let pass = Pass {
-            reporter: self,
-            deadline: Deadline::at(std::time::Instant::now() + self.deadline),
-        };
+        let pass = Pass::new(self);
         let result = pass.run(now);
         // Every request used the improvement lanes, which never set the forges' own backoffs.
         for (name, adapter) in &self.forges {
@@ -276,7 +273,8 @@ impl ImprovementReporter {
 }
 
 impl ImprovementReporter {
-    /// Only the refresh of task preparation's cached issue listings, as a pass does it last; see [`Pass::refresh_issue_snapshots`]. `None` when another pass is running.
+    /// Only the refresh of task preparation's cached issue listings, as a pass does it last; see
+    /// [`Pass::refresh_issue_snapshots`]. `None` when another pass is running.
     pub fn refresh_issue_snapshots_at(&self, now: Timestamp) -> Result<Option<Vec<String>>> {
         let Ok(_running) = self.running.try_lock() else {
             return Ok(None);
@@ -284,10 +282,7 @@ impl ImprovementReporter {
         if self.state.db.discovery_paused()? {
             return Ok(Some(Vec::new()));
         }
-        let pass = Pass {
-            reporter: self,
-            deadline: Deadline::at(std::time::Instant::now() + self.deadline),
-        };
+        let pass = Pass::new(self);
         let mut errors = Vec::new();
         pass.refresh_issue_snapshots(now, &mut errors)?;
         Ok(Some(errors))
@@ -298,6 +293,18 @@ impl ImprovementReporter {
 pub(crate) struct Pass<'a> {
     reporter: &'a ImprovementReporter,
     pub(crate) deadline: Deadline,
+    /// Whether the pass saw automatic work paused, which stops it like its deadline.
+    paused: std::cell::Cell<bool>,
+}
+
+impl<'a> Pass<'a> {
+    fn new(reporter: &'a ImprovementReporter) -> Self {
+        Pass {
+            reporter,
+            deadline: Deadline::at(std::time::Instant::now() + reporter.deadline),
+            paused: std::cell::Cell::new(false),
+        }
+    }
 }
 
 impl std::ops::Deref for Pass<'_> {
@@ -311,8 +318,42 @@ impl std::ops::Deref for Pass<'_> {
 /// Why a pass stopped early.
 pub(crate) const OUT_OF_TIME: &str =
     "the reporting pass reached its deadline; the rest waits for the next";
+/// Why a pass stopped when automatic work was paused while it ran.
+pub(crate) const PAUSED: &str =
+    "automatic work was paused; the reporting pass stopped and the rest waits until it resumes";
 
 impl Pass<'_> {
+    /// Whether the pass must stop: its deadline passed or automatic work was paused. A row cut
+    /// short by either stays as it was, without counting as a retry, and continues in a later
+    /// pass.
+    pub(crate) fn stopped(&self) -> bool {
+        if self.deadline.passed() || self.paused.get() {
+            return true;
+        }
+        // A storage failure here surfaces on the next request, which checks the pause again.
+        let paused = self.state.db.discovery_paused().unwrap_or(false);
+        self.paused.set(paused);
+        paused
+    }
+
+    /// Fails when the pass must stop, before a write's plan is recorded: a pause never leaves a
+    /// plan behind whose write did not start.
+    pub(crate) fn before_write(&self) -> Result<()> {
+        if self.stopped() {
+            return Err(invalid(self.stop_reason()));
+        }
+        Ok(())
+    }
+
+    /// Why [`Self::stopped`] stopped the pass.
+    pub(crate) fn stop_reason(&self) -> &'static str {
+        if self.paused.get() {
+            PAUSED
+        } else {
+            OUT_OF_TIME
+        }
+    }
+
     fn run(&self, now: Timestamp) -> Result<Vec<String>> {
         let db = &self.state.db;
         let mut errors = Vec::new();
@@ -323,8 +364,8 @@ impl Pass<'_> {
             if remaining == 0 {
                 break;
             }
-            if self.deadline.passed() {
-                errors.push(OUT_OF_TIME.into());
+            if self.stopped() {
+                errors.push(self.stop_reason().into());
                 break;
             }
             let attempt = db.get_attempt(&attempt_id)?;
@@ -351,8 +392,8 @@ impl Pass<'_> {
                     Ok(None) => {}
                     Err(error @ OrchestratorError::Store(_)) => return Err(error),
                     // Cut short by the pass's deadline, which is no answer: checked again next time.
-                    Err(_) if self.deadline.passed() => {
-                        errors.push(OUT_OF_TIME.into());
+                    Err(_) if self.stopped() => {
+                        errors.push(self.stop_reason().into());
                         break;
                     }
                     // The rows wait for another read on the delivery-retry schedule, then are
@@ -381,8 +422,8 @@ impl Pass<'_> {
             };
             for row in db.reportable_improvement_issues_of(&attempt_id, now, limit)? {
                 // The rest waits for the next pass, oldest first.
-                if self.deadline.passed() {
-                    errors.push(OUT_OF_TIME.into());
+                if self.stopped() {
+                    errors.push(self.stop_reason().into());
                     break 'attempts;
                 }
                 // Maintenance may have changed the row since it was listed.
@@ -398,20 +439,20 @@ impl Pass<'_> {
                 }
                 match self.report_improvement_issue(&task, &verdict, &row, now) {
                     Ok(()) => {}
-                    Err(error) if self.deadline.passed() => {
+                    Err(error) if self.stopped() => {
                         errors.push(format!("improvement {}: {error}", row.finding_id));
-                        errors.push(OUT_OF_TIME.into());
+                        errors.push(self.stop_reason().into());
                         break 'attempts;
                     }
                     Err(error) => errors.push(format!("improvement {}: {error}", row.finding_id)),
                 }
             }
         }
-        if !self.deadline.passed() {
+        if !self.stopped() {
             self.check_fixes(now, &mut errors)?;
         }
         // Last, so that a listing includes the issues this pass opened or closed.
-        if !self.deadline.passed() {
+        if !self.stopped() {
             self.refresh_issue_snapshots(now, &mut errors)?;
         }
         Ok(errors)
@@ -433,9 +474,17 @@ impl Pass<'_> {
         )
     }
 
-    /// The improvement client of a forge, for this pass. It waits for the forge's own backoff and
-    /// for the improvement lane's, which only its requests set (see [`issue_backoff_key`]).
+    /// The improvement client of a forge, for one request of this pass: get one before every
+    /// request, since it refuses once automatic work was paused. It waits for the forge's own
+    /// backoff and for the improvement lane's, which only its requests set (see
+    /// [`issue_backoff_key`]).
     pub(crate) fn client(&self, name: &str) -> Result<Box<dyn ImprovementClient + '_>> {
+        // Pausing automatic work takes effect before the pass's next request, also in the middle
+        // of a row: a write never follows a pause, even after a slow read.
+        if self.paused.get() || self.state.db.discovery_paused()? {
+            self.paused.set(true);
+            return Err(invalid(PAUSED));
+        }
         for key in [name.to_owned(), issue_backoff_key(name)] {
             if let Some(retry_at) = self.state.db.forge_retry_after(&key)?
                 && retry_at > Timestamp::now()
@@ -477,7 +526,7 @@ impl Pass<'_> {
                 Err(error @ OrchestratorError::Store(_)) => return Err(error),
                 // The pass's deadline cut it short, which tells nothing about the forge: the row
                 // stays as it was, and a write that went through is found by its marker.
-                Err(error) if self.deadline.passed() => return Err(error),
+                Err(error) if self.stopped() => return Err(error),
                 Err(error) => self.improvement_write_failed(task, row, &error, now),
             },
         };
@@ -776,6 +825,7 @@ impl Pass<'_> {
             row.kind == ImprovementIssueKind::ReportOnly,
             &row.finding_id,
         );
+        self.before_write()?;
         if plan.is_none() {
             self.state.db.record_event(
                 Some(&task.id),
@@ -861,6 +911,7 @@ impl Pass<'_> {
             found,
             &row.finding_id,
         );
+        self.before_write()?;
         if plan.is_none() {
             self.state.db.record_event(
                 Some(&task.id),

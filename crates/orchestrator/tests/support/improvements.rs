@@ -1317,6 +1317,73 @@ fn a_reporting_pass_ends_by_its_deadline_and_the_next_one_goes_on() {
 }
 
 #[test]
+fn pausing_automatic_work_stops_a_running_pass_before_its_next_request() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = assess(&mut w);
+    let script = agent(&w, "approve_untouched", Some(FINDINGS));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    w.orchestrator.tick().unwrap();
+    // The first row's duplicate-title listing reads six slow pages.
+    crowd_the_issue_listing(&w, 5);
+    w.forge
+        .delay_issue_requests(std::time::Duration::from_millis(100));
+    let requests = w.forge.issue_requests();
+    let reporter = w.orchestrator.improvement_reporter();
+    let pass = std::thread::spawn(move || reporter.report_at(Timestamp::now()));
+    while w.forge.issue_requests() == requests {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Paused while the listing is read: the pass opens no issue after it.
+    w.orchestrator
+        .db
+        .clone()
+        .set_discovery_paused(true, "test")
+        .unwrap();
+    let errors = pass.join().unwrap().unwrap().unwrap();
+    assert!(
+        errors.iter().any(|error| error.contains("paused")),
+        "{errors:?}"
+    );
+    assert!(issues_titled(&w, "org/role", "Drop the ignored legacy option").is_empty());
+    assert!(events_of(&w, &task, "improvement.issue_planned").is_empty());
+    // The rows are left as they were: a pause is no failed try.
+    assert!(rows(&w, &task).iter().all(|row| {
+        row.state == ImprovementIssueState::Pending
+            && row.retry_count == 0
+            && row.next_attempt_at.is_none()
+    }));
+    assert!(events_of(&w, &task, "improvement.retry_scheduled").is_empty());
+    // Nothing more is requested while paused.
+    let requests = w.forge.issue_requests();
+    assert_eq!(
+        w.orchestrator
+            .report_improvement_issues_at(Timestamp::now())
+            .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(w.forge.issue_requests(), requests);
+
+    // Resuming goes on where the pass stopped.
+    w.forge.delay_issue_requests(std::time::Duration::ZERO);
+    w.orchestrator
+        .db
+        .clone()
+        .set_discovery_paused(false, "test")
+        .unwrap();
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(Timestamp::now())
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        states(&w, &task),
+        vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
+    );
+}
+
+#[test]
 fn rows_waiting_for_their_verdict_never_hold_up_later_findings() {
     let mut w = World::new();
     enable(&mut w, PullRequestMode::Publish);

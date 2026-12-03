@@ -20,7 +20,7 @@ use artidezi_contract::time::{SignedDuration, Timestamp};
 use artidezi_forge::{ForgeError, RetryCause};
 use artidezi_store::model::*;
 
-use crate::improvement_issues::{OUT_OF_TIME, Pass};
+use crate::improvement_issues::Pass;
 use crate::{Orchestrator, OrchestratorError, Result};
 
 /// Documents settled per maintenance pass.
@@ -446,8 +446,8 @@ impl Pass<'_> {
         // The least recently listed first, so a short pass never starves a repository.
         due.sort();
         for (_, (forge, remote, label)) in due {
-            if self.deadline.passed() {
-                errors.push(OUT_OF_TIME.into());
+            if self.stopped() {
+                errors.push(self.stop_reason().into());
                 return Ok(());
             }
             let remote = remotes
@@ -488,9 +488,9 @@ impl Pass<'_> {
                     ..
                 })) => continue,
                 // Cut short by the pass, which tells nothing about the forge: listed next time.
-                Err(error) if self.deadline.passed() => {
+                Err(error) if self.stopped() => {
                     errors.push(format!("issue listing of {remote}: {error}"));
-                    errors.push(OUT_OF_TIME.into());
+                    errors.push(self.stop_reason().into());
                     return Ok(());
                 }
                 Err(error) => {
