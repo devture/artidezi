@@ -195,11 +195,13 @@ This is an operator hint from worker evidence, not an independent proof of the f
 
 For a job that offers improvements, the supervisor offers `improvements.json` after the harness and
 collection, before the ordinary uploads: one `POST /worker/v1/attempts/{id}/improvements` under the
-attempt's lease, without retries, with a 30-second overall timeout. It sends only a regular file of
-at most 256 KiB. Whatever happens is logged and the supervisor continues with the uploads and the
-record as without the feature. The controller stores the document under its hash until the
-attempt's result is accepted; the document is not an artifact of the attempt and the record never
-lists it.
+attempt's lease, without retries, with a 30-second overall timeout. It opens the file once without
+following links or blocking, and sends it only when that is a regular file of at most 256 KiB,
+reading no more than one byte past the limit. Whatever happens is logged and the supervisor
+continues with the uploads and the record as without the feature. The controller stores the
+document under its hash; the first offer is final, so offering the same document again changes
+nothing and another one is refused. The document is not an artifact of the attempt and the record
+never lists it.
 
 ## Controller validation
 

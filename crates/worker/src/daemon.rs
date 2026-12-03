@@ -505,40 +505,16 @@ impl Daemon {
     /// Offers `improvements.json` once. Whatever happens is only logged: findings never block
     /// the attempt's uploads or record.
     fn offer_improvements(&self, attempt_id: &str, path: &std::path::Path) {
-        use artidezi_contract::improvements::IMPROVEMENTS_MAX_BYTES;
-        // Not following links keeps the offer to a file the agent wrote.
-        let bytes = match std::fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let bytes = match read_improvements(path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
                 tracing::info!(attempt_id, "the agent wrote no improvements.json");
                 return;
             }
-            Err(error) => {
-                tracing::warn!(attempt_id, %error, "cannot inspect improvements.json");
+            Err(problem) => {
+                tracing::warn!(attempt_id, "improvements.json not offered: {problem}");
                 return;
             }
-            Ok(metadata) if !metadata.file_type().is_file() => {
-                tracing::warn!(attempt_id, "improvements.json is not a regular file");
-                return;
-            }
-            Ok(metadata) if metadata.len() > IMPROVEMENTS_MAX_BYTES => {
-                tracing::warn!(
-                    attempt_id,
-                    size = metadata.len(),
-                    "improvements.json is above the {IMPROVEMENTS_MAX_BYTES} byte limit"
-                );
-                return;
-            }
-            Ok(_) => match std::fs::read(path) {
-                Ok(bytes) if bytes.len() as u64 <= IMPROVEMENTS_MAX_BYTES => bytes,
-                Ok(_) => {
-                    tracing::warn!(attempt_id, "improvements.json grew above its limit");
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(attempt_id, %error, "cannot read improvements.json");
-                    return;
-                }
-            },
         };
         match self.client.offer_improvements(attempt_id, &bytes) {
             Ok(()) => tracing::info!(attempt_id, size = bytes.len(), "offered improvements.json"),
@@ -713,8 +689,63 @@ fn sweep_system_tmp(system_tmp: &std::path::Path, since: SystemTime) {
     }
 }
 
+/// Reads `improvements.json` without following links or blocking on a FIFO, and never more than
+/// one byte past the limit, so a process still writing it cannot stall or exhaust the worker.
+fn read_improvements(path: &std::path::Path) -> std::result::Result<Option<Vec<u8>>, String> {
+    use artidezi_contract::improvements::IMPROVEMENTS_MAX_BYTES;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot open it: {error}")),
+        Ok(file) => file,
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect it: {error}"))?;
+    if !metadata.file_type().is_file() {
+        return Err("it is not a regular file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(IMPROVEMENTS_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read it: {error}"))?;
+    if bytes.len() as u64 > IMPROVEMENTS_MAX_BYTES {
+        return Err(format!(
+            "it is above the {IMPROVEMENTS_MAX_BYTES} byte limit"
+        ));
+    }
+    Ok(Some(bytes))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn improvements_are_read_only_from_a_bounded_regular_file() {
+        use artidezi_contract::improvements::IMPROVEMENTS_MAX_BYTES;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("improvements.json");
+        assert_eq!(super::read_improvements(&path), Ok(None));
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(super::read_improvements(&path), Ok(Some(b"{}".to_vec())));
+        std::fs::write(&path, vec![b' '; IMPROVEMENTS_MAX_BYTES as usize + 1]).unwrap();
+        assert!(super::read_improvements(&path).is_err());
+        // A link is not followed, even to a valid file.
+        std::fs::remove_file(&path).unwrap();
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(super::read_improvements(&path).is_err());
+        // A FIFO with no writer is refused instead of blocking the attempt.
+        std::fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert!(super::read_improvements(&path).is_err());
+    }
+
     #[test]
     fn usage_details_are_dropped_from_the_uploaded_record_for_older_controllers() {
         let dir = tempfile::tempdir().unwrap();
