@@ -83,7 +83,12 @@ The block is the opt-in for both new kinds of forge write, and grants nothing be
   and Metadata read only; ordinary publication tokens stay unchanged and never reach `read_only`
   repositories. `github-check` verifies `Issues: write` for those repositories.
 - **Fix PRs** use ordinary publication of the project's `read_write` repositories with the
-  `merge_request` delivery mode; fix tasks clear every merge, approval and tag effect.
+  `merge_request` delivery mode; fix tasks clear every merge, approval and tag effect. The cleanup
+  of a fix PR's branch after its merge, or after ArtiDezi closed it, is authorized by the same
+  current-configuration checks as the fix's publication (the project still has improvements with a
+  `publish` assessing handler for the repository and permits `publish_adaptation_merge_requests`,
+  and the repository and forge are the frozen ones), on GitHub too. It does not need the
+  manual-task GitHub effect, which fix tasks clear and which keeps gating manual tasks.
 
 Every issue write, including each retry, repeats these checks immediately before the request: the
 current configuration still grants issue writes for that repository, at least one of the project's

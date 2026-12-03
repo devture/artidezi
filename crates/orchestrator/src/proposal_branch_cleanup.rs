@@ -219,6 +219,17 @@ impl Orchestrator {
         if policy.source_pull_request.is_some() {
             return self.require_source_authority(task, policy);
         }
+        // Fix tasks publish under the improvements opt-in rather than the manual-task GitHub
+        // effect, which their policy clears: their current-configuration checks authorize the
+        // cleanup of their own repository's branch on every forge, without widening what manual
+        // tasks may do.
+        let fix = crate::fix_tasks::fix_of(task)?;
+        if let Some(fix) = &fix {
+            if fix.repository_id != repository_id {
+                return Err(invalid("the fix publishes only to its issue's repository"));
+            }
+            self.require_fix_authority(task)?;
+        }
         let project = self
             .config
             .projects
@@ -249,6 +260,7 @@ impl Orchestrator {
                 .as_ref()
                 .is_some_and(|bot| bot != &forge.bot_login)
             || (repo.forge_provider == artidezi_config::model::ForgeProvider::Github
+                && fix.is_none()
                 && (!policy.effects.allow_manual_github_publication
                     || !project.effects.allow_manual_github_publication))
             || !self.forge(&repo.forge)?.writes_allowed_for(&repo.remote)

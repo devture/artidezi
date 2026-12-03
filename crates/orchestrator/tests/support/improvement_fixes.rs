@@ -992,3 +992,63 @@ fn an_unresolved_fix_publication_keeps_its_slot_until_its_branch_is_read() {
     assert!(rows(&w, &task)[0].fixed);
     assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 0);
 }
+
+/// A fix on a GitHub forge, published and merged; returns the fix task.
+fn merged_github_fix(w: &mut World, keep_improvements: bool) -> Task {
+    let task = landed(w, ONE_FINDING);
+    let forge = rows(w, &task)[0].forge.clone();
+    w.orchestrator
+        .config
+        .forges
+        .get_mut(&forge)
+        .unwrap()
+        .provider = artidezi_config::model::ForgeProvider::Github;
+    pass(&mut w.orchestrator, later(10));
+    let fix = {
+        let script = fix_agent(w, "fix.sh");
+        work_fix(w, &script)
+    };
+    assert_eq!(fix.state, TaskState::AwaitingReview);
+    let mr = w.orchestrator.db.list_merge_requests(&fix.id).unwrap()[0].clone();
+    merge_as_person(w, "org/role", mr.number);
+    if !keep_improvements {
+        w.orchestrator
+            .config
+            .projects
+            .get_mut("roles")
+            .unwrap()
+            .improvements = None;
+    }
+    assert_eq!(
+        w.orchestrator.reconcile_task(&fix.id).unwrap(),
+        TaskState::Done
+    );
+    fix
+}
+
+#[test]
+fn a_merged_github_fix_pr_cleans_up_its_branch_under_the_fix_authority() {
+    let mut w = World::new();
+    let fix = merged_github_fix(&mut w, true);
+    let skipped = events_of(&w, &fix, "merge_request.branch_delete_skipped");
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert_eq!(events_of(&w, &fix, "merge_request.branch_deleted").len(), 1);
+    let repo = git2::Repository::open(w.forge.repo_path("org/role")).unwrap();
+    assert!(
+        repo.find_reference(&format!("refs/heads/artidezi/{}", fix.id))
+            .is_err()
+    );
+}
+
+#[test]
+fn fix_branch_cleanup_needs_the_current_fix_authority() {
+    let mut w = World::new();
+    let fix = merged_github_fix(&mut w, false);
+    let skipped = events_of(&w, &fix, "merge_request.branch_delete_skipped");
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(
+        skipped[0].payload["reason"],
+        "publication authority no longer permits cleanup"
+    );
+    assert!(events_of(&w, &fix, "merge_request.branch_deleted").is_empty());
+}
