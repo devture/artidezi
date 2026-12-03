@@ -150,7 +150,7 @@ fn open_fix_problem(facts: &RowFacts<'_>) -> Option<Problem> {
     if let Some(task) = facts.fix_task {
         if task.state == TaskState::NeedsHuman {
             return Some(problem(
-                format!("Fix task #{} needs a person", task.number),
+                "The fix task needs a person".into(),
                 task.updated_at,
                 true,
                 false,
@@ -241,7 +241,7 @@ fn open_fix_problem(facts: &RowFacts<'_>) -> Option<Problem> {
         && row.close_comment.is_none()
     {
         return Some(problem(
-            format!("Fix task #{} was closed without a fix", task.number),
+            "The fix task was closed without a fix".into(),
             task.updated_at,
             false,
             true,
@@ -852,7 +852,7 @@ mod tests {
         else {
             panic!("a fix task closed without a fix needs attention");
         };
-        assert_eq!(problem.reason, "Fix task #40 was closed without a fix");
+        assert_eq!(problem.reason, "The fix task was closed without a fix");
         assert!(problem.try_again && !problem.on_fix_task);
     }
 
