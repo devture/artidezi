@@ -1346,3 +1346,67 @@ fn issue_listings_are_complete_and_reads_tell_states_apart() {
         );
     }
 }
+
+#[test]
+fn paged_issue_listings_start_over_when_an_earlier_page_changes() {
+    let fixture = fixture();
+    fixture.state.lock().unwrap().issue_write_permission = true;
+    let forge = fixture
+        .forge()
+        .with_issue_writes(["org/app".to_owned()].into_iter().collect())
+        .unwrap();
+    let opened: Vec<u64> = (1..=102)
+        .map(|n| forge.create_issue("org/app", &new_issue(n)).unwrap().number)
+        .collect();
+    let listing_requests = |state: &crate::github::fixture::State| {
+        state
+            .requests
+            .iter()
+            .filter(|r| r.path.starts_with("/repos/org/app/issues?"))
+            .count()
+    };
+    let list = || forge.list_open_issues_with_label("org/app", "artidezi-improvement");
+
+    // The first issue closes before page two is served: page two shifts by one, so a listing
+    // that trusted it would miss the 101st issue.
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .close_before_issue_page
+        .push((2, opened[0]));
+    let before = listing_requests(&fixture.state.lock().unwrap());
+    let listed: Vec<u64> = list().unwrap().iter().map(|i| i.number).collect();
+    assert_eq!(listed, opened[1..]);
+    // Pages 1, 2, page 1 again (changed), then 1, 2 and 1 again (unchanged).
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(listing_requests(&state) - before, 6);
+    drop(state);
+
+    // An unchanged earlier page is answered with 304.
+    let not_modified = fixture.state.lock().unwrap().not_modified;
+    assert_eq!(list().unwrap().len(), opened.len() - 1);
+    assert!(fixture.state.lock().unwrap().not_modified > not_modified);
+
+    // A listing that keeps changing is a temporary error, never an incomplete listing. Enough
+    // issues keep it at two pages throughout.
+    for n in 103..=105 {
+        forge.create_issue("org/app", &new_issue(n)).unwrap();
+    }
+    fixture.state.lock().unwrap().close_before_issue_page =
+        opened[1..4].iter().map(|number| (2, *number)).collect();
+    assert!(matches!(list(), Err(ForgeError::Temporary(_))));
+
+    // A single page needs no second request.
+    let single = self::fixture();
+    single.state.lock().unwrap().issue_write_permission = true;
+    let forge = single
+        .forge()
+        .with_issue_writes(["org/app".to_owned()].into_iter().collect())
+        .unwrap();
+    forge.create_issue("org/app", &new_issue(1)).unwrap();
+    forge
+        .list_open_issues_with_label("org/app", "artidezi-improvement")
+        .unwrap();
+    assert_eq!(listing_requests(&single.state.lock().unwrap()), 1);
+}

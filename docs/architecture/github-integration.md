@@ -94,6 +94,9 @@ may not set without an error; GitHub creates a missing label with the issue. Iss
 observation token. A deleted or transferred issue reads as gone, a refused read as inaccessible.
 GitHub also answers 404 or 410 for existing issues when the repository's issues are disabled or not
 readable, so a missing issue reads as gone only when an issue listing of the repository succeeds.
+Issue and issue-comment listings of more than one page request their earlier pages again, with
+`If-None-Match`, after the last page and start over when one changed, since GitHub pages by offset
+and a closed issue would otherwise hide another; after three changed reads they fail as temporary.
 
 [`source_publish.rs`](../../crates/orchestrator/src/source_publish.rs) verifies frozen and current
 repository identity (provider/API URL/bot/remote/branch), allowed paths, access, handler ownership,

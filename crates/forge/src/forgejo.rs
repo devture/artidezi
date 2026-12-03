@@ -243,6 +243,8 @@ impl IssueCommentRecord {
 const LABEL_COLOR: &str = "#1d76db";
 
 /// Pages of a listing read before refusing it as too large for one observation pass.
+/// How often a paged listing is read again after an earlier page changed during the read.
+const STABLE_LISTING_READS: usize = 3;
 const MAX_OBSERVATION_PAGES: u32 = 40;
 
 fn too_large(path: &str) -> ForgeError {
@@ -400,34 +402,44 @@ impl ForgejoForge {
         serde_json::from_str(&body).map_err(|e| ForgeError::Other(format!("{path}: bad JSON: {e}")))
     }
 
+    /// One page of a listing (50 entries) and the size it reports in `X-Total-Count`.
+    fn get_page<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        page: u32,
+    ) -> Result<(Vec<T>, Option<usize>)> {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let url = format!("{path}{separator}limit=50&page={page}");
+        let mut response = self
+            .agent
+            .get(self.api(&url))
+            .header("Authorization", &self.auth())
+            .call()
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        let total = response
+            .headers()
+            .get("x-total-count")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok());
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(transport_error)?;
+        self.check(status, &body, path)?;
+        let batch: Vec<T> = serde_json::from_str(&body)
+            .map_err(|e| ForgeError::Other(format!("{path}: bad JSON: {e}")))?;
+        Ok((batch, total))
+    }
+
     /// Reads every page of a listing that reports its size in `X-Total-Count`. A size that changes
     /// between pages means the listing moved under the reader, so it is refused as incomplete.
     /// Forgejo and Gitea answer list endpoints without validators, so nothing is conditional.
     fn get_all<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
-        let separator = if path.contains('?') { '&' } else { '?' };
         let mut items = Vec::new();
         let mut expected: Option<usize> = None;
         for page in 1..=MAX_OBSERVATION_PAGES {
-            let url = format!("{path}{separator}limit=50&page={page}");
-            let mut response = self
-                .agent
-                .get(self.api(&url))
-                .header("Authorization", &self.auth())
-                .call()
-                .map_err(transport_error)?;
-            let status = response.status().as_u16();
-            let total = response
-                .headers()
-                .get("x-total-count")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<usize>().ok());
-            let body = response
-                .body_mut()
-                .read_to_string()
-                .map_err(transport_error)?;
-            self.check(status, &body, path)?;
-            let batch: Vec<T> = serde_json::from_str(&body)
-                .map_err(|e| ForgeError::Other(format!("{path}: bad JSON: {e}")))?;
+            let (batch, total) = self.get_page::<T>(path, page)?;
             if expected.is_some_and(|count| Some(count) != total) {
                 return Err(ForgeError::Temporary(format!(
                     "{path}: the listing changed while reading it; retry"
@@ -453,6 +465,32 @@ impl ForgejoForge {
             }
         }
         Err(too_large(path))
+    }
+
+    /// Like `get_all`, but also notices movements that keep the reported size, such as one entry
+    /// leaving an earlier page while another joins a later one: pages are fetched by offset, so
+    /// that would hide an entry. A listing longer than one page requests its earlier pages again
+    /// after the last one and starts over when one of them changed, at most
+    /// `STABLE_LISTING_READS` times, then fails as temporary. A single page costs nothing extra.
+    fn get_all_stable<T: serde::de::DeserializeOwned, K: PartialEq>(
+        &self,
+        path: &str,
+        key: impl Fn(&T) -> K,
+    ) -> Result<Vec<T>> {
+        let keys = |entries: &[T]| entries.iter().map(&key).collect::<Vec<K>>();
+        'read: for _ in 0..STABLE_LISTING_READS {
+            let items: Vec<T> = self.get_all(path)?;
+            for page in 1..items.len().div_ceil(50) {
+                let (again, _) = self.get_page::<T>(path, page as u32)?;
+                if keys(&again) != keys(&items[(page - 1) * 50..page * 50]) {
+                    continue 'read;
+                }
+            }
+            return Ok(items);
+        }
+        Err(ForgeError::Temporary(format!(
+            "{path}: the listing kept changing while it was read; retry"
+        )))
     }
 
     /// Streams a plaintext job log into `consume`, bounded like every collected CI log.
@@ -1133,10 +1171,13 @@ impl ForgeAdapter for ForgejoForge {
         if self.label_id(owner, repo, label)?.is_none() {
             return Ok(Vec::new());
         }
-        let records: Vec<IssueRecord> = self.get_all(&format!(
-            "/repos/{owner}/{repo}/issues?state=open&type=issues&labels={}",
-            crate::encode_component(label)
-        ))?;
+        let records: Vec<IssueRecord> = self.get_all_stable(
+            &format!(
+                "/repos/{owner}/{repo}/issues?state=open&type=issues&labels={}",
+                crate::encode_component(label)
+            ),
+            |record: &IssueRecord| record.number,
+        )?;
         let mut seen = BTreeSet::new();
         let mut issues = Vec::new();
         for record in records {
@@ -1207,11 +1248,14 @@ impl ForgeAdapter for ForgejoForge {
     ) -> Result<Vec<Issue>> {
         let (owner, repo) = Self::split(remote)?;
         // `since` compares the update time, which is never before the creation time.
-        let records: Vec<IssueRecord> = self.get_all(&format!(
-            "/repos/{owner}/{repo}/issues?state=all&type=issues&created_by={}&since={}",
-            crate::encode_component(&self.bot_login),
-            crate::query_time(since)
-        ))?;
+        let records: Vec<IssueRecord> = self.get_all_stable(
+            &format!(
+                "/repos/{owner}/{repo}/issues?state=all&type=issues&created_by={}&since={}",
+                crate::encode_component(&self.bot_login),
+                crate::query_time(since)
+            ),
+            |record: &IssueRecord| record.number,
+        )?;
         let mut seen = BTreeSet::new();
         let mut issues = Vec::new();
         for record in records {
@@ -1811,6 +1855,130 @@ mod tests {
             }
         });
         url
+    }
+
+    /// Loopback API whose listing pages change between requests: each path answers its replies
+    /// in order, `(X-Total-Count, body)`, repeating the last one. Returns the URL and the paths
+    /// requested.
+    fn serve_sequences(
+        routes: Vec<(String, Vec<(usize, Value)>)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let log = requested.clone();
+        std::thread::spawn(move || {
+            let mut served: BTreeMap<String, usize> = BTreeMap::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let replies = &routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .unwrap_or_else(|| panic!("unexpected stub request: {path}"))
+                    .1;
+                let count = served.entry(path.clone()).or_default();
+                let (total, reply) = &replies[(*count).min(replies.len() - 1)];
+                *count += 1;
+                log.lock().unwrap().push(path);
+                let reply = reply.to_string();
+                write!(stream, "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nX-Total-Count: {total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        (url, requested)
+    }
+
+    #[test]
+    fn paged_issue_listings_start_over_when_an_earlier_page_changes() {
+        let label = "artidezi-improvement";
+        let issues = |numbers: &mut dyn Iterator<Item = u64>| {
+            json!(
+                numbers
+                    .map(|n| issue_record(n, "artidezi", "open", &[label]))
+                    .collect::<Vec<_>>()
+            )
+        };
+        let page = |n: u32| {
+            format!(
+                "/api/v1/repos/o/r/issues?state=open&type=issues&labels={label}&limit=50&page={n}"
+            )
+        };
+        // Between the first two page requests #1 closes and the older #99 gets the label: the
+        // size stays 51, but page two shifts by one and #51 would be missed.
+        let (url, requested) = serve_sequences(vec![
+            (
+                "/api/v1/repos/o/r/labels?limit=50&page=1".into(),
+                vec![(1, json!([{"id": 1, "name": label}]))],
+            ),
+            (
+                page(1),
+                vec![(51, issues(&mut (1..=50))), (51, issues(&mut (2..=51)))],
+            ),
+            (page(2), vec![(51, issues(&mut [99].into_iter()))]),
+        ]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        let listed: Vec<u64> = forge
+            .list_open_issues_with_label("o/r", label)
+            .unwrap()
+            .iter()
+            .map(|issue| issue.number)
+            .collect();
+        assert_eq!(listed, (2..=51).chain([99]).collect::<Vec<_>>());
+        // Pages 1, 2, page 1 again (changed), then 1, 2 and 1 again (unchanged).
+        let pages: Vec<String> = requested
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.contains("/issues?"))
+            .cloned()
+            .collect();
+        assert_eq!(pages, [1, 2, 1, 1, 2, 1].map(page));
+
+        // A listing that keeps changing is a temporary error; a single page needs no second read.
+        let (url, _) = serve_sequences(vec![
+            (
+                "/api/v1/repos/o/r/labels?limit=50&page=1".into(),
+                vec![(1, json!([{"id": 1, "name": label}]))],
+            ),
+            (
+                page(1),
+                (0..10)
+                    .map(|n| (51, issues(&mut (n + 1..=n + 50))))
+                    .collect(),
+            ),
+            (page(2), vec![(51, issues(&mut [99].into_iter()))]),
+        ]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        assert!(matches!(
+            forge.list_open_issues_with_label("o/r", label),
+            Err(ForgeError::Temporary(_))
+        ));
+        let (url, requested) = serve_sequences(vec![
+            (
+                "/api/v1/repos/o/r/labels?limit=50&page=1".into(),
+                vec![(1, json!([{"id": 1, "name": label}]))],
+            ),
+            (page(1), vec![(2, issues(&mut (1..=2)))]),
+        ]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        assert_eq!(
+            forge
+                .list_open_issues_with_label("o/r", label)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(requested.lock().unwrap().len(), 2);
     }
 
     fn issue_record(number: u64, login: &str, state: &str, labels: &[&str]) -> Value {

@@ -83,6 +83,9 @@ pub struct State {
     pub issue_comments: Vec<Value>,
     /// GitHub silently drops labels a token may not set.
     pub drop_issue_labels: bool,
+    /// Issues closed just before an issue listing page is served, as (page, issue number), in
+    /// order; each closes once.
+    pub close_before_issue_page: Vec<(usize, u64)>,
     /// The permissions of every token issued, by token.
     pub token_permissions: BTreeMap<String, Value>,
 }
@@ -136,6 +139,7 @@ impl Fixture {
             issues: BTreeMap::new(),
             issue_comments: vec![],
             drop_issue_labels: false,
+            close_before_issue_page: Vec::new(),
             token_permissions: BTreeMap::new(),
         }));
         let server = state.clone();
@@ -429,6 +433,16 @@ fn reply(r: &Request, state: &mut State) -> Reply {
         }
         ("GET", path) if path.starts_with("/repos/org/app/issues?") => {
             let page: usize = query(path, "page").parse().unwrap();
+            if let Some(index) = state
+                .close_before_issue_page
+                .iter()
+                .position(|(before, _)| *before == page)
+            {
+                let (_, number) = state.close_before_issue_page.remove(index);
+                let issue = state.issues.get_mut(&number).unwrap();
+                issue["state"] = json!("closed");
+                issue["closed_at"] = json!(Timestamp::now().to_rfc3339());
+            }
             let open_only = query(path, "state") == "open";
             let issues: Vec<Value> = state
                 .issues

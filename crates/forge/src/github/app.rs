@@ -565,28 +565,23 @@ impl GithubForge {
     /// Every page of an issue listing, without pull requests, refused as too large past the
     /// observation limit.
     fn issue_pages(&self, reader: &GithubReader, path: &str) -> Result<Vec<Issue>> {
+        let records: Vec<IssueRecord> = stable_pages(
+            reader,
+            |page| format!("{path}&per_page=100&page={page}"),
+            |record: &IssueRecord| record.number,
+            "issue",
+        )?;
         let mut seen = BTreeSet::new();
         let mut issues = Vec::new();
-        for page in 1..=super::MAX_OBSERVATION_PAGES {
-            let records: Vec<IssueRecord> =
-                reader.get(&format!("{path}&per_page=100&page={page}"))?;
-            let count = records.len();
-            for record in records {
-                if record.number == 0 {
-                    return Err(invalid("GitHub issue listing has an invalid number"));
-                }
-                if record.pull_request.is_none() && seen.insert(record.number) {
-                    issues.push(record.into_issue()?);
-                }
+        for record in records {
+            if record.number == 0 {
+                return Err(invalid("GitHub issue listing has an invalid number"));
             }
-            if count < 100 {
-                return Ok(issues);
+            if record.pull_request.is_none() && seen.insert(record.number) {
+                issues.push(record.into_issue()?);
             }
         }
-        Err(ForgeError::TooLarge(format!(
-            "GitHub issue listing has more than {} entries; too large to read in one pass",
-            super::MAX_OBSERVATION_PAGES * 100
-        )))
+        Ok(issues)
     }
 
     /// ArtiDezi's own issue, for a write to it.
@@ -1363,26 +1358,22 @@ impl ForgeAdapter for GithubForge {
             .map(|since| format!("since={}&", crate::query_time(since)))
             .unwrap_or_default();
         self.read_as(remote, TokenScope::Observation, |reader| {
+            let batch: Vec<IssueCommentRecord> = stable_pages(
+                reader,
+                |page| {
+                    format!(
+                        "/repos/{remote}/issues/{number}/comments?{query}per_page=100&page={page}"
+                    )
+                },
+                |comment: &IssueCommentRecord| comment.id,
+                "comment",
+            )?;
             let mut seen = BTreeSet::new();
-            let mut comments = Vec::new();
-            for page in 1..=super::MAX_OBSERVATION_PAGES {
-                let batch: Vec<IssueCommentRecord> = reader.get(&format!(
-                    "/repos/{remote}/issues/{number}/comments?{query}per_page=100&page={page}"
-                ))?;
-                let count = batch.len();
-                for comment in batch {
-                    if comment.id != 0 && seen.insert(comment.id) {
-                        comments.push(comment.into_comment(number));
-                    }
-                }
-                if count < 100 {
-                    return Ok(comments);
-                }
-            }
-            Err(ForgeError::TooLarge(format!(
-                "GitHub comment listing has more than {} entries; too large to read in one pass",
-                super::MAX_OBSERVATION_PAGES * 100
-            )))
+            Ok(batch
+                .into_iter()
+                .filter(|comment| comment.id != 0 && seen.insert(comment.id))
+                .map(|comment| comment.into_comment(number))
+                .collect())
         })
     }
     fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
@@ -1577,6 +1568,51 @@ fn invalid(message: &str) -> ForgeError {
 }
 fn read_only() -> ForgeError {
     invalid("GitHub operation is disabled by the adapter or repository publication scope")
+}
+
+/// How often a paged listing is read again after an earlier page changed during the read.
+const STABLE_LISTING_READS: usize = 3;
+
+/// Every entry of a paged listing (100 per page), or an error; never a silently incomplete one.
+/// GitHub pages by offset, so an entry that leaves an earlier page while later pages are read
+/// shifts the rest and hides one of them. A listing longer than one page therefore requests its
+/// earlier pages again after its last one, conditionally so that an unchanged page is answered
+/// with 304 and costs no rate limit, and starts over when one changed: at most
+/// `STABLE_LISTING_READS` times, then a temporary error.
+fn stable_pages<T: serde::de::DeserializeOwned, K: PartialEq>(
+    reader: &GithubReader,
+    page_path: impl Fn(usize) -> String,
+    key: impl Fn(&T) -> K,
+    what: &str,
+) -> Result<Vec<T>> {
+    let keys = |page: &[T]| page.iter().map(&key).collect::<Vec<K>>();
+    'read: for _ in 0..STABLE_LISTING_READS {
+        let mut pages: Vec<Vec<T>> = Vec::new();
+        loop {
+            if pages.len() == super::MAX_OBSERVATION_PAGES {
+                return Err(ForgeError::TooLarge(format!(
+                    "GitHub {what} listing has more than {} entries; too large to read in one pass",
+                    super::MAX_OBSERVATION_PAGES * 100
+                )));
+            }
+            let page: Vec<T> = reader.get(&page_path(pages.len() + 1))?;
+            let last = page.len() < 100;
+            pages.push(page);
+            if last {
+                break;
+            }
+        }
+        for (index, page) in pages[..pages.len() - 1].iter().enumerate() {
+            let again: Vec<T> = reader.get(&page_path(index + 1))?;
+            if keys(&again) != keys(page) {
+                continue 'read;
+            }
+        }
+        return Ok(pages.into_iter().flatten().collect());
+    }
+    Err(ForgeError::Temporary(format!(
+        "GitHub {what} listing kept changing while it was read; retry"
+    )))
 }
 
 /// Not found (404), deleted or disabled (410), or moved (3xx).
