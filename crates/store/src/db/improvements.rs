@@ -272,7 +272,7 @@ impl ConnectionDb {
         now: Timestamp,
     ) -> Result<bool> {
         let tx = self.conn.transaction()?;
-        let row: Option<(String, String)> = tx
+        let row: Option<(String, String, String, String)> = tx
             .query_row(
                 "UPDATE improvement_issues
                  SET state = ?3, issue_number = COALESCE(?4, issue_number),
@@ -280,7 +280,7 @@ impl ConnectionDb {
                      next_attempt_at = ?7, updated_at = ?8,
                      close_comment = CASE WHEN ?3 = 'open' THEN close_comment END,
                      observation = CASE WHEN ?3 = ?2 THEN observation END
-                 WHERE finding_id = ?1 AND state = ?2 RETURNING task_id, attempt_id",
+                 WHERE finding_id = ?1 AND state = ?2 RETURNING task_id, attempt_id, forge, remote",
                 params![
                     finding_id,
                     enum_to_str(&from),
@@ -291,12 +291,15 @@ impl ConnectionDb {
                     change.next_attempt_at.map(ts),
                     ts(now),
                 ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let Some((task_id, attempt_id)) = row else {
+        let Some((task_id, attempt_id, forge, remote)) = row else {
             return Ok(false);
         };
+        if let Some((number, _)) = &change.issue {
+            Self::read_improvement_thread_again(&tx, &forge, &remote, *number)?;
+        }
         let mut payload = change.payload.clone();
         payload["finding_id"] = finding_id.into();
         Self::insert_event(
@@ -309,6 +312,51 @@ impl ConnectionDb {
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// An observed thread stored before its row recorded it as an improvement issue was taken for a
+    /// bot's issue, whose conversation is not read: its history is read again, so people's replies
+    /// on it count. Keyed like observation's repositories.
+    fn read_improvement_thread_again(
+        tx: &Connection,
+        forge: &str,
+        remote: &str,
+        number: u64,
+    ) -> Result<()> {
+        let repository = format!("{forge}/{}", remote.to_lowercase());
+        let data: Option<String> = tx
+            .query_row(
+                "SELECT data FROM observed_threads WHERE repository = ?1 AND number = ?2",
+                params![repository, number as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(data) = data else {
+            return Ok(());
+        };
+        let mut thread: StoredThread = serde_json::from_str(&data)?;
+        if !thread.history_known || thread.history_due {
+            return Ok(());
+        }
+        thread.history_due = true;
+        tx.execute(
+            "UPDATE observed_threads SET data = ?3 WHERE repository = ?1 AND number = ?2",
+            params![repository, number as i64, serde_json::to_string(&thread)?],
+        )?;
+        Ok(())
+    }
+
+    /// Every issue number recorded for an improvement row, with its forge and remote, for
+    /// observation to tell ArtiDezi's improvement issues from its other threads.
+    pub fn improvement_issue_numbers(&self) -> Result<Vec<(String, String, u64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT forge, remote, issue_number FROM improvement_issues
+             WHERE issue_number IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Assessing tasks with fix rows that wait for the assessed change's delivery to settle, by

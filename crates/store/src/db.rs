@@ -194,6 +194,10 @@ impl Db {
         self.connection().troubled_improvement_findings(since)
     }
 
+    pub fn improvement_issue_numbers(&self) -> Result<Vec<(String, String, u64)>> {
+        self.connection().improvement_issue_numbers()
+    }
+
     pub fn list_improvement_issues(&self, task_id: &str) -> Result<Vec<ImprovementIssue>> {
         self.connection().list_improvement_issues(task_id)
     }

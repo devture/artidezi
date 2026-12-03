@@ -170,12 +170,14 @@ fn transition_at(
 
 /// Merges a listed thread into the inventory. `enrolling` marks the first listing, whose open
 /// threads are baseline: their past stays silent. So are threads created before people's
-/// activity began to be observed. Returns whether anything stored changed.
+/// activity began to be observed. `improvement` marks one of ArtiDezi's improvement issues, read
+/// like a bot's pull request. Returns whether anything stored changed.
 pub fn ingest_thread(
     stored: Option<&mut StoredThread>,
     listed: &ObservedThread,
     repository: &ObservedRepository,
     enrolling: bool,
+    improvement: bool,
 ) -> Option<StoredThread> {
     let body = renovate_title(&listed.title)
         .then(|| listed.body.chars().take(BODY_LIMIT).collect::<String>());
@@ -209,9 +211,9 @@ pub fn ingest_thread(
             closed_at: listed.closed_at,
             comments: listed.comments,
             baseline,
-            // A bot's issue, such as a dashboard, gives no item; a bot's pull request may carry a
-            // person's request from before enrollment.
-            history_known: (listed.author.bot && !listed.pull_request)
+            // A bot's issue, such as a dashboard, gives no item; a bot's pull request, or an
+            // improvement issue, may carry a person's request from before enrollment.
+            history_known: (listed.author.bot && !listed.pull_request && !improvement)
                 || (!unlisted && (new || listed.comments == 0)),
             reopened_at,
             ready_at: None,
@@ -362,6 +364,9 @@ pub struct ThreadContext<'a> {
     pub artidezi: &'a str,
     /// Pull requests from bots: whether an assessment handler of the project covers it.
     pub covered: bool,
+    /// Whether the thread is one of ArtiDezi's improvement issues: a person's reply on it needs an
+    /// answer, as on a bot's pull request.
+    pub improvement: bool,
     pub unanswered_days: u32,
     pub now: Timestamp,
 }
@@ -397,13 +402,14 @@ fn people(reason: &'static str, since: Timestamp) -> Option<ThreadItem> {
 /// Classifies an observed issue or pull request. Activity before enrollment stays silent; what is
 /// still unresolved at enrollment shows as backlog from then on.
 pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option<ThreadItem> {
-    if !thread.open || thread.author.eq_ignore_ascii_case(ctx.artidezi) {
+    let improvement = ctx.improvement && !thread.pull_request;
+    if !thread.open || (thread.author.eq_ignore_ascii_case(ctx.artidezi) && !improvement) {
         return None;
     }
-    let bot = (ctx.is_bot)(&thread.author, thread.author_bot);
+    let bot = improvement || (ctx.is_bot)(&thread.author, thread.author_bot);
     // A draft waits for nobody, whoever opened it, and a bot's issue, such as a dashboard, gives
     // nothing.
-    if (thread.pull_request && thread.draft) || (bot && !thread.pull_request) {
+    if (thread.pull_request && thread.draft) || (bot && !thread.pull_request && !improvement) {
         return None;
     }
     // Until the replies and reviews before enrollment are known, waiting cannot be told from
@@ -418,8 +424,9 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
     let boundary = thread.boundary();
     let replies = thread.replies(|activity| !(ctx.is_bot)(&activity.login, false));
     if bot {
-        // A person spoke on a bot's pull request; it stays until someone else answers. A request
-        // still unanswered at enrollment waits from then.
+        // A person spoke on a bot's pull request or an improvement issue; it stays until someone
+        // else answers. A request still unanswered at enrollment waits from then. An improvement
+        // issue needs nobody otherwise: its fix has items of its own.
         let floor = if thread.baseline {
             ctx.enrolled_at.max(boundary)
         } else {
@@ -428,7 +435,7 @@ pub fn classify_thread(thread: &StoredThread, ctx: &ThreadContext<'_>) -> Option
         return match replies.pending {
             Some(run) if run.changes_requested => people("changes_requested", run.since.max(floor)),
             Some(run) => people("bot_comment", run.since.max(floor)),
-            None if !ctx.covered => people("uncovered_bot", floor),
+            None if !ctx.covered && !improvement => people("uncovered_bot", floor),
             None => None,
         };
     }
@@ -617,9 +624,9 @@ fn enroll_people(
     let numbers: Vec<u64> = pass.threads.keys().copied().collect();
     for number in numbers {
         let mut thread = pass.threads[&number].clone();
-        let bot_issue = !thread.pull_request && is_bot(&thread.author, thread.author_bot);
         thread.baseline = true;
-        thread.history_known = bot_issue || thread.comments == 0;
+        thread.history_known =
+            !conversation(&thread, &pass.improvements, is_bot) || thread.comments == 0;
         thread.history_due = false;
         thread.activity = Vec::new();
         thread.replies_overflow = false;
@@ -651,6 +658,8 @@ struct Pass {
     /// People's activity was enrolled in this pass: the `comments` and `reviews` signals restart
     /// their enrollment.
     people_enrolled: bool,
+    /// The numbers of ArtiDezi's improvement issues in the repository.
+    improvements: BTreeSet<u64>,
 }
 
 impl Pass {
@@ -658,6 +667,30 @@ impl Pass {
         self.changed.insert(thread.number);
         self.threads.insert(thread.number, thread);
     }
+}
+
+/// Whether people's conversation on a thread counts: every pull request and every issue but a
+/// bot's, such as a dashboard. ArtiDezi's improvement issues count, like its pull requests.
+fn conversation(
+    thread: &StoredThread,
+    improvements: &BTreeSet<u64>,
+    is_bot: &dyn Fn(&str, bool) -> bool,
+) -> bool {
+    thread.pull_request
+        || improvements.contains(&thread.number)
+        || !is_bot(&thread.author, thread.author_bot)
+}
+
+/// The numbers of ArtiDezi's improvement issues, by observed repository key.
+fn improvement_numbers(db: &artidezi_store::Db) -> Result<BTreeMap<String, BTreeSet<u64>>> {
+    let mut numbers: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for (forge, remote, number) in db.improvement_issue_numbers()? {
+        numbers
+            .entry(repository_key(&forge, &remote))
+            .or_default()
+            .insert(number);
+    }
+    Ok(numbers)
 }
 
 impl Orchestrator {
@@ -737,6 +770,9 @@ impl Orchestrator {
             changed: BTreeSet::new(),
             signals: Vec::new(),
             people_enrolled: false,
+            improvements: improvement_numbers(&self.db)?
+                .remove(&watch.key)
+                .unwrap_or_default(),
         };
         pass.repository.next_at =
             now + SignedDuration::from_secs(i64::from(settings.interval_seconds));
@@ -843,6 +879,7 @@ impl Orchestrator {
                 thread,
                 &pass.repository,
                 enrolling,
+                !thread.pull_request && pass.improvements.contains(&thread.number),
             );
             pass.repository.unlisted_comments.remove(&thread.number);
             if let Some(changed) = changed {
@@ -1057,7 +1094,7 @@ impl Orchestrator {
                             && !thread.history_due
                             && !thread.replies_overflow
                             && thread.updated_at >= threshold
-                            && (thread.pull_request || !is_bot(&thread.author, thread.author_bot))
+                            && conversation(thread, &pass.improvements, is_bot)
                     })
                     .map(|thread| thread.number)
                     .collect();
@@ -1087,10 +1124,11 @@ impl Orchestrator {
 
         // 3. History of threads open at enrollment, a few per pass, and conversations read again.
         // A bot's issue, such as a dashboard, needs none.
+        let improvements = pass.improvements.clone();
         let needs_history = |thread: &StoredThread| {
             thread.open
                 && (!thread.history_known || thread.history_due)
-                && (thread.pull_request || !is_bot(&thread.author, thread.author_bot))
+                && conversation(thread, &improvements, is_bot)
         };
         // Threads opened since enrollment first: they are new, and only missed a comment. Threads
         // read again come after every thread whose history is unknown, since they still have
@@ -1423,6 +1461,7 @@ impl Orchestrator {
             .attention
             .observation
             .renovate_stale_days;
+        let improvements = improvement_numbers(&self.db)?;
         let mut items = Vec::new();
         for (key, watch) in &watched {
             let Some(repository) = repositories.get(key) else {
@@ -1448,6 +1487,9 @@ impl Orchestrator {
                             is_bot: &is_bot,
                             artidezi,
                             covered: handler_covers(&self.config, watcher, thread),
+                            improvement: improvements
+                                .get(key)
+                                .is_some_and(|numbers| numbers.contains(&thread.number)),
                             unanswered_days: self.config.unanswered_days(&watcher.project),
                             now,
                         };
@@ -1591,6 +1633,7 @@ mod tests {
             &listed(number, author, created),
             &repository(Some(0)),
             false,
+            false,
         )
         .unwrap()
     }
@@ -1622,6 +1665,7 @@ mod tests {
             is_bot: &bots,
             artidezi: "artidezi",
             covered,
+            improvement: false,
             unanswered_days: 3,
             now: at(now),
         };
@@ -1647,6 +1691,7 @@ mod tests {
             is_bot: &bots,
             artidezi: "artidezi",
             covered: true,
+            improvement: false,
             unanswered_days: 3,
             now: at(now),
         };
@@ -1693,14 +1738,14 @@ mod tests {
         pull.pull_request = true;
         pull.draft = true;
         let mut repo = repository(Some(0));
-        let mut thread = ingest_thread(None, &pull, &repo, false).unwrap();
+        let mut thread = ingest_thread(None, &pull, &repo, false, false).unwrap();
         assert_eq!(classify_at(&thread, true, 200), None);
         // Listed as a draft until a listing that, allowing for clock differences, showed the
         // forge's state at 900; then left draft, and the latest update came at 1,000.
         repo.threads_listed_at = Some(at(900 + CLOCK_SKEW_SECONDS));
         pull.draft = false;
         pull.updated_at = at(1_000);
-        let thread = { ingest_thread(Some(&mut thread), &pull, &repo, false).unwrap() };
+        let thread = { ingest_thread(Some(&mut thread), &pull, &repo, false, false).unwrap() };
         assert_eq!(thread.ready_at, Some(at(900)));
         assert_eq!(
             classify_at(&thread, true, 1_100),
@@ -1715,10 +1760,10 @@ mod tests {
         let mut pull = listed(4, "ann", 100);
         pull.pull_request = true;
         pull.draft = true;
-        let mut ready = ingest_thread(None, &pull, &repo, false).unwrap();
+        let mut ready = ingest_thread(None, &pull, &repo, false, false).unwrap();
         let mut issue = listed(5, "ann", 100);
         issue.open = false;
-        let mut reopened = ingest_thread(None, &issue, &repo, false).unwrap();
+        let mut reopened = ingest_thread(None, &issue, &repo, false, false).unwrap();
         repo.threads_listed_at = Some(at(200 + CLOCK_SKEW_SECONDS));
         // Before the next listing, each changes state at 300, Bob answers at 400, and a new
         // title at 500 is the latest update listed.
@@ -1727,7 +1772,7 @@ mod tests {
             listed.open = true;
             listed.title = "Crash on start with an empty configuration".into();
             listed.updated_at = at(500);
-            ingest_thread(Some(&mut *stored), listed, &repo, false).unwrap();
+            ingest_thread(Some(&mut *stored), listed, &repo, false, false).unwrap();
             stored.record(reply(stored.number * 10, "bob", 400));
             // The change counts from the previous listing: Bob's answer is not before it.
             assert_eq!(stored.boundary(), at(200));
@@ -2103,7 +2148,7 @@ mod tests {
         let repo = repository(None);
         let mut old = listed(4, "ann", -30 * DAY);
         old.comments = 2;
-        let mut thread = ingest_thread(None, &old, &repo, true).unwrap();
+        let mut thread = ingest_thread(None, &old, &repo, true, false).unwrap();
         assert!(thread.baseline && !thread.history_known);
         // Until its earlier replies are read, it cannot be told apart from an answered one.
         assert_eq!(classify_at(&thread, true, 100), None);
@@ -2120,7 +2165,7 @@ mod tests {
         let mut bot = listed(5, "renovate", -DAY);
         bot.pull_request = true;
         bot.comments = 1;
-        let mut pull = ingest_thread(None, &bot, &repo, true).unwrap();
+        let mut pull = ingest_thread(None, &bot, &repo, true, false).unwrap();
         assert!(!pull.history_known, "a person may have asked something");
         pull.record(reply(3, "ann", -10));
         assert_eq!(classify_at(&pull, true, 100), None);
@@ -2135,7 +2180,7 @@ mod tests {
         assert_eq!(classify_at(&pull, true, 100), Some(("bot_comment", at(50))));
         // Uncovered at enrollment: listed from enrollment, not from its creation.
         bot.comments = 0;
-        let mut quiet = ingest_thread(None, &bot, &repo, true).unwrap();
+        let mut quiet = ingest_thread(None, &bot, &repo, true, false).unwrap();
         assert!(quiet.history_known);
         quiet.reviews_read_at = Some(quiet.updated_at);
         assert_eq!(
@@ -2146,7 +2191,7 @@ mod tests {
         let mut dashboard = listed(6, "renovate[bot]", -DAY);
         dashboard.comments = 3;
         assert!(
-            ingest_thread(None, &dashboard, &repo, true)
+            ingest_thread(None, &dashboard, &repo, true, false)
                 .unwrap()
                 .history_known
         );
@@ -2155,12 +2200,13 @@ mod tests {
     #[test]
     fn listings_after_enrollment_tell_new_threads_from_reopened_ones() {
         let repo = repository(Some(10 * DAY));
-        let new = ingest_thread(None, &listed(6, "ann", 10 * DAY + 5), &repo, false).unwrap();
+        let new =
+            ingest_thread(None, &listed(6, "ann", 10 * DAY + 5), &repo, false, false).unwrap();
         assert!(!new.baseline && new.reopened_at.is_none());
         // Older than enrollment, open, and unknown: it was closed then and reopened since.
         let mut old = listed(7, "ann", DAY);
         old.updated_at = at(11 * DAY);
-        let reopened = ingest_thread(None, &old, &repo, false).unwrap();
+        let reopened = ingest_thread(None, &old, &repo, false, false).unwrap();
         assert!(reopened.baseline && reopened.history_known);
         assert_eq!(reopened.reopened_at, Some(at(11 * DAY)));
         let ctx = ThreadContext {
@@ -2168,6 +2214,7 @@ mod tests {
             is_bot: &bots,
             artidezi: "artidezi",
             covered: true,
+            improvement: false,
             unanswered_days: 3,
             now: at(11 * DAY + 10),
         };
@@ -2181,15 +2228,15 @@ mod tests {
         let mut closed = listed(6, "ann", 10 * DAY + 5);
         closed.open = false;
         closed.updated_at = at(10 * DAY + 50);
-        ingest_thread(Some(&mut known), &closed, &repo, false).unwrap();
+        ingest_thread(Some(&mut known), &closed, &repo, false, false).unwrap();
         assert!(!known.open && known.reopened_at.is_none());
         closed.open = true;
         closed.updated_at = at(10 * DAY + 90);
-        let again = ingest_thread(Some(&mut known), &closed, &repo, false).unwrap();
+        let again = ingest_thread(Some(&mut known), &closed, &repo, false, false).unwrap();
         // No earlier than the update that the listing showing it closed reported.
         assert_eq!(again.reopened_at, Some(at(10 * DAY + 50)));
         // Listing it again unchanged changes nothing.
-        assert!(ingest_thread(Some(&mut known), &closed, &repo, false).is_none());
+        assert!(ingest_thread(Some(&mut known), &closed, &repo, false, false).is_none());
     }
 
     #[test]
@@ -2197,28 +2244,29 @@ mod tests {
         let repo = repository(Some(0));
         let mut listing = listed(6, "ann", 5);
         listing.comments = 2;
-        let mut thread = ingest_thread(None, &listing, &repo, false).unwrap();
+        let mut thread = ingest_thread(None, &listing, &repo, false, false).unwrap();
         assert!(thread.history_known && !thread.history_due);
         // New comments arrive through the comment listing.
         listing.comments = 3;
-        let more = ingest_thread(Some(&mut thread), &listing, &repo, false).unwrap();
+        let more = ingest_thread(Some(&mut thread), &listing, &repo, false, false).unwrap();
         assert!(!more.history_due);
         // A deleted one is listed nowhere: the conversation is read again.
         listing.comments = 2;
-        let fewer = ingest_thread(Some(&mut thread), &listing, &repo, false).unwrap();
+        let fewer = ingest_thread(Some(&mut thread), &listing, &repo, false, false).unwrap();
         assert!(fewer.history_due && fewer.history_known);
     }
 
     #[test]
     fn backlog_waits_for_a_reply_from_enrollment() {
         let repo = repository(None);
-        let thread = ingest_thread(None, &listed(4, "ann", -30 * DAY), &repo, true).unwrap();
+        let thread = ingest_thread(None, &listed(4, "ann", -30 * DAY), &repo, true, false).unwrap();
         let classify = |now: i64| {
             let ctx = ThreadContext {
                 enrolled_at: at(0),
                 is_bot: &bots,
                 artidezi: "artidezi",
                 covered: true,
+                improvement: false,
                 unanswered_days: 3,
                 now: at(now),
             };
@@ -2271,6 +2319,52 @@ mod tests {
             classify_at(&bot, false, 200),
             Some(("uncovered_bot", at(100)))
         );
+    }
+
+    #[test]
+    fn improvement_issues_need_people_only_when_spoken_to() {
+        let classify = |thread: &StoredThread, improvement: bool| {
+            let ctx = ThreadContext {
+                enrolled_at: at(0),
+                is_bot: &bots,
+                artidezi: "artidezi",
+                covered: false,
+                improvement,
+                unanswered_days: 3,
+                now: at(300),
+            };
+            classify_thread(thread, &ctx).map(|found| (found.reason, found.since))
+        };
+        let mut issue = stored(12, "artidezi", 100);
+        // Never uncovered, and no item of its own: its fix has those.
+        assert_eq!(classify(&issue, true), None);
+        issue.record(reply(1, "ann", 150));
+        assert_eq!(
+            classify(&issue, false),
+            None,
+            "other issues of ArtiDezi stay silent"
+        );
+        assert_eq!(classify(&issue, true), Some(("bot_comment", at(150))));
+        // ArtiDezi's own comment does not answer; someone else's does.
+        issue.record(reply(2, "artidezi", 160));
+        assert_eq!(classify(&issue, true), Some(("bot_comment", at(150))));
+        issue.record(reply(3, "bob", 170));
+        assert_eq!(classify(&issue, true), None);
+        issue.record(reply(4, "ann", 180));
+        issue.open = false;
+        assert_eq!(classify(&issue, true), None);
+
+        // Listed with comments at enrollment, its history is read like a bot's pull request's,
+        // even when the forge marks its author as a bot.
+        let mut listed = listed(13, "artidezi[bot]", 100);
+        listed.comments = 2;
+        let read = |improvement| {
+            ingest_thread(None, &listed, &repository(Some(0)), true, improvement)
+                .unwrap()
+                .history_known
+        };
+        assert!(read(false), "a bot's issue needs no history");
+        assert!(!read(true));
     }
 
     #[test]

@@ -700,6 +700,10 @@ impl AttentionItem {
             (AttentionKind::People, "new_pull_request") => "New pull request",
             (AttentionKind::People, "reopened") => "Reopened",
             (AttentionKind::People, "ready_for_review") => "Ready for review",
+            // Only ArtiDezi's improvement issues, of all issues opened by automation, give it.
+            (AttentionKind::People, "bot_comment") if self.details.forge_issue => {
+                "Reply on improvement issue"
+            }
             (AttentionKind::People, "bot_comment") => "Comment on bot PR",
             (AttentionKind::People, "changes_requested") => "Changes requested",
             (AttentionKind::People, "uncovered_bot") => "Bot PR, no handler",

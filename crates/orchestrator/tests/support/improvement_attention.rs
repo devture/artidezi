@@ -191,3 +191,128 @@ fn assess_branch_rejected(w: &mut World) -> Task {
     );
     task
 }
+
+/// The fake forge's listing of an issue ArtiDezi opened, which its issue store does not feed.
+fn listed_issue(number: u64, created: Timestamp) -> artidezi_forge::ObservedThread {
+    artidezi_forge::ObservedThread {
+        number,
+        pull_request: false,
+        title: "Drop the ignored legacy option".into(),
+        body: String::new(),
+        author: artidezi_forge::Actor {
+            login: artidezi_forge::fake::BOT_LOGIN.into(),
+            bot: true,
+        },
+        open: true,
+        merged: false,
+        draft: false,
+        created_at: created,
+        updated_at: created,
+        closed_at: None,
+        comments: 0,
+    }
+}
+
+fn reply(id: u64, number: u64, login: &str, at: Timestamp) -> artidezi_forge::ObservedComment {
+    artidezi_forge::ObservedComment {
+        id,
+        number,
+        author: artidezi_forge::Actor {
+            login: login.into(),
+            bot: false,
+        },
+        created_at: at,
+        updated_at: at,
+    }
+}
+
+fn observe(w: &mut World, at: Timestamp) {
+    let errors = w.orchestrator.observe_repositories_at(at).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn replies_on_improvement_issues_are_observed_like_replies_on_bot_pull_requests() {
+    let mut w = World::new();
+    let task = reported(&mut w, FINDINGS);
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    w.forge.put_thread("org/role", listed_issue(number, t0));
+    // ArtiDezi's other issues stay silent.
+    w.forge.put_thread("org/role", listed_issue(900, t0));
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+    let thread = |w: &World, number: u64| {
+        w.orchestrator
+            .db
+            .list_observed_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.number == number)
+            .unwrap()
+    };
+    assert!(thread(&w, number).history_known);
+
+    // Recording the row again, as a recovered creation would, has its history read again.
+    {
+        let row = &rows(&w, &task)[0];
+        let change = ImprovementIssueChange {
+            state: ImprovementIssueState::Open,
+            issue: Some((number, row.issue_url.clone().unwrap())),
+            retry_count: None,
+            next_attempt_at: None,
+            event: "improvement.issue_opened".into(),
+            payload: serde_json::json!({"issue": number}),
+        };
+        assert!(
+            w.orchestrator
+                .db
+                .change_improvement_issue(
+                    &row.finding_id,
+                    ImprovementIssueState::Open,
+                    &change,
+                    enrolled
+                )
+                .unwrap()
+        );
+    }
+    assert!(thread(&w, number).history_due);
+
+    // A person replies: it needs an answer, labelled for improvement issues.
+    for (id, on) in [(1, number), (2, 900)] {
+        w.forge.add_comment(
+            "org/role",
+            reply(id, on, "ann", enrolled + SignedDuration::from_secs(60)),
+        );
+    }
+    let next = enrolled + SignedDuration::from_secs(700);
+    observe(&mut w, next);
+    assert!(!thread(&w, number).history_due);
+    let subject = format!("people:roles/role#{number}");
+    let people = |w: &mut World, at: Timestamp| -> Vec<AttentionItem> {
+        w.orchestrator.project_attention_at(at).unwrap();
+        w.orchestrator
+            .db
+            .list_attention_items()
+            .unwrap()
+            .into_iter()
+            .filter(|item| item.resolved_at.is_none() && item.subject.starts_with("people:"))
+            .collect()
+    };
+    let found = people(&mut w, next);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].subject, subject);
+    assert_eq!(found[0].reason, "bot_comment");
+    assert_eq!(found[0].needed(), "Reply on improvement issue");
+    assert!(found[0].details.forge_issue);
+
+    // Someone else answers.
+    w.forge.add_comment(
+        "org/role",
+        reply(3, number, "bob", next + SignedDuration::from_secs(60)),
+    );
+    let last = next + SignedDuration::from_secs(700);
+    observe(&mut w, last);
+    assert!(people(&mut w, last).is_empty());
+}

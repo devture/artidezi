@@ -20,7 +20,8 @@ whose issue ended, **Try again** as an admin API operation and on the Improvemen
 revisions, the task page's Improvements panel with the links between fix tasks and their
 assessments, the Improvements page and attention items
 ([`improvement_view.rs`](../../crates/orchestrator/src/improvement_view.rs) derives each row's
-standing from stored state). Not yet: observation of people's replies on improvement issues.
+standing from stored state), and observation of people's replies on improvement issues
+([`observation.rs`](../../crates/orchestrator/src/observation.rs)).
 
 ## Goal
 

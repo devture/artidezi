@@ -206,7 +206,8 @@ read at a spread offset, and at most four repositories are read per tick. A pass
    rather than becoming backlog, and nothing is skipped. The `comments` signal's detail and the
    logs say so; the signal is `catching_up` until the threads are read.
 3. **Backfill**: every comment of up to ten threads per pass that were open at enrollment and had
-   comments, including bots' pull requests but not bots' issues, of threads with unlisted
+   comments, including bots' pull requests and ArtiDezi's improvement issues but not other bots'
+   issues, of threads with unlisted
    comments, which come first, and of threads read again after a comment listing too large,
    which come after every thread whose history is unknown. The read replaces the thread's
    comments, so a deleted one goes. Forges list no deletions: a listing that reports a thread with
@@ -293,7 +294,10 @@ are not stored as replies.
 
 Every open thread of a watched repository is classified for each project that watches it with
 `people` on; the subject is `people:<project>/<repository id>#<number>`. ArtiDezi's own proposals
-have items of their own and are skipped.
+have items of their own and are skipped. ArtiDezi's [improvement issues](improvements.md), the
+issue numbers its improvement rows recorded, are read like bots' pull requests in every step
+(enrollment, backfill, catch-up after a listing too large, and overflow); recording a row marks an
+already stored thread's history for reading, since it was taken for a bot's issue until then.
 
 - A pull request from a bot gives `changes_requested` or `bot_comment` from the first reply by a
   person after it opened, was reopened or left draft until a different person replies; the reply
@@ -303,6 +307,10 @@ have items of their own and are skipped.
   `assess` handler of the project matches its author and title, or it targets another branch than
   the configured one. A request still unanswered at enrollment counts too, waiting from
   enrollment. A bot's issue, such as a dashboard, and a bot's draft give nothing.
+- An improvement issue gives `bot_comment` ("Reply on improvement issue") like a bot's pull
+  request, and nothing else: never `uncovered_bot`, since its fix has items of its own. It stands
+  on its own, also while a fix PR is open, and ends with a reply from someone else or the issue's
+  close.
 - A thread from a person waits from the earliest of its opening, reopening, leaving draft and its
   author's comments that no other person has answered since. Activity before a reopening or before
   a draft became ready is ignored. Drafts give nothing. A wait that began before enrollment is
