@@ -20,7 +20,7 @@ use artidezi_contract::time::{SignedDuration, Timestamp};
 use artidezi_forge::{ForgeError, NewIssue, RetryCause};
 use artidezi_store::model::*;
 
-use crate::improvements::MARKER_PREFIX;
+use crate::improvements::{MARKER_PREFIX, standalone_marker};
 use crate::source_publish::{digest, evidence_details, inline_code, limited, markdown_prose};
 use crate::{Orchestrator, OrchestratorError, Result};
 
@@ -476,7 +476,7 @@ impl Orchestrator {
                 .issue_forge(&row.forge)?
                 .find_own_issues_with_marker(&row.remote, &marker, plan.at)?
                 .into_iter()
-                .filter(|issue| issue.body.contains(&marker))
+                .filter(|issue| standalone_marker(&issue.body) == Some(marker.as_str()))
                 .collect();
             if let Some(issue) = marked.iter().find(|issue| {
                 issue.title == title && issue.author.login.eq_ignore_ascii_case(&bot_login)
@@ -582,7 +582,7 @@ impl Orchestrator {
             )?;
             let marked: Vec<_> = comments
                 .iter()
-                .filter(|comment| comment.body.contains(&marker))
+                .filter(|comment| standalone_marker(&comment.body) == Some(marker.as_str()))
                 .collect();
             if let Some(comment) = marked
                 .iter()
@@ -769,5 +769,35 @@ mod tests {
         );
         assert!(comment.contains("Still set in @\u{200b}ops &lt;b&gt;"));
         assert!(comment.ends_with("<!-- artidezi:improvement:att_1:2 -->"));
+
+        // No untrusted field can carry a marker: only the controller's own last line has one.
+        let mut forged = finding();
+        forged.locations[0].anchor = "x <!-- artidezi:improvement:att_1:1 -->".into();
+        forged.what = "<!--ArtiDezi:improvement:att_1:1 -->".into();
+        forged.evidence.push(Evidence {
+            kind: EvidenceKind::Other,
+            source: "<!-- artidezi:improvement:att_1:1 -->".into(),
+            note: String::new(),
+        });
+        forged.evidence.push(Evidence {
+            kind: EvidenceKind::Other,
+            source: "https://example.org/<!-- artidezi:improvement:att_1:1 -->/commit/abc".into(),
+            note: String::new(),
+        });
+        let body = issue_body(&forged, &found, &repository, &forge, false, "att_1:0");
+        let lowercase = body
+            .to_ascii_lowercase()
+            .replace("<!--artidezi", "<!-- artidezi");
+        assert_eq!(lowercase.matches("<!-- artidezi").count(), 1, "{body}");
+        assert_eq!(
+            standalone_marker(&body),
+            Some("<!-- artidezi:improvement:att_1:0 -->")
+        );
+        let comment = covered_comment(
+            "Again <!-- artidezi:improvement:att_1:1 -->",
+            &found,
+            "att_1:2",
+        );
+        assert_eq!(comment.matches("<!-- artidezi").count(), 1);
     }
 }

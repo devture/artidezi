@@ -45,6 +45,13 @@ fn rejection(problems: Vec<String>) -> FindingsSettlement {
 /// The start of every marker ArtiDezi puts on its improvement issues and comments.
 pub(crate) const MARKER_PREFIX: &str = "<!-- artidezi:improvement:";
 
+/// The improvement marker of a body ArtiDezi wrote: its last line, on its own. Markers anywhere
+/// else are never ArtiDezi's, since the text it renders around them cannot carry one.
+pub(crate) fn standalone_marker(body: &str) -> Option<&str> {
+    let last = body.trim_end().rsplit('\n').next()?.trim();
+    (last.starts_with(MARKER_PREFIX) && last.ends_with(" -->")).then_some(last)
+}
+
 /// At most `limit` bytes of `text`, cut at a character boundary, and whether it was cut.
 fn prefix(text: &str, limit: usize) -> (String, bool) {
     if text.len() <= limit {
@@ -58,8 +65,8 @@ fn prefix(text: &str, limit: usize) -> (String, bool) {
 }
 
 fn snapshot_issue(issue: artidezi_forge::Issue, bot_login: &str) -> SnapshotIssue {
-    let opened_by_artidezi =
-        issue.author.login.eq_ignore_ascii_case(bot_login) && issue.body.contains(MARKER_PREFIX);
+    let opened_by_artidezi = issue.author.login.eq_ignore_ascii_case(bot_login)
+        && standalone_marker(&issue.body).is_some();
     let (body, body_truncated) = prefix(&issue.body, SNAPSHOT_MAX_BODY_BYTES);
     SnapshotIssue {
         number: issue.number,
@@ -377,7 +384,7 @@ mod tests {
             created_at: Timestamp::now(),
             updated_at: Timestamp::now(),
         };
-        let long = format!("{}é{marker}", "x".repeat(SNAPSHOT_MAX_BODY_BYTES - 1));
+        let long = format!("{}é\n\n{marker}", "x".repeat(SNAPSHOT_MAX_BODY_BYTES - 1));
         let own = snapshot_issue(forge_issue("ArtiDezi[bot]", long), "artidezi[bot]");
         assert!(own.opened_by_artidezi);
         assert!(own.body_truncated);
@@ -386,5 +393,14 @@ mod tests {
         assert!(!theirs.opened_by_artidezi);
         let unmarked = snapshot_issue(forge_issue("artidezi[bot]", "Hi".into()), "artidezi[bot]");
         assert!(!unmarked.opened_by_artidezi);
+        // Only the marker on its own last line counts.
+        let quoted = format!("See `{marker}` there.\n\nMore.");
+        let quoted = snapshot_issue(forge_issue("artidezi[bot]", quoted), "artidezi[bot]");
+        assert!(!quoted.opened_by_artidezi);
+        assert_eq!(
+            standalone_marker(&format!("Body\r\n\r\n{marker}\r\n")),
+            Some(marker.as_str())
+        );
+        assert_eq!(standalone_marker(&format!("{marker}\nAfter")), None);
     }
 }

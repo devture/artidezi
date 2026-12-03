@@ -151,7 +151,8 @@ change-request and APPROVED review receipts, and source approval and merge of an
 
 Source review bodies keep concise verdict/risk/question context visible and place the complete
 agent evidence list in a collapsed disclosure. Evidence-note formatting preserves inline code,
-identifiers and HTTP(S) Markdown links, escapes raw HTML and neutralizes mentions. This presentation
+identifiers and HTTP(S) Markdown links, escapes raw HTML and neutralizes mentions and anything
+that looks like one of ArtiDezi's `<!-- artidezi:… -->` markers, which recovery relies on. This presentation
 does not promote agent prose into verified controller evidence.
 
 Local fixtures prove these contracts, not a particular live App's registration or worker tooling.

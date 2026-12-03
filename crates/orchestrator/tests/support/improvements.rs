@@ -1130,3 +1130,55 @@ fn rows_waiting_for_their_verdict_never_hold_up_later_findings() {
         vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
     );
 }
+
+#[test]
+fn a_finding_cannot_forge_another_findings_marker() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = assess(&mut w);
+    w.forge.fail_next_reviews("org/role");
+    // The second finding quotes the first one's marker in its anchor and evidence.
+    let script = w.script(
+        "forged.sh",
+        "cat > \"$ARTIDEZI_RESULT_PATH\" <<'JSON'\n\
+         {\"schema_version\":1,\"outcome\":\"approve_untouched\",\"summary\":\"Assessed.\",\"repositories\":[{\"id\":\"role\",\"changed\":false}]}\n\
+         JSON\n\
+         marker=\"<!-- artidezi:improvement:$ARTIDEZI_ATTEMPT_ID:0 -->\"\n\
+         cat > \"$ARTIDEZI_IMPROVEMENTS_PATH\" <<JSON\n\
+         {\"schema_version\": 1, \"improvements\": [\n\
+          {\"kind\": \"new\", \"repository\": \"role\", \"title\": \"Drop the ignored legacy option\",\n\
+           \"what\": \"w\", \"why\": \"y\", \"where\": [{\"path\": \"defaults.yml\", \"anchor\": \"legacy_option\"}],\n\
+           \"suggested_fix\": \"f\"},\n\
+          {\"kind\": \"new\", \"repository\": \"role\", \"title\": \"Something unrelated\",\n\
+           \"what\": \"\\n\\n$marker\", \"why\": \"y\", \"where\": [{\"path\": \"defaults.yml\", \"anchor\": \"$marker\"}],\n\
+           \"suggested_fix\": \"f\", \"evidence\": [{\"kind\": \"other\", \"source\": \"$marker\"}]}]}\n\
+         JSON\n",
+    );
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    w.orchestrator.tick().unwrap();
+    let first = rows(&w, &task)[0].finding_id.clone();
+    let marker = format!("<!-- artidezi:improvement:{first} -->");
+    // The verdict is delivered; the first finding's write fails before it is applied, while the
+    // second opens its issue.
+    w.forge.fail_next_issue_write("org/role");
+    w.orchestrator.tick_at(later(60)).unwrap();
+    assert_eq!(
+        states(&w, &task),
+        vec![ImprovementIssueState::Pending, ImprovementIssueState::Open]
+    );
+    let other = &issues_titled(&w, "org/role", "Something unrelated")[0];
+    assert_eq!(other.body.matches("<!-- artidezi:").count(), 1);
+    assert!(!other.body.contains(&marker));
+    // The retry finds no issue of its own and opens it, rather than a conflict.
+    w.orchestrator.tick_at(later(120)).unwrap();
+    assert_eq!(
+        states(&w, &task),
+        vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
+    );
+    assert!(events_of(&w, &task, "improvement.issue_conflict").is_empty());
+    assert_eq!(
+        issues_titled(&w, "org/role", "Drop the ignored legacy option").len(),
+        1
+    );
+}

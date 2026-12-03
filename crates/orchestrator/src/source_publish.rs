@@ -57,7 +57,27 @@ pub(crate) fn limited(text: &str, limit: usize) -> String {
         value.push('…');
     }
     // Agent prose must not send unsolicited mentions to repository participants.
-    value.replace('@', "@\u{200b}")
+    neutralize_markers(&value.replace('@', "@\u{200b}"))
+}
+
+/// Breaks every HTML comment in `text` that starts like one of ArtiDezi's markers
+/// (`<!-- artidezi:…`), so untrusted text can never carry a marker that recovery would read as
+/// the controller's. A zero-width space after `<!` keeps the text visible as it was.
+pub(crate) fn neutralize_markers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("<!--") {
+        let (before, comment) = rest.split_at(index);
+        out.push_str(before);
+        let content = comment[4..].trim_start();
+        let reserved = content
+            .get(..8)
+            .is_some_and(|word| word.eq_ignore_ascii_case("artidezi"));
+        out.push_str(if reserved { "<!\u{200b}--" } else { "<!--" });
+        rest = &comment[4..];
+    }
+    out.push_str(rest);
+    out
 }
 /// Names an adaptation after the source pull request it replaces. The series usually starts with
 /// the source's own commit, so its subject alone would repeat the source title in PR lists.
@@ -171,7 +191,7 @@ pub(crate) fn inline_code(value: &str, limit: usize) -> String {
 }
 
 fn safe_url(value: &str) -> String {
-    value
+    neutralize_markers(value)
         .trim()
         .chars()
         .map(|character| match character {
@@ -184,7 +204,8 @@ fn safe_url(value: &str) -> String {
 }
 
 fn evidence_source(source: &str, repository: &ResolvedRepository) -> String {
-    let source = source.trim();
+    let source = neutralize_markers(source.trim());
+    let source = source.as_str();
     if !(source.starts_with("https://") || source.starts_with("http://")) {
         return inline_code(source, 500);
     }
@@ -1686,7 +1707,7 @@ mod tests {
             4096,
         );
         assert!(prose.contains("Ask @\u{200b}ann.\n\n"));
-        assert!(prose.contains("&lt;!-- artidezi:improvement:x --&gt;"));
+        assert!(prose.contains("&lt;!\u{200b}-- artidezi:improvement:x --&gt;"));
         assert!(prose.contains("[notes](https://example.org/n)"));
         assert!(prose.contains("[local]\u{200b}(README.md)"));
         assert!(prose.contains("[bad]\u{200b}( javascript:"));

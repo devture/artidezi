@@ -164,7 +164,9 @@ task produce new attempts and therefore new IDs, so a marker never names two dif
 ## Opening issues
 
 The controller renders every issue body itself from the structured fields, with the same
-sanitizing as reviews (mentions neutralized, raw HTML escaped, links limited to HTTP(S)):
+sanitizing as reviews (mentions neutralized, raw HTML escaped, links limited to HTTP(S), and every
+HTML comment starting like `<!-- artidezi:` in a field broken with a zero-width space, so no field
+can carry a marker):
 
 - a first line naming the change it was found on and its assessed commit, and saying the change was
   not held back;
@@ -173,7 +175,7 @@ sanitizing as reviews (mentions neutralized, raw HTML escaped, links limited to 
 - the evidence in a collapsed `<details>` block, as in reviews;
 - "ArtiDezi will open a PR that fixes this issue once #N lands. Close the issue to skip it." (for
   report-only issues: "ArtiDezi does not change this repository.");
-- a marker `<!-- artidezi:improvement:<finding id> -->`.
+- a marker `<!-- artidezi:improvement:<finding id> -->` on its own last line.
 
 ### Reporting is its own delivery
 
@@ -213,7 +215,8 @@ For each due row, after the [authority checks](#authority):
 3. It records `improvement.issue_opened` with number and URL, and the row becomes `open`.
 
 A retry after an interrupted request first looks for an issue by the bot carrying the finding's
-marker in any state, updated since the plan. An issue counts as this row's only when its author,
+marker in any state, updated since the plan. Only a marker on the body's own last line counts; a
+marker anywhere else is never ArtiDezi's. An issue counts as this row's only when its author,
 marker and title equal the plan; a marker found on a different title stops the row as `conflict`
 (`improvement.issue_conflict`) for a person.
 Temporary forge failures retry on the [delivery retry](lifecycle.md#delivery-retries) schedule,
@@ -221,7 +224,7 @@ counted per row (`improvement.retry_scheduled`; waiting for a known forge backof
 Permanent failures, and temporary ones once the retries are used, record `improvement.issue_failed`
 and give a **Fix needs attention** item. A `covered` entry with new evidence on an ArtiDezi issue
 posts one comment with its own plan (`improvement.comment_planned`), receipt
-(`improvement.comment_posted`), marker and the same recovery; a bot comment carrying the marker is
+(`improvement.comment_posted`), marker and the same recovery; a bot comment ending with the marker is
 the receipt. Whether the issue is ArtiDezi's comes from the frozen snapshot (opened by the bot and
 carrying a marker), and the adapter refuses comments on other issues anyway. A `covered` entry
 without new evidence, or naming someone else's issue, becomes `covered` without a write
