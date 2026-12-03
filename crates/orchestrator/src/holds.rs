@@ -184,7 +184,7 @@ impl Orchestrator {
     /// durably, bound to an exact commit and looked up before it is repeated. Direct pushes are not.
     fn delivery_repeatable(&self, task: &Task) -> bool {
         match task.kind {
-            TaskKind::PullRequest => true,
+            TaskKind::PullRequest | TaskKind::Improvement => true,
             TaskKind::Manual => matches!(
                 task.delivery_mode,
                 DeliveryMode::MergeRequest | DeliveryMode::MergeRequestWithAutomerge

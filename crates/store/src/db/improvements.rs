@@ -27,7 +27,7 @@ fn findings_from_row(row: &Row<'_>) -> rusqlite::Result<ImprovementFindings> {
 const ISSUE_COLUMNS: &str = "finding_id, task_id, attempt_id, entry_index, project, repository_id,
     forge, forge_api_base_url, forge_bot_login, remote, kind, entry, covered_issue, title, state,
     issue_number, issue_url, retry_count, declined, fix_task_id, created_at, updated_at,
-    next_attempt_at";
+    next_attempt_at, gate, fix_queued_at, fixed, close_comment, observed_at, observation";
 
 fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<ImprovementIssue> {
     Ok(ImprovementIssue {
@@ -57,8 +57,26 @@ fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<ImprovementIssue> {
             .get::<_, Option<String>>(22)?
             .map(|at| parse_ts(&at))
             .transpose()?,
+        gate: row
+            .get::<_, Option<String>>(23)?
+            .map(|gate| enum_from_str(&gate))
+            .transpose()?,
+        fix_queued_at: row
+            .get::<_, Option<String>>(24)?
+            .map(|at| parse_ts(&at))
+            .transpose()?,
+        fixed: row.get(25)?,
+        close_comment: row.get(26)?,
+        observed_at: row
+            .get::<_, Option<String>>(27)?
+            .map(|at| parse_ts(&at))
+            .transpose()?,
+        observation: row.get(28)?,
     })
 }
+
+/// A non-terminal task, by its state column.
+const LIVE_TASK: &str = "state NOT IN ('done', 'closed')";
 
 impl ConnectionDb {
     /// Part of the transaction that accepts an attempt's result, for jobs that offered
@@ -236,7 +254,8 @@ impl ConnectionDb {
                 "UPDATE improvement_issues
                  SET state = ?3, issue_number = COALESCE(?4, issue_number),
                      issue_url = COALESCE(?5, issue_url), retry_count = COALESCE(?6, retry_count),
-                     next_attempt_at = ?7, updated_at = ?8
+                     next_attempt_at = ?7, updated_at = ?8,
+                     close_comment = CASE WHEN ?3 = 'open' THEN close_comment END
                  WHERE finding_id = ?1 AND state = ?2 RETURNING task_id, attempt_id",
                 params![
                     finding_id,
@@ -266,6 +285,273 @@ impl ConnectionDb {
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Assessing tasks with fix rows that wait for the assessed change's delivery to settle, by
+    /// their oldest such row.
+    pub fn unsettled_fix_tasks(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT task_id FROM improvement_issues
+             WHERE kind = 'fix' AND state = 'open' AND gate IS NULL AND fixed = 0
+             GROUP BY task_id ORDER BY MIN(id)",
+        )?;
+        Ok(stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Records that the assessed change's delivery settled, for every open fix row of the task
+    /// still waiting for it, in one transaction with its event. They join the admission queue
+    /// together, as one batch. Returns how many rows it settled.
+    pub fn settle_fix_gate(
+        &mut self,
+        task_id: &str,
+        gate: FixGate,
+        payload: serde_json::Value,
+        now: Timestamp,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let settled = tx.execute(
+            "UPDATE improvement_issues SET gate = ?2, fix_queued_at = ?3, updated_at = ?3
+             WHERE task_id = ?1 AND kind = 'fix' AND state = 'open' AND gate IS NULL
+                 AND fixed = 0",
+            params![task_id, enum_to_str(&gate), ts(now)],
+        )?;
+        if settled > 0 {
+            let mut payload = payload;
+            payload["gate"] = enum_to_str(&gate).into();
+            payload["rows"] = settled.into();
+            Self::insert_event(
+                &tx,
+                Some(task_id),
+                None,
+                "orchestrator",
+                "improvement.delivery_settled",
+                payload,
+            )?;
+        }
+        tx.commit()?;
+        Ok(settled)
+    }
+
+    /// Rows of a project that take a fix slot: a fix task that is not terminal, or a recorded fix
+    /// PR that is still open, whatever its task's state. A row counts once.
+    pub fn fix_slots_taken(&self, project: &str) -> Result<u32> {
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM improvement_issues r
+                 WHERE r.project = ?1 AND r.fix_task_id IS NOT NULL AND (
+                     EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.fix_task_id AND t.{LIVE_TASK})
+                     OR EXISTS (SELECT 1 FROM merge_requests m
+                                WHERE m.task_id = r.fix_task_id AND m.state = 'open'))"
+            ),
+            [project],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Rows of a project waiting for a fix task, in admission order: open, fixable, settled, not
+    /// fixed or declined, without a fix task. Consecutive rows sharing their task and queue time
+    /// form one batch.
+    pub fn waiting_fix_rows(&self, project: &str) -> Result<Vec<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues
+             WHERE project = ?1 AND kind = 'fix' AND state = 'open' AND gate IS NOT NULL
+                 AND fixed = 0 AND declined = 0 AND fix_task_id IS NULL
+             ORDER BY fix_queued_at, task_id, entry_index"
+        ))?;
+        Ok(stmt
+            .query_map([project], issue_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Admits one batch: creates each fix task with its first attempt and links it to its row, all
+    /// in one transaction. Nothing is stored when any row is no longer waiting.
+    pub fn admit_fix_batch(&mut self, batch: &[(String, Task, Attempt)]) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        for (finding_id, task, attempt) in batch {
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT task_id, attempt_id FROM improvement_issues
+                     WHERE finding_id = ?1 AND kind = 'fix' AND state = 'open'
+                         AND gate IS NOT NULL AND fixed = 0 AND declined = 0
+                         AND fix_task_id IS NULL",
+                    [finding_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((assessment, attempt_id)) = row else {
+                return Ok(false);
+            };
+            Self::insert_task_in(&tx, task)?;
+            Self::insert_attempt_in(&tx, attempt)?;
+            tx.execute(
+                "UPDATE improvement_issues SET fix_task_id = ?2, retry_count = 0,
+                     next_attempt_at = NULL, observation = NULL, updated_at = ?3
+                 WHERE finding_id = ?1",
+                params![finding_id, task.id, ts(task.created_at)],
+            )?;
+            Self::insert_event(
+                &tx,
+                Some(&assessment),
+                Some(&attempt_id),
+                "orchestrator",
+                "fix.admitted",
+                serde_json::json!({"finding_id": finding_id, "fix_task": task.id}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The row a fix task fixes.
+    pub fn fix_row_of(&self, fix_task_id: &str) -> Result<Option<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues WHERE fix_task_id = ?1"
+        ))?;
+        Ok(stmt.query_row([fix_task_id], issue_from_row).optional()?)
+    }
+
+    /// Changes the fix fields of a row whose current fix task is `fix_task_id` (`None`: whatever
+    /// it is) and records the event on the assessing task, in one transaction. Returns false when
+    /// the row has another fix task now.
+    pub fn change_fix_row(
+        &mut self,
+        finding_id: &str,
+        fix_task_id: Option<&str>,
+        change: &FixRowChange,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let set_comment = change.close_comment.is_some();
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "UPDATE improvement_issues
+                 SET fixed = MAX(fixed, ?3), declined = COALESCE(?4, declined),
+                     close_comment = CASE WHEN ?5 THEN ?6 ELSE close_comment END,
+                     retry_count = CASE WHEN ?5 THEN 0 ELSE retry_count END,
+                     next_attempt_at = CASE WHEN ?5 THEN NULL ELSE next_attempt_at END,
+                     observation = COALESCE(?7, observation), updated_at = ?8
+                 WHERE finding_id = ?1 AND (?2 IS NULL OR fix_task_id = ?2)
+                 RETURNING task_id, attempt_id",
+                params![
+                    finding_id,
+                    fix_task_id,
+                    change.fixed,
+                    change.declined,
+                    set_comment,
+                    change.close_comment.clone().flatten(),
+                    change.observation,
+                    ts(now),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((task_id, attempt_id)) = row else {
+            return Ok(false);
+        };
+        let mut payload = change.payload.clone();
+        payload["finding_id"] = finding_id.into();
+        Self::insert_event(
+            &tx,
+            Some(&task_id),
+            Some(&attempt_id),
+            &change.actor,
+            &change.event,
+            payload,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Queues a new fix task for an open row whose last fix ended without an open fix PR: the
+    /// row leaves its fix task, is no longer declined and joins the queue as a batch of its own.
+    /// Returns false when the row does not qualify.
+    pub fn retry_fix(&mut self, finding_id: &str, actor: &str, now: Timestamp) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let previous: Option<Option<String>> = tx
+            .query_row(
+                "SELECT fix_task_id FROM improvement_issues WHERE finding_id = ?1",
+                [finding_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                &format!(
+                    "UPDATE improvement_issues
+                     SET fix_task_id = NULL, declined = 0, fix_queued_at = ?2,
+                         retry_count = 0, next_attempt_at = NULL, observation = NULL,
+                         updated_at = ?2
+                     WHERE finding_id = ?1 AND kind = 'fix' AND state = 'open' AND fixed = 0
+                         AND (fix_task_id IS NOT NULL OR declined = 1)
+                         AND NOT EXISTS (SELECT 1 FROM tasks t
+                                         WHERE t.id = fix_task_id AND t.{LIVE_TASK})
+                         AND NOT EXISTS (SELECT 1 FROM merge_requests m
+                                         WHERE m.task_id = fix_task_id AND m.state = 'open')
+                     RETURNING task_id, attempt_id"
+                ),
+                params![finding_id, ts(now)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let previous = previous.flatten();
+        let Some((task_id, attempt_id)) = row else {
+            return Ok(false);
+        };
+        Self::insert_event(
+            &tx,
+            Some(&task_id),
+            Some(&attempt_id),
+            actor,
+            "fix.retry_requested",
+            serde_json::json!({"finding_id": finding_id, "previous_fix_task": previous}),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Rows whose issue is not known to be closed, for reconciliation: every opened row.
+    pub fn open_improvement_issues(&self) -> Result<Vec<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues
+             WHERE state = 'open' AND issue_number IS NOT NULL
+             ORDER BY project, forge, remote, id"
+        ))?;
+        Ok(stmt
+            .query_map([], issue_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Notes a reconciliation read on a row, without an event.
+    pub fn observe_improvement_issue(
+        &self,
+        finding_id: &str,
+        observation: Option<&str>,
+        now: Timestamp,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE improvement_issues SET observed_at = ?2, observation = ?3
+             WHERE finding_id = ?1",
+            params![finding_id, ts(now), observation],
+        )?;
+        Ok(())
+    }
+
+    /// Rows with a fix task, whatever their state: those whose fix tasks or fix PRs may need
+    /// the controller's attention.
+    pub fn improvement_issues_with_fixes(&self) -> Result<Vec<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues r
+             WHERE fix_task_id IS NOT NULL AND (
+                 EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.fix_task_id AND t.{LIVE_TASK})
+                 OR EXISTS (SELECT 1 FROM merge_requests m
+                            WHERE m.task_id = r.fix_task_id AND m.state = 'open'))
+             ORDER BY id"
+        ))?;
+        Ok(stmt
+            .query_map([], issue_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn get_improvement_issue(&self, finding_id: &str) -> Result<Option<ImprovementIssue>> {

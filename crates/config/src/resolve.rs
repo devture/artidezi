@@ -59,6 +59,27 @@ pub struct ResolvedProjectPolicy {
     /// Absent on manual tasks, historical tasks and projects without the block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub improvements: Option<crate::model::Improvements>,
+    /// The improvement issue a fix task fixes. Absent on every other task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improvement_fix: Option<ImprovementFix>,
+}
+
+/// What a fix task fixes: one improvement issue ArtiDezi opened, frozen at admission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImprovementFix {
+    pub finding_id: String,
+    /// The assessment that found it.
+    pub assessment_task_id: String,
+    /// The issue's repository, the task's only read_write repository.
+    pub repository_id: String,
+    pub issue_number: u64,
+    pub issue_url: String,
+    /// The issue's title when the task was admitted; fix PRs are named after it.
+    pub issue_title: String,
+    /// The label of the issue, which fix PRs carry too.
+    pub label: String,
+    /// Whether the assessed change landed. When it did not, much of the debt may not exist.
+    pub landed: bool,
 }
 
 /// Trusted source identity and immutable input, resolved by the controller, never by the agent.
@@ -305,6 +326,7 @@ impl Config {
             allowed_outcomes,
             repositories,
             improvements: None,
+            improvement_fix: None,
         })
     }
 }

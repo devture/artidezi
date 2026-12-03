@@ -162,6 +162,70 @@ impl Db {
             .reportable_improvement_issues_of(attempt_id, now, limit)
     }
 
+    pub fn unsettled_fix_tasks(&self) -> Result<Vec<String>> {
+        self.connection().unsettled_fix_tasks()
+    }
+
+    pub fn settle_fix_gate(
+        &self,
+        task_id: &str,
+        gate: FixGate,
+        payload: serde_json::Value,
+        now: Timestamp,
+    ) -> Result<usize> {
+        self.connection()
+            .settle_fix_gate(task_id, gate, payload, now)
+    }
+
+    pub fn fix_slots_taken(&self, project: &str) -> Result<u32> {
+        self.connection().fix_slots_taken(project)
+    }
+
+    pub fn waiting_fix_rows(&self, project: &str) -> Result<Vec<ImprovementIssue>> {
+        self.connection().waiting_fix_rows(project)
+    }
+
+    pub fn admit_fix_batch(&self, batch: &[(String, Task, Attempt)]) -> Result<bool> {
+        self.connection().admit_fix_batch(batch)
+    }
+
+    pub fn fix_row_of(&self, fix_task_id: &str) -> Result<Option<ImprovementIssue>> {
+        self.connection().fix_row_of(fix_task_id)
+    }
+
+    pub fn change_fix_row(
+        &self,
+        finding_id: &str,
+        fix_task_id: Option<&str>,
+        change: &FixRowChange,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.connection()
+            .change_fix_row(finding_id, fix_task_id, change, now)
+    }
+
+    pub fn retry_fix(&self, finding_id: &str, actor: &str, now: Timestamp) -> Result<bool> {
+        self.connection().retry_fix(finding_id, actor, now)
+    }
+
+    pub fn open_improvement_issues(&self) -> Result<Vec<ImprovementIssue>> {
+        self.connection().open_improvement_issues()
+    }
+
+    pub fn observe_improvement_issue(
+        &self,
+        finding_id: &str,
+        observation: Option<&str>,
+        now: Timestamp,
+    ) -> Result<()> {
+        self.connection()
+            .observe_improvement_issue(finding_id, observation, now)
+    }
+
+    pub fn improvement_issues_with_fixes(&self) -> Result<Vec<ImprovementIssue>> {
+        self.connection().improvement_issues_with_fixes()
+    }
+
     pub fn change_improvement_issue(
         &self,
         finding_id: &str,

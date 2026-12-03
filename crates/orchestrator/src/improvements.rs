@@ -322,6 +322,12 @@ impl Orchestrator {
                 fix_task_id: None,
                 created_at: now,
                 updated_at: now,
+                gate: None,
+                fix_queued_at: None,
+                fixed: false,
+                close_comment: None,
+                observed_at: None,
+                observation: None,
             });
         }
         Ok(FindingsSettlement::Processed(issues))

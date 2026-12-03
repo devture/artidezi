@@ -18,6 +18,8 @@ pub enum TaskKind {
     Renovate,
     /// Assessment of a PR selected by a configured discovery handler.
     PullRequest,
+    /// A fix of one improvement issue ArtiDezi opened, in a PR of its own.
+    Improvement,
 }
 
 /// Persistent source tracking. Human holds and budgets survive new tasks and restarts.
@@ -1380,6 +1382,29 @@ pub enum ImprovementIssueState {
     Failed,
     /// The finding's marker is on a forge item that does not match the plan; a person decides.
     Conflict,
+    /// ArtiDezi's issue was closed.
+    Closed,
+    /// ArtiDezi's issue is open but no longer carries the label.
+    Unlabelled,
+    /// ArtiDezi's issue was deleted or moved to another repository.
+    Gone,
+}
+
+impl ImprovementIssueState {
+    /// The issue ended: fix scheduling stops for good and the row's fixes are retired.
+    pub fn issue_ended(self) -> bool {
+        matches!(self, Self::Closed | Self::Unlabelled | Self::Gone)
+    }
+}
+
+/// How the delivery of the change an improvement was found on settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixGate {
+    /// An adaptation or the source itself was merged.
+    Landed,
+    /// The source closed unmerged and no adaptation was merged.
+    NotLanded,
 }
 
 /// One accepted finding, keyed by its immutable finding ID `<attempt id>:<index>`.
@@ -1405,10 +1430,23 @@ pub struct ImprovementIssue {
     pub retry_count: u32,
     /// When a pending row whose last write failed temporarily may try again.
     pub next_attempt_at: Option<Timestamp>,
+    /// A fix PR of this row was closed unmerged; no fix task starts until someone tries again.
     pub declined: bool,
+    /// The row's current fix task, if one was admitted.
     pub fix_task_id: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// Set once the assessed change's delivery settled; fixes wait for it.
+    pub gate: Option<FixGate>,
+    /// When the row joined the admission queue; rows that share it form one batch.
+    pub fix_queued_at: Option<Timestamp>,
+    /// A fix PR merged: fix scheduling has ended for good.
+    pub fixed: bool,
+    /// A pending close of the issue, with the comment that precedes it.
+    pub close_comment: Option<String>,
+    /// The last time reconciliation read the issue, and what it found when that was not plain.
+    pub observed_at: Option<Timestamp>,
+    pub observation: Option<String>,
 }
 
 impl ImprovementIssue {
@@ -1430,6 +1468,36 @@ pub struct ImprovementIssueChange {
     pub event: String,
     /// The event's payload; the finding ID is added to it.
     pub payload: serde_json::Value,
+}
+
+/// A change of a row's fix fields and the event that records it on the assessing task.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FixRowChange {
+    /// Sets `fixed`; it is never cleared.
+    pub fixed: bool,
+    pub declined: Option<bool>,
+    /// Replaces the pending issue close (`Some(None)` clears it) and restarts its retries.
+    pub close_comment: Option<Option<String>>,
+    pub observation: Option<String>,
+    pub actor: String,
+    pub event: String,
+    /// The event's payload; the finding ID is added to it.
+    pub payload: serde_json::Value,
+}
+
+impl FixRowChange {
+    /// A change that only records `event`.
+    pub fn event(event: &str, payload: serde_json::Value) -> Self {
+        Self {
+            fixed: false,
+            declined: None,
+            close_comment: None,
+            observation: None,
+            actor: "orchestrator".into(),
+            event: event.into(),
+            payload,
+        }
+    }
 }
 
 /// How processing settles a pending findings document.

@@ -1248,6 +1248,12 @@ fn accepted_findings_settle_once_with_each_finding_id_once() {
         fix_task_id: None,
         created_at: now,
         updated_at: now,
+        gate: None,
+        fix_queued_at: None,
+        fixed: false,
+        close_comment: None,
+        observed_at: None,
+        observation: None,
     };
     let settlement = FindingsSettlement::Processed(vec![issue.clone(), issue.clone()]);
     assert!(
