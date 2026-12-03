@@ -1267,6 +1267,71 @@ fn issue_rate_limits_never_hold_up_pull_request_requests() {
 }
 
 #[test]
+fn improvement_reporting_reads_pull_requests_on_its_own_lane() {
+    let fixture = fixture();
+    let forge = fixture.forge();
+    let lane = crate::improvement_client(&forge);
+    // Its own token, renewed through the lane, and no checks.
+    let pull = lane.get_merge_request("org/app", 33).unwrap();
+    assert_eq!(pull.check_results, None);
+    assert_eq!(fixture.state.lock().unwrap().issued, 1);
+    assert!(
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|r| !r.path.contains("/status") && !r.path.contains("/check-runs"))
+    );
+    forge.get_merge_request("org/app", 33).unwrap();
+    assert_eq!(fixture.state.lock().unwrap().issued, 2);
+
+    // A rate limit of a delivery check sets only the lane's backoff.
+    let retry = (Timestamp::now() + SignedDuration::from_mins(10)).unix_seconds();
+    let mut reply = Reply::new(
+        403,
+        json!({"message": "You have exceeded a secondary rate limit"}),
+    );
+    reply
+        .headers
+        .insert("x-ratelimit-reset".into(), retry.to_string());
+    let reviews = "/repos/org/app/pulls/33/reviews?per_page=100&page=1";
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .overrides
+        .insert(reviews.into(), reply);
+    assert!(matches!(
+        lane.list_reviews("org/app", 33),
+        Err(ForgeError::RetryAfter {
+            cause: RetryCause::RateLimit,
+            ..
+        })
+    ));
+    assert_eq!(forge.retry_after(), None);
+    assert!(forge.issue_retry_after().unwrap().unix_seconds() >= retry);
+    // Pull request work goes on, while the lane waits without sending anything.
+    fixture.state.lock().unwrap().overrides.remove(reviews);
+    forge.list_reviews("org/app", 33).unwrap();
+    let count = fixture.state.lock().unwrap().requests.len();
+    for result in [
+        lane.get_merge_request("org/app", 33).map(drop),
+        lane.proposals_for_branch("org/app", "artidezi/x").map(drop),
+    ] {
+        assert!(matches!(
+            result,
+            Err(ForgeError::RetryAfter {
+                cause: RetryCause::Backoff,
+                ..
+            })
+        ));
+    }
+    assert_eq!(fixture.state.lock().unwrap().requests.len(), count);
+}
+
+#[test]
 fn issue_writes_refuse_issues_artidezi_did_not_open_and_dropped_labels() {
     let fixture = fixture();
     {

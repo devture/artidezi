@@ -617,6 +617,9 @@ impl ForgeAdapter for FakeForge {
     fn issue_retry_after(&self) -> Option<Timestamp> {
         self.state.lock().unwrap().issue_backoff
     }
+    fn improvement_client(&self) -> Option<Box<dyn ImprovementClient + '_>> {
+        Some(Box::new(FakeLane(self)))
+    }
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
         self.issue_lane()?;
         let state = self.observe(remote)?;
@@ -1097,6 +1100,56 @@ impl ForgeAdapter for FakeForge {
             .tags
             .insert((remote.to_owned(), name.to_owned()), commit.clone());
         Ok(())
+    }
+}
+
+/// Improvement reporting's lane, as on GitHub: its pull request reads also go through the issue
+/// lane's delay, rate limit and backoff.
+struct FakeLane<'a>(&'a FakeForge);
+
+impl ImprovementClient for FakeLane<'_> {
+    fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
+        self.0.issue_lane()?;
+        self.0.get_merge_request(remote, number)
+    }
+    fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<MergeRequestReview>> {
+        self.0.issue_lane()?;
+        self.0.list_reviews(remote, number)
+    }
+    fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>> {
+        self.0.issue_lane()?;
+        self.0.proposals_for_branch(remote, branch)
+    }
+    fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
+        self.0.list_open_issues_with_label(remote, label)
+    }
+    fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
+        self.0.get_issue(remote, number)
+    }
+    fn find_own_issues_with_marker(
+        &self,
+        remote: &str,
+        marker: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        self.0.find_own_issues_with_marker(remote, marker, since)
+    }
+    fn list_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<IssueComment>> {
+        self.0.list_issue_comments(remote, number, since)
+    }
+    fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
+        self.0.create_issue(remote, issue)
+    }
+    fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment> {
+        self.0.comment_on_issue(remote, number, body)
+    }
+    fn close_issue(&self, remote: &str, number: u64) -> Result<Issue> {
+        self.0.close_issue(remote, number)
     }
 }
 

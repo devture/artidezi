@@ -193,11 +193,14 @@ and the task completes, waits or is held exactly as without the feature.
 The step runs last in each maintenance pass, after holds, delivery retries, CI resumptions,
 reconciliation and discovery, so a slow issue forge never delays a verdict in the same pass. It is
 bounded: at most 8 rows per pass, and no row starts once the pass spent 20 seconds on reporting;
-the rest waits for the next pass, oldest first. Issue requests also have a backoff of their own. On
-GitHub they use a separate HTTP lane: a rate limit or refusal of an issue request sets only that
-lane's backoff, stored beside the forge's own (as `<forge>#issues`), and the requests for pull
-requests and verdicts never wait for it. Issue requests do wait for the forge's own backoff, so
-they never spend a rate limit that a delivery waits for. Forgejo and Gitea keep no backoff.
+the rest waits for the next pass, oldest first. Every request of the step, issue requests and the
+pull request reads of its delivery check below alike, also has a backoff of its own. On GitHub the
+adapter hands the step a client on a separate HTTP lane with its own token cache, so even token
+renewals go through it: a rate limit or refusal there sets only that lane's backoff, stored beside
+the forge's own (as `<forge>#issues`), and the requests for pull requests and verdicts never wait
+for it. The lane does wait for the forge's own backoff, so it never spends a rate limit that a
+delivery waits for. The issue snapshot of task preparation uses the same lane. Forgejo and Gitea
+keep no backoff.
 
 A pending row becomes due once its assessment delivered its verdict: `assessment.published`,
 `source.merge_accepted` or `source.merge_observed` of the row's attempt, or a recorded receipt for
@@ -214,8 +217,9 @@ which counts as delivery. A failed read, temporary or not (a deleted repository,
 leaves the rows pending on the [delivery retry](lifecycle.md#delivery-retries) schedule, counted
 per row together with their write retries (`improvement.retry_scheduled`), so the check is not
 repeated on every pass; once the retries are used, the rows are superseded with the reason that the
-delivery could not be confirmed (`improvement.superseded` with `delivery: unconfirmed`). These reads are
-pull request reads, so unlike the issue requests they share the forge's backoff. Dry-run tasks record their rows as `would_open` and are never
+delivery could not be confirmed (`improvement.superseded` with `delivery: unconfirmed`). These reads
+use the step's lane like its issue requests; pull requests are read without their checks.
+Dry-run tasks record their rows as `would_open` and are never
 due.
 
 Each pass goes through the attempts with pending rows by their oldest row and decides once per

@@ -216,10 +216,14 @@ impl Orchestrator {
             .ok_or_else(|| OrchestratorError::Invalid(format!("unknown forge {name}")))
     }
 
-    /// The forge's adapter for improvement issue requests. They wait for the forge's backoff
-    /// and for their own, which only their requests set (see [`issue_backoff_key`]), so that
-    /// issue work never holds up pull request work.
-    pub(crate) fn issue_forge(&self, name: &str) -> Result<&dyn ForgeAdapter> {
+    /// The forge's client for improvement reporting, for its issue requests and the pull request
+    /// reads of its delivery checks. They wait for the forge's backoff and for their own, which
+    /// only their requests set (see [`issue_backoff_key`]), so that improvement work never holds
+    /// up pull request work.
+    pub(crate) fn improvement_forge(
+        &self,
+        name: &str,
+    ) -> Result<Box<dyn artidezi_forge::ImprovementClient + '_>> {
         for key in [name.to_owned(), issue_backoff_key(name)] {
             if let Some(retry_at) = self.db.forge_retry_after(&key)?
                 && retry_at > Timestamp::now()
@@ -231,7 +235,19 @@ impl Orchestrator {
                 .into());
             }
         }
-        self.forge_adapter(name)
+        Ok(artidezi_forge::improvement_client(
+            self.forge_adapter(name)?,
+        ))
+    }
+
+    /// Persists only the improvement lanes' backoffs: what improvement reporting may set.
+    pub(crate) fn persist_improvement_backoffs(&self) -> Result<()> {
+        for (name, adapter) in &self.forges {
+            if let Some(retry_at) = adapter.issue_retry_after() {
+                self.db.defer_forge(&issue_backoff_key(name), retry_at)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn persist_forge_backoffs(&self) -> Result<()> {

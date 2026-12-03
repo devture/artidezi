@@ -259,8 +259,8 @@ impl Orchestrator {
                 }
             }
         }
-        // Only issue requests ran here, so this records only their own backoff.
-        self.persist_forge_backoffs()?;
+        // Every request here used the improvement lane, which never sets the forge's own backoff.
+        self.persist_improvement_backoffs()?;
         Ok(errors)
     }
 
@@ -531,7 +531,7 @@ impl Orchestrator {
             // An earlier request may have opened the issue and lost the response.
             let title = plan.payload["title"].as_str().unwrap_or_default();
             let marked: Vec<_> = self
-                .issue_forge(&row.forge)?
+                .improvement_forge(&row.forge)?
                 .find_own_issues_with_marker(&row.remote, &marker, plan.at)?
                 .into_iter()
                 .filter(|issue| standalone_marker(&issue.body) == Some(marker.as_str()))
@@ -555,7 +555,7 @@ impl Orchestrator {
         }
         let title = issue_title(finding);
         if let Some(duplicate) = self
-            .issue_forge(&row.forge)?
+            .improvement_forge(&row.forge)?
             .list_open_issues_with_label(&row.remote, &label)?
             .into_iter()
             .find(|issue| issue.title == title)
@@ -595,7 +595,7 @@ impl Orchestrator {
                 }),
             )?;
         }
-        let issue = self.issue_forge(&row.forge)?.create_issue(
+        let issue = self.improvement_forge(&row.forge)?.create_issue(
             &row.remote,
             &NewIssue {
                 title: plan
@@ -633,7 +633,7 @@ impl Orchestrator {
         };
         let plan = self.improvement_plan(row, COMMENT_PLANNED)?;
         if let Some(plan) = &plan {
-            let comments = self.issue_forge(&row.forge)?.list_issue_comments(
+            let comments = self.improvement_forge(&row.forge)?.list_issue_comments(
                 &row.remote,
                 finding.issue,
                 Some(plan.at),
@@ -679,9 +679,11 @@ impl Orchestrator {
                 }),
             )?;
         }
-        let comment =
-            self.issue_forge(&row.forge)?
-                .comment_on_issue(&row.remote, finding.issue, &body)?;
+        let comment = self.improvement_forge(&row.forge)?.comment_on_issue(
+            &row.remote,
+            finding.issue,
+            &body,
+        )?;
         Ok(posted(&comment))
     }
 

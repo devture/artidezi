@@ -1239,7 +1239,9 @@ impl Orchestrator {
     /// no receipt for, such as a review posted just before a crash. A review counts only with the
     /// plan's exact body at the assessed head, a merge only of the assessed head, and adaptations
     /// only when every planned one exists as planned, in any state. `None` when nothing was
-    /// planned or the forge shows no such delivery; a failed read is an error.
+    /// planned or the forge shows no such delivery; a failed read is an error. Improvement
+    /// reporting asks this, so its reads use that reporting's lane and never set the forge's own
+    /// backoff, which approvals and merges wait for.
     pub(crate) fn observe_unreceipted_delivery(
         &self,
         task: &Task,
@@ -1273,7 +1275,7 @@ impl Orchestrator {
         if let Some(planned) = planned_review {
             let marker = format!("<!-- artidezi:assessment:{} -->", task.id);
             if let Some(review) = self
-                .forge(&repo.forge)?
+                .improvement_forge(&repo.forge)?
                 .list_reviews(&repo.remote, source.number)?
                 .into_iter()
                 .find(|review| {
@@ -1293,7 +1295,7 @@ impl Orchestrator {
             .any(|event| event.kind == "source.merge_planned" && event.payload["head"] == head)
         {
             let current = self
-                .forge(&repo.forge)?
+                .improvement_forge(&repo.forge)?
                 .get_merge_request(&repo.remote, source.number)?;
             if current.state == RemoteState::Merged && current.head_commit == source.input.commit {
                 return Ok(Some(
@@ -1326,7 +1328,7 @@ impl Orchestrator {
                 .ok_or_else(|| invalid("planned repository is absent from frozen policy"))?;
             // A proposal closed or merged since was still delivered.
             let matching = self
-                .forge(&repo.forge)?
+                .improvement_forge(&repo.forge)?
                 .proposals_for_branch(&repo.remote, &plan.branch)?
                 .into_iter()
                 .find(|info| {
@@ -1896,7 +1898,10 @@ mod tests {
             4096,
         );
         assert!(prose.contains("[a](https://example.org/a)"), "{prose}");
-        assert!(prose.contains("[b]( https://example.org/b \"t\")"), "{prose}");
+        assert!(
+            prose.contains("[b]( https://example.org/b \"t\")"),
+            "{prose}"
+        );
         assert!(prose.contains("[c]\u{200b}(../c)"), "{prose}");
         assert!(
             prose.contains("[d]\u{200b}(&lt;https://example.org/d d&gt;)"),
@@ -1919,8 +1924,12 @@ mod tests {
         assert!(note.contains("[a]\u{200b}(../../settings)"));
         assert!(note.contains("[g]\u{200b}: /x"));
         assert!(note.contains("[c](https://example.org)"));
-        let note = plain_note("See [a](<https://example.org/a b>) and [b]: <https://example.org/b>");
-        assert!(note.contains("[a]\u{200b}(&lt;https://example.org/a b&gt;)"), "{note}");
+        let note =
+            plain_note("See [a](<https://example.org/a b>) and [b]: <https://example.org/b>");
+        assert!(
+            note.contains("[a]\u{200b}(&lt;https://example.org/a b&gt;)"),
+            "{note}"
+        );
         assert!(note.contains("[b]: https://example.org/b"), "{note}");
     }
 }

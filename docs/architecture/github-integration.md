@@ -27,7 +27,10 @@ The fixed-origin [HTTP layer](../../crates/forge/src/github/http.rs) permits GET
 issuance and typed publication POST/PATCH/PUT operations. Mutations are never automatically retried. It refuses redirects, bounds responses to 8 MiB, suppresses response/error
 body contents and supports bounded ETag caching. Expired or failed requests cannot return cached
 success. Server retry/reset deadlines are honored in memory and persisted in SQLite
-by discovery/result processing; forced scans still respect that backoff after restart. Poll timing
+by discovery/result processing; forced scans still respect that backoff after restart.
+[Improvement reporting](improvements.md#reporting-is-its-own-delivery) uses a second lane with
+its own backoff and token cache: its rate limits and refusals never delay pull request work, while
+it waits for the shared backoff. Poll timing
 is persisted before contacting the forge. Repository-wide scan errors wait for the configured
 poll interval; failed direct follow-up reads retry on the bounded follow-up cadence.
 Preparation/result failures retain their explicit hold behavior.

@@ -1270,6 +1270,44 @@ fn an_unreadable_forge_leaves_a_retired_tasks_findings_pending() {
 }
 
 #[test]
+fn a_rate_limited_delivery_check_leaves_the_forges_own_backoff_alone() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = assess(&mut w);
+    let number = serde_json::from_str::<serde_json::Value>(&task.policy_snapshot).unwrap()
+        ["source_pull_request"]["number"]
+        .as_u64()
+        .unwrap();
+    w.forge.lose_next_review_response("org/role");
+    let script = agent(&w, "approve_untouched", Some(FINDINGS));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    w.orchestrator.close_task(&task.id, "operator").unwrap();
+    w.forge.close_as_person("org/role", number);
+    // The check's review listing is rate limited, as on GitHub.
+    let until = Timestamp::from_unix_seconds(
+        (Timestamp::now() + SignedDuration::from_hours(2)).unix_seconds(),
+    )
+    .unwrap();
+    w.forge.rate_limit_next_issue_request(until);
+    w.orchestrator.tick().unwrap();
+    assert!(rows(&w, &task).iter().all(|row| {
+        row.state == ImprovementIssueState::Pending
+            && row.next_attempt_at.is_some_and(|at| at >= until)
+    }));
+    // Only reporting's lane waits: approvals and merges do not.
+    assert_eq!(w.orchestrator.db.forge_retry_after("fake").unwrap(), None);
+    assert_eq!(
+        w.orchestrator
+            .db
+            .forge_retry_after(&artidezi_orchestrator::issue_backoff_key("fake"))
+            .unwrap(),
+        Some(until)
+    );
+    assert!(w.orchestrator.forge("fake").is_ok());
+}
+
+#[test]
 fn a_delivery_that_cannot_be_confirmed_supersedes_the_findings_once_the_retries_are_used() {
     let mut w = World::new();
     enable(&mut w, PullRequestMode::Publish);

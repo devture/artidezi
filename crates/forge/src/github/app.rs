@@ -103,16 +103,26 @@ pub struct GithubForge {
     adaptation_merge_repositories: BTreeSet<String>,
     write_tokens: Mutex<BTreeMap<String, Token>>,
     workflow_write_tokens: Mutex<BTreeMap<String, Token>>,
-    /// Repositories where ArtiDezi may write improvement issues, with their own token cache.
+    /// Repositories where ArtiDezi may write improvement issues.
     issue_repositories: IssueWriteRepositories,
-    issue_write_tokens: Mutex<BTreeMap<String, Token>>,
     http: Arc<Http>,
-    /// Every request for improvement issues, so that their rate limits and refusals never set
-    /// the backoff that pull request work waits for. It still waits for that backoff.
+    /// Every request of improvement issues and reporting, so that their rate limits and refusals
+    /// never set the backoff that pull request work waits for. It still waits for that backoff.
     issue_http: Arc<Http>,
+    /// The tokens of `issue_http`'s requests, of every scope, keyed by scope and repository and
+    /// renewed through that lane, so that its renewals never wait for or hold up the others.
+    lane_tokens: Mutex<BTreeMap<String, Token>>,
 }
 
+/// Which HTTP lane a request uses, with its backoff and tokens.
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Shared,
+    /// Improvement issues and reporting; see `GithubForge::issue_http`.
+    Improvements,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TokenScope {
     Read,
     /// Issues as well as pull requests, for attention observation only.
@@ -215,8 +225,8 @@ impl GithubForge {
             write_tokens: Mutex::new(BTreeMap::new()),
             workflow_write_tokens: Mutex::new(BTreeMap::new()),
             issue_repositories: IssueWriteRepositories::default(),
-            issue_write_tokens: Mutex::new(BTreeMap::new()),
             issue_http: Arc::new(Http::lane(api, http.clone())),
+            lane_tokens: Mutex::new(BTreeMap::new()),
             http,
         })
     }
@@ -333,16 +343,33 @@ impl GithubForge {
     }
 
     fn scoped_token(&self, remote: &str, scope: TokenScope) -> Result<String> {
-        let http = if scope == TokenScope::IssueWrite {
-            &self.issue_http
+        let lane = if scope == TokenScope::IssueWrite {
+            Lane::Improvements
         } else {
-            &self.http
+            Lane::Shared
         };
-        self.scoped_token_on(remote, scope, http)
+        self.scoped_token_on(remote, scope, lane)
     }
 
-    /// A token of `scope`, renewed through `http`'s lane.
-    fn scoped_token_on(&self, remote: &str, scope: TokenScope, http: &Http) -> Result<String> {
+    fn lane_http(&self, lane: Lane) -> &Arc<Http> {
+        match lane {
+            Lane::Shared => &self.http,
+            Lane::Improvements => &self.issue_http,
+        }
+    }
+
+    /// Forgets `remote`'s tokens of the improvements lane, of every scope.
+    fn forget_lane_tokens(&self, remote: &str) {
+        let suffix = format!(" {}", remote.to_lowercase());
+        self.lane_tokens
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.ends_with(&suffix));
+    }
+
+    /// A token of `scope` from `lane`'s cache, renewed through that lane.
+    fn scoped_token_on(&self, remote: &str, scope: TokenScope, lane: Lane) -> Result<String> {
+        let http = self.lane_http(lane).as_ref();
         self.remote(remote)?;
         if matches!(
             scope,
@@ -354,15 +381,25 @@ impl GithubForge {
             self.issue_repositories.require(remote)?;
         }
         let remote = remote.to_lowercase();
-        let mut tokens = match scope {
-            TokenScope::Read => self.tokens.lock().unwrap(),
-            TokenScope::ActionsRead => self.actions_tokens.lock().unwrap(),
-            TokenScope::Observation => self.observation_tokens.lock().unwrap(),
-            TokenScope::Publication => self.write_tokens.lock().unwrap(),
-            TokenScope::WorkflowPublication => self.workflow_write_tokens.lock().unwrap(),
-            TokenScope::IssueWrite => self.issue_write_tokens.lock().unwrap(),
+        let (mut tokens, key) = match (lane, scope) {
+            (Lane::Improvements, _) => (
+                self.lane_tokens.lock().unwrap(),
+                format!("{scope:?} {remote}"),
+            ),
+            (_, TokenScope::Read) => (self.tokens.lock().unwrap(), remote.clone()),
+            (_, TokenScope::ActionsRead) => (self.actions_tokens.lock().unwrap(), remote.clone()),
+            (_, TokenScope::Observation) => {
+                (self.observation_tokens.lock().unwrap(), remote.clone())
+            }
+            (_, TokenScope::Publication) => (self.write_tokens.lock().unwrap(), remote.clone()),
+            (_, TokenScope::WorkflowPublication) => {
+                (self.workflow_write_tokens.lock().unwrap(), remote.clone())
+            }
+            (_, TokenScope::IssueWrite) => {
+                return Err(invalid("issue write tokens are issued on their own lane"));
+            }
         };
-        if let Some(token) = tokens.get(&remote)
+        if let Some(token) = tokens.get(&key)
             && token.expires_at > Timestamp::now() + SignedDuration::from_secs(120)
         {
             return Ok(token.value.clone());
@@ -489,7 +526,7 @@ impl GithubForge {
         http.clear_cache();
         let value = reply.token;
         tokens.insert(
-            remote,
+            key,
             Token {
                 value: value.clone(),
                 expires_at: reply.expires_at,
@@ -508,23 +545,24 @@ impl GithubForge {
         scope: TokenScope,
         f: impl FnOnce(&GithubReader) -> Result<T>,
     ) -> Result<T> {
-        self.read_on(remote, scope, &self.http, f)
+        self.read_on(remote, scope, Lane::Shared, f)
     }
 
     /// A read of improvement issues, on their own lane.
     fn issue_read<T>(&self, remote: &str, f: impl FnOnce(&GithubReader) -> Result<T>) -> Result<T> {
-        self.read_on(remote, TokenScope::Observation, &self.issue_http, f)
+        self.read_on(remote, TokenScope::Observation, Lane::Improvements, f)
     }
 
     fn read_on<T>(
         &self,
         remote: &str,
         scope: TokenScope,
-        http: &Arc<Http>,
+        lane: Lane,
         f: impl FnOnce(&GithubReader) -> Result<T>,
     ) -> Result<T> {
+        let http = self.lane_http(lane);
         let reader = GithubReader {
-            token: Some(self.scoped_token_on(remote, scope, http)?),
+            token: Some(self.scoped_token_on(remote, scope, lane)?),
             http: http.clone(),
             conditional: true,
         };
@@ -541,11 +579,15 @@ impl GithubForge {
             f(&reader)
         })();
         if matches!(result, Err(ForgeError::AuthenticationRejected)) {
-            self.tokens.lock().unwrap().remove(&remote.to_lowercase());
-            self.observation_tokens
-                .lock()
-                .unwrap()
-                .remove(&remote.to_lowercase());
+            if lane == Lane::Improvements {
+                self.forget_lane_tokens(remote);
+            } else {
+                self.tokens.lock().unwrap().remove(&remote.to_lowercase());
+                self.observation_tokens
+                    .lock()
+                    .unwrap()
+                    .remove(&remote.to_lowercase());
+            }
             http.clear_cache();
         }
         result
@@ -583,10 +625,7 @@ impl GithubForge {
         let token = self.scoped_token(remote, TokenScope::IssueWrite)?;
         let result = self.issue_http.mutate(method, path, &token, body, expected);
         if matches!(result, Err(ForgeError::AuthenticationRejected)) {
-            self.issue_write_tokens
-                .lock()
-                .unwrap()
-                .remove(&remote.to_lowercase());
+            self.forget_lane_tokens(remote);
             self.issue_http.clear_cache();
         }
         result
@@ -645,13 +684,24 @@ impl GithubForge {
         Ok(self.repositories.iter().cloned().collect())
     }
 
-    fn pull(&self, reader: &GithubReader, remote: &str, number: u64) -> Result<MergeRequestInfo> {
+    /// A pull request, and the checks of an open one when `with_checks`; without them, its checks
+    /// are reported as pending with no results.
+    fn pull(
+        &self,
+        reader: &GithubReader,
+        remote: &str,
+        number: u64,
+        with_checks: bool,
+    ) -> Result<MergeRequestInfo> {
         if number == 0 {
             return Err(invalid("pull request number must be positive"));
         }
         let path = format!("/repos/{remote}/pulls/{number}");
         let source: PullRequest = reader.get(&path)?;
         validate_source(&source, remote, number)?;
+        if !with_checks {
+            return pull_info(source, remote, number, ChecksState::Pending, None);
+        }
         let (checks, check_results) = if source.state == "open" && !source.merged {
             let (statuses, check_runs, summary) =
                 reader.checks(remote, &source.head.sha, |runs| {
@@ -697,27 +747,172 @@ impl GithubForge {
                 "GitHub source changed while reading checks; retry".into(),
             ));
         }
-        let state = match (source.merged, source.state.as_str()) {
-            (true, _) => MergeRequestState::Merged,
-            (false, "open") => MergeRequestState::Open,
-            (false, "closed") => MergeRequestState::Closed,
-            _ => return Err(invalid("GitHub returned an unknown source state")),
-        };
-        Ok(MergeRequestInfo {
-            number,
-            url: format!("https://github.com/{remote}/pull/{number}"),
-            title: source.title,
-            body: source.body.unwrap_or_default(),
-            author_login: source.user.login,
-            source_branch: source.head.name,
-            target_branch: source.base.name,
-            head_commit: CommitSha(source.head.sha),
-            merge_commit: source.merge_commit_sha.map(CommitSha),
-            state,
-            draft: source.draft,
-            checks,
-            check_results,
+        pull_info(source, remote, number, checks, check_results)
+    }
+
+    fn list_reviews_on(
+        &self,
+        lane: Lane,
+        remote: &str,
+        number: u64,
+    ) -> Result<Vec<crate::MergeRequestReview>> {
+        self.read_on(remote, TokenScope::Read, lane, |reader| {
+            let mut result = vec![];
+            let mut seen = BTreeSet::new();
+            for page in 1..=super::MAX_PAGES {
+                let reviews: Vec<ReviewResponse> = reader.get(&format!(
+                    "/repos/{remote}/pulls/{number}/reviews?per_page=100&page={page}"
+                ))?;
+                let count = reviews.len();
+                for review in reviews {
+                    if review.id == 0 || !seen.insert(review.id) {
+                        return Err(invalid("inconsistent GitHub review listing"));
+                    }
+                    if review.state != "PENDING" {
+                        result.push(review.into_review()?);
+                    }
+                }
+                if count < 100 {
+                    return Ok(result);
+                }
+            }
+            Err(invalid("GitHub reviews exceed 1000 entries"))
         })
+    }
+
+    /// Every proposal from `branch`, in any state; with their checks when `with_checks`.
+    fn proposals_for_branch_on(
+        &self,
+        lane: Lane,
+        remote: &str,
+        branch: &str,
+        with_checks: bool,
+    ) -> Result<Vec<MergeRequestInfo>> {
+        self.read_on(remote, TokenScope::Read, lane, |reader| {
+            let owner = remote.split_once('/').unwrap().0;
+            let head: String = format!("{owner}:{branch}")
+                .bytes()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) {
+                        (c as char).to_string()
+                    } else {
+                        format!("%{c:02X}")
+                    }
+                })
+                .collect();
+            let mut result = vec![];
+            let mut seen = BTreeSet::new();
+            for page in 1..=super::MAX_PAGES {
+                #[derive(Deserialize)]
+                struct Listed {
+                    number: u64,
+                }
+                let values: Vec<Listed> = reader.get(&format!(
+                    "/repos/{remote}/pulls?state=all&head={head}&per_page=100&page={page}"
+                ))?;
+                let count = values.len();
+                for value in values {
+                    if value.number == 0 || !seen.insert(value.number) {
+                        return Err(invalid("inconsistent GitHub proposal listing"));
+                    }
+                    let pull = self.pull(reader, remote, value.number, with_checks)?;
+                    if pull.source_branch != branch {
+                        return Err(invalid("GitHub proposal filter returned another branch"));
+                    }
+                    result.push(pull);
+                }
+                if count < 100 {
+                    return Ok(result);
+                }
+            }
+            Err(invalid("GitHub proposal listing exceeds 1000 entries"))
+        })
+    }
+}
+
+fn pull_info(
+    source: PullRequest,
+    remote: &str,
+    number: u64,
+    checks: ChecksState,
+    check_results: Option<Vec<CheckResult>>,
+) -> Result<MergeRequestInfo> {
+    let state = match (source.merged, source.state.as_str()) {
+        (true, _) => MergeRequestState::Merged,
+        (false, "open") => MergeRequestState::Open,
+        (false, "closed") => MergeRequestState::Closed,
+        _ => return Err(invalid("GitHub returned an unknown source state")),
+    };
+    Ok(MergeRequestInfo {
+        number,
+        url: format!("https://github.com/{remote}/pull/{number}"),
+        title: source.title,
+        body: source.body.unwrap_or_default(),
+        author_login: source.user.login,
+        source_branch: source.head.name,
+        target_branch: source.base.name,
+        head_commit: CommitSha(source.head.sha),
+        merge_commit: source.merge_commit_sha.map(CommitSha),
+        state,
+        draft: source.draft,
+        checks,
+        check_results,
+    })
+}
+
+/// Improvement reporting's view of the adapter: every request, token renewals included, uses the
+/// improvements lane, so a rate limit or refusal there never sets the backoff that approvals,
+/// merges and other pull request work wait for. Pull requests are read without their checks.
+struct ImprovementLane<'a> {
+    forge: &'a GithubForge,
+}
+
+impl crate::ImprovementClient for ImprovementLane<'_> {
+    fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
+        self.forge
+            .read_on(remote, TokenScope::Read, Lane::Improvements, |reader| {
+                self.forge.pull(reader, remote, number, false)
+            })
+    }
+    fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<crate::MergeRequestReview>> {
+        self.forge
+            .list_reviews_on(Lane::Improvements, remote, number)
+    }
+    fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>> {
+        self.forge
+            .proposals_for_branch_on(Lane::Improvements, remote, branch, false)
+    }
+    fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
+        self.forge.list_open_issues_with_label(remote, label)
+    }
+    fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
+        self.forge.get_issue(remote, number)
+    }
+    fn find_own_issues_with_marker(
+        &self,
+        remote: &str,
+        marker: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        self.forge
+            .find_own_issues_with_marker(remote, marker, since)
+    }
+    fn list_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<IssueComment>> {
+        self.forge.list_issue_comments(remote, number, since)
+    }
+    fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
+        self.forge.create_issue(remote, issue)
+    }
+    fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment> {
+        self.forge.comment_on_issue(remote, number, body)
+    }
+    fn close_issue(&self, remote: &str, number: u64) -> Result<Issue> {
+        self.forge.close_issue(remote, number)
     }
 }
 
@@ -752,6 +947,9 @@ impl ForgeAdapter for GithubForge {
     }
     fn issue_retry_after(&self) -> Option<Timestamp> {
         self.issue_http.retry_after()
+    }
+    fn improvement_client(&self) -> Option<Box<dyn crate::ImprovementClient + '_>> {
+        Some(Box::new(ImprovementLane { forge: self }))
     }
     fn clone_url(&self, remote: &str) -> String {
         format!("https://github.com/{remote}.git")
@@ -802,7 +1000,7 @@ impl ForgeAdapter for GithubForge {
         Ok(format!("refs/pull/{number}/head"))
     }
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
-        self.read(remote, |reader| self.pull(reader, remote, number))
+        self.read(remote, |reader| self.pull(reader, remote, number, true))
     }
     fn observation_support(&self) -> crate::ObservationSupport {
         crate::ObservationSupport {
@@ -979,49 +1177,11 @@ impl ForgeAdapter for GithubForge {
                 if count < 100 { break; }
                 if page == super::MAX_PAGES { return Err(invalid("GitHub open-source listing exceeds 1000 entries; narrow enrollment")); }
             }
-            numbers.into_iter().map(|n| self.pull(reader, remote, n)).collect()
+            numbers.into_iter().map(|n| self.pull(reader, remote, n, true)).collect()
         })
     }
     fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>> {
-        self.read(remote, |reader| {
-            let owner = remote.split_once('/').unwrap().0;
-            let head: String = format!("{owner}:{branch}")
-                .bytes()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) {
-                        (c as char).to_string()
-                    } else {
-                        format!("%{c:02X}")
-                    }
-                })
-                .collect();
-            let mut result = vec![];
-            let mut seen = BTreeSet::new();
-            for page in 1..=super::MAX_PAGES {
-                #[derive(Deserialize)]
-                struct Listed {
-                    number: u64,
-                }
-                let values: Vec<Listed> = reader.get(&format!(
-                    "/repos/{remote}/pulls?state=all&head={head}&per_page=100&page={page}"
-                ))?;
-                let count = values.len();
-                for value in values {
-                    if value.number == 0 || !seen.insert(value.number) {
-                        return Err(invalid("inconsistent GitHub proposal listing"));
-                    }
-                    let pull = self.pull(reader, remote, value.number)?;
-                    if pull.source_branch != branch {
-                        return Err(invalid("GitHub proposal filter returned another branch"));
-                    }
-                    result.push(pull);
-                }
-                if count < 100 {
-                    return Ok(result);
-                }
-            }
-            Err(invalid("GitHub proposal listing exceeds 1000 entries"))
-        })
+        self.proposals_for_branch_on(Lane::Shared, remote, branch, true)
     }
     fn create_merge_request(
         &self,
@@ -1137,28 +1297,7 @@ impl ForgeAdapter for GithubForge {
         Ok(())
     }
     fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<crate::MergeRequestReview>> {
-        self.read(remote, |reader| {
-            let mut result = vec![];
-            let mut seen = BTreeSet::new();
-            for page in 1..=super::MAX_PAGES {
-                let reviews: Vec<ReviewResponse> = reader.get(&format!(
-                    "/repos/{remote}/pulls/{number}/reviews?per_page=100&page={page}"
-                ))?;
-                let count = reviews.len();
-                for review in reviews {
-                    if review.id == 0 || !seen.insert(review.id) {
-                        return Err(invalid("inconsistent GitHub review listing"));
-                    }
-                    if review.state != "PENDING" {
-                        result.push(review.into_review()?);
-                    }
-                }
-                if count < 100 {
-                    return Ok(result);
-                }
-            }
-            Err(invalid("GitHub reviews exceed 1000 entries"))
-        })
+        self.list_reviews_on(Lane::Shared, remote, number)
     }
     fn create_comment_review(
         &self,

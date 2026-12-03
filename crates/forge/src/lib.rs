@@ -640,6 +640,13 @@ pub trait ForgeAdapter: Send + Sync {
     fn issue_retry_after(&self) -> Option<Timestamp> {
         None
     }
+    /// The client of improvement reporting, for adapters that keep a backoff: every request it
+    /// sends, token renewals included, sets only [`Self::issue_retry_after`]'s backoff and waits
+    /// for both. `None` for adapters without a backoff, whose own methods serve instead; use
+    /// [`improvement_client`] to get either.
+    fn improvement_client(&self) -> Option<Box<dyn ImprovementClient + '_>> {
+        None
+    }
     /// URL the orchestrator's git cache fetches from and pushes to.
     fn clone_url(&self, remote: &str) -> String;
     /// Short-lived credentials for git over HTTPS, if the forge needs them.
@@ -812,6 +819,86 @@ pub trait ForgeAdapter: Send + Sync {
         Err(ForgeError::Unsupported(
             "this forge adapter does not write issues".into(),
         ))
+    }
+}
+
+/// What improvement reporting asks of a forge: issue reads and writes, and the read-only pull
+/// request checks of delivery recovery. Each method behaves like the [`ForgeAdapter`] method of the
+/// same name, except that pull requests may come without their checks (pending, no results).
+pub trait ImprovementClient {
+    fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo>;
+    fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<MergeRequestReview>>;
+    fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>>;
+    fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>>;
+    fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup>;
+    fn find_own_issues_with_marker(
+        &self,
+        remote: &str,
+        marker: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>>;
+    fn list_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<IssueComment>>;
+    fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue>;
+    fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment>;
+    fn close_issue(&self, remote: &str, number: u64) -> Result<Issue>;
+}
+
+/// The client of improvement reporting for `adapter`: its own lane where it has one, otherwise
+/// the adapter's ordinary methods.
+pub fn improvement_client(adapter: &dyn ForgeAdapter) -> Box<dyn ImprovementClient + '_> {
+    adapter
+        .improvement_client()
+        .unwrap_or_else(|| Box::new(SameLane(adapter)))
+}
+
+/// An adapter without a backoff of its own serves improvement reporting with its usual methods.
+struct SameLane<'a>(&'a dyn ForgeAdapter);
+
+impl ImprovementClient for SameLane<'_> {
+    fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo> {
+        self.0.get_merge_request(remote, number)
+    }
+    fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<MergeRequestReview>> {
+        self.0.list_reviews(remote, number)
+    }
+    fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>> {
+        self.0.proposals_for_branch(remote, branch)
+    }
+    fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
+        self.0.list_open_issues_with_label(remote, label)
+    }
+    fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
+        self.0.get_issue(remote, number)
+    }
+    fn find_own_issues_with_marker(
+        &self,
+        remote: &str,
+        marker: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        self.0.find_own_issues_with_marker(remote, marker, since)
+    }
+    fn list_issue_comments(
+        &self,
+        remote: &str,
+        number: u64,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<IssueComment>> {
+        self.0.list_issue_comments(remote, number, since)
+    }
+    fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
+        self.0.create_issue(remote, issue)
+    }
+    fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment> {
+        self.0.comment_on_issue(remote, number, body)
+    }
+    fn close_issue(&self, remote: &str, number: u64) -> Result<Issue> {
+        self.0.close_issue(remote, number)
     }
 }
 
