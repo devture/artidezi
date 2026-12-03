@@ -138,33 +138,50 @@ fn evidence_kind(kind: artidezi_contract::result::EvidenceKind) -> &'static str 
 }
 
 pub(crate) fn plain_note(value: &str) -> String {
-    limited(&value.replace(['\n', '\r'], " "), 600)
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    restrict_links(
+        &limited(&value.replace(['\n', '\r'], " "), 600)
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"),
+    )
 }
 
-/// Agent-written Markdown for a forge page: mentions neutralized, raw HTML escaped and links
-/// limited to HTTP(S).
-pub(crate) fn markdown_prose(value: &str, limit: usize) -> String {
-    let escaped = limited(value, limit)
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+/// Breaks every link destination in HTML-escaped Markdown that is not HTTP(S): inline links and
+/// images (`](…)`) and reference definitions (`[label]: …`, at any indentation and also with
+/// the destination on the next line), which reference links (`[text][label]`, `[label]`) use.
+/// Autolinks and raw HTML cannot form, since `<` is already escaped. A zero-width space between
+/// `]` and `(` or `:` keeps the text but breaks the syntax.
+fn restrict_links(escaped: &str) -> String {
     let mut out = String::with_capacity(escaped.len());
-    let mut rest = escaped.as_str();
-    while let Some(index) = rest.find("](") {
+    let mut rest = escaped;
+    while let Some(index) = rest.find("](").into_iter().chain(rest.find("]:")).min() {
         let (before, after) = rest.split_at(index + 1);
         out.push_str(before);
-        let target = after[1..].trim_start().to_ascii_lowercase();
+        let target = match after.strip_prefix('(') {
+            Some(inline) => inline.trim_start(),
+            // A definition's destination follows on the same line, or it is not checked.
+            None => after[1..].trim_start_matches([' ', '\t']),
+        };
+        let target = target.strip_prefix("&lt;").unwrap_or(target);
+        let target = target.get(..8).unwrap_or(target).to_ascii_lowercase();
         if !(target.starts_with("https://") || target.starts_with("http://")) {
-            // A zero-width space keeps the text but breaks the link.
             out.push('\u{200b}');
         }
         rest = after;
     }
     out.push_str(rest);
     out
+}
+
+/// Agent-written Markdown for a forge page: mentions neutralized, raw HTML escaped and links
+/// limited to HTTP(S).
+pub(crate) fn markdown_prose(value: &str, limit: usize) -> String {
+    restrict_links(
+        &limited(value, limit)
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"),
+    )
 }
 
 pub(crate) fn markdown_label(value: &str, limit: usize) -> String {
@@ -1820,5 +1837,28 @@ mod tests {
         assert!(prose.contains("[notes](https://example.org/n)"));
         assert!(prose.contains("[local]\u{200b}(README.md)"));
         assert!(prose.contains("[bad]\u{200b}( javascript:"));
+
+        // Reference definitions, at any indentation or with the destination on the next line,
+        // are held to the same allowlist; their uses then link nowhere.
+        let prose = markdown_prose(
+            "Read the [guide][g], [g] or [g][].\n\n[g]: ../../settings\n    [h]: /settings \"t\"\n> [i]:\n> ../x\n- [j]:\t<../y>\n[k]: <https://example.org/k>\n[l]: HTTPS://example.org/l",
+            4096,
+        );
+        assert!(prose.contains("[guide][g], [g] or [g][]."));
+        assert!(prose.contains("[g]\u{200b}: ../../settings"));
+        assert!(prose.contains("    [h]\u{200b}: /settings"));
+        assert!(prose.contains("&gt; [i]\u{200b}:\n"));
+        assert!(prose.contains("- [j]\u{200b}:\t&lt;../y&gt;"));
+        assert!(prose.contains("[k]: &lt;https://example.org/k&gt;"));
+        assert!(prose.contains("[l]: HTTPS://example.org/l"));
+        // Autolinks cannot form: their angle brackets are escaped.
+        assert!(markdown_prose("<../../settings>", 100).contains("&lt;../../settings&gt;"));
+
+        // Evidence notes, shared by reviews, hold links to the same allowlist.
+        let note =
+            plain_note("See [a](../../settings), [b][g] [g]: /x and [c](https://example.org).");
+        assert!(note.contains("[a]\u{200b}(../../settings)"));
+        assert!(note.contains("[g]\u{200b}: /x"));
+        assert!(note.contains("[c](https://example.org)"));
     }
 }

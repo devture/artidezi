@@ -239,7 +239,8 @@ Publish mode has three useful outcomes:
 Published reviews keep the verdict, summary, agent-assessed risk and maintainer questions visible.
 The complete evidence list is retained in a collapsed disclosure so a routine review stays compact
 without discarding complex-task evidence. Inline code, identifiers and ordinary HTTP(S) Markdown
-links remain readable; raw HTML in evidence notes is displayed as text, and mentions are neutralized.
+links remain readable; links to anything else in evidence notes do not link, raw HTML in evidence
+notes is displayed as text, and mentions are neutralized.
 
 The source head, eligibility, target/context commits, repository identity and configured write
 scope are checked before each effect. Publication is not atomic across Git and multiple API calls:

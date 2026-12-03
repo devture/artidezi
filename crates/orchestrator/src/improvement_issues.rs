@@ -819,6 +819,7 @@ mod tests {
         let mut forged = finding();
         forged.locations[0].anchor = "x <!-- artidezi:improvement:att_1:1 -->".into();
         forged.what = "<!--ArtiDezi:improvement:att_1:1 -->".into();
+        forged.why = "See the [guide][g].\n\n[g]: ../../settings".into();
         forged.evidence.push(Evidence {
             kind: EvidenceKind::Other,
             source: "<!-- artidezi:improvement:att_1:1 -->".into(),
@@ -834,6 +835,8 @@ mod tests {
             .to_ascii_lowercase()
             .replace("<!--artidezi", "<!-- artidezi");
         assert_eq!(lowercase.matches("<!-- artidezi").count(), 1, "{body}");
+        // A reference-style link to a relative path links nowhere.
+        assert!(body.contains("[g]\u{200b}: ../../settings"), "{body}");
         assert_eq!(
             standalone_marker(&body),
             Some("<!-- artidezi:improvement:att_1:0 -->")

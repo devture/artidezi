@@ -164,7 +164,8 @@ task produce new attempts and therefore new IDs, so a marker never names two dif
 ## Opening issues
 
 The controller renders every issue body itself from the structured fields, with the same
-sanitizing as reviews (mentions neutralized, raw HTML escaped, links limited to HTTP(S), and every
+sanitizing as reviews (mentions neutralized, raw HTML escaped, links limited to HTTP(S) whether
+inline or by reference definition, and every
 HTML comment starting like `<!-- artidezi:` in a field broken with a zero-width space, so no field
 can carry a marker):
 
