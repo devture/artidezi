@@ -54,6 +54,10 @@ pub enum ForgeError {
     /// applied.
     #[error("the request's deadline passed before the forge answered")]
     DeadlineExceeded,
+    /// The caller stopped its requests (see [`Deadline::with_stop`]) before this one was sent.
+    /// Nothing was sent for it, though earlier requests of the same call may have been.
+    #[error("the caller stopped its forge requests before this one was sent")]
+    Stopped,
     #[error("{0}")]
     Other(String),
 }
@@ -77,6 +81,7 @@ impl ForgeError {
             self,
             Self::Temporary(_)
                 | Self::DeadlineExceeded
+                | Self::Stopped
                 | Self::RetryAfter {
                     cause: RetryCause::RateLimit | RetryCause::Backoff,
                     ..
@@ -86,35 +91,72 @@ impl ForgeError {
     }
 }
 
-/// When a caller's forge requests must have ended. Adapters that support it shorten each request's
-/// timeout to what remains and check it before every request, so a paged listing stops between
-/// pages; [`Deadline::NONE`] keeps their usual timeouts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Deadline(Option<std::time::Instant>);
+/// When a caller's forge requests must have ended, and optionally when its caller stopped them.
+/// Adapters that support it shorten each request's timeout to what remains and check it
+/// immediately before every request they send, token renewals and the reads a write makes first
+/// included, so a paged listing stops between pages and a write never follows a stop;
+/// [`Deadline::NONE`] keeps their usual timeouts.
+#[derive(Clone, Default)]
+pub struct Deadline {
+    at: Option<std::time::Instant>,
+    stop: Option<StopCheck>,
+}
+
+/// Whether a caller stopped its requests; see [`Deadline::with_stop`].
+type StopCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+impl std::fmt::Debug for Deadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Deadline")
+            .field("at", &self.at)
+            .field("stop", &self.stop.is_some())
+            .finish()
+    }
+}
 
 impl Deadline {
-    pub const NONE: Self = Self(None);
+    pub const NONE: Self = Self {
+        at: None,
+        stop: None,
+    };
 
     pub fn at(at: std::time::Instant) -> Self {
-        Self(Some(at))
+        Self {
+            at: Some(at),
+            stop: None,
+        }
+    }
+
+    /// The same deadline, whose requests are also refused with [`ForgeError::Stopped`] once
+    /// `stop` returns true. It is asked immediately before every request.
+    pub fn with_stop(self, stop: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            stop: Some(std::sync::Arc::new(stop)),
+            ..self
+        }
     }
 
     pub fn passed(&self) -> bool {
-        self.0.is_some_and(|at| std::time::Instant::now() >= at)
+        self.at.is_some_and(|at| std::time::Instant::now() >= at)
     }
 
-    /// An error once the deadline passed.
+    /// An error once the deadline passed or the caller stopped.
     pub fn check(&self) -> Result<()> {
         if self.passed() {
             return Err(ForgeError::DeadlineExceeded);
+        }
+        if self.stop.as_ref().is_some_and(|stop| stop()) {
+            return Err(ForgeError::Stopped);
         }
         Ok(())
     }
 
     /// The timeout of the next request: `limit`, or less when the deadline is nearer; an error
-    /// once it passed, so that no request starts.
+    /// once it passed or the caller stopped, so that no request starts. Call it immediately
+    /// before each request.
     pub fn timeout(&self, limit: std::time::Duration) -> Result<std::time::Duration> {
-        let Some(at) = self.0 else {
+        self.check()?;
+        let Some(at) = self.at else {
             return Ok(limit);
         };
         let left = at.saturating_duration_since(std::time::Instant::now());
@@ -951,7 +993,7 @@ pub fn improvement_client(
     deadline: Deadline,
 ) -> Box<dyn ImprovementClient + '_> {
     adapter
-        .improvement_client(deadline)
+        .improvement_client(deadline.clone())
         .unwrap_or_else(|| Box::new(SameLane(adapter, deadline)))
 }
 

@@ -77,6 +77,8 @@ struct State {
     issue_delay: std::time::Duration,
     /// Issues per page of a labelled issue listing; one page when zero.
     issue_page_size: usize,
+    /// Runs while each issue read is answered; see [`FakeForge::during_issue_reads`].
+    during_issue_reads: Option<Arc<dyn Fn() + Send + Sync>>,
     issue_requests: u64,
 }
 
@@ -490,6 +492,22 @@ impl FakeForge {
         self.state.lock().unwrap().issue_page_size = size;
     }
 
+    /// Runs `during` while each later issue read is answered, as if it happened while the
+    /// request was on its way; reads that a write makes first included.
+    pub fn during_issue_reads(&self, during: impl Fn() + Send + Sync + 'static) {
+        self.state.lock().unwrap().during_issue_reads = Some(Arc::new(during));
+    }
+
+    /// An issue read: the issue lane, then [`Self::during_issue_reads`]'s hook.
+    fn issue_read(&self) -> Result<()> {
+        self.issue_lane()?;
+        let during = self.state.lock().unwrap().during_issue_reads.clone();
+        if let Some(during) = during {
+            during();
+        }
+        Ok(())
+    }
+
     /// The delay, rate limit and backoff every issue request goes through first. A delay longer
     /// than what is left of the deadline times the request out there.
     fn issue_lane(&self) -> Result<()> {
@@ -538,6 +556,13 @@ impl FakeForge {
             ));
         }
         Ok(value)
+    }
+
+    /// The read of an issue's ownership that a write to it sends first, as on GitHub and Forgejo.
+    fn own_issue_read(&self, remote: &str, number: u64) -> Result<()> {
+        self.state.lock().unwrap().issue_writes.require(remote)?;
+        self.issue_read()?;
+        Self::own_issue(&self.state.lock().unwrap(), remote, number).map(|_| ())
     }
 
     /// ArtiDezi's own issue, for a write to it.
@@ -702,7 +727,7 @@ impl ForgeAdapter for FakeForge {
         })))
     }
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
-        self.issue_lane()?;
+        self.issue_read()?;
         let state = self.observe(remote)?;
         let issues: Vec<Issue> = state
             .issues
@@ -723,12 +748,12 @@ impl ForgeAdapter for FakeForge {
             .map_or(1, |full| full + 1);
         drop(state);
         for _ in 1..pages {
-            self.issue_lane()?;
+            self.issue_read()?;
         }
         Ok(issues)
     }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
-        self.issue_lane()?;
+        self.issue_read()?;
         let state = self.observe(remote)?;
         let key = (remote.to_owned(), number);
         if state.inaccessible_issues.contains(&key) {
@@ -750,7 +775,7 @@ impl ForgeAdapter for FakeForge {
         marker: &str,
         since: Timestamp,
     ) -> Result<Vec<Issue>> {
-        self.issue_lane()?;
+        self.issue_read()?;
         let state = self.observe(remote)?;
         Ok(state
             .issues
@@ -770,7 +795,7 @@ impl ForgeAdapter for FakeForge {
         number: u64,
         since: Option<Timestamp>,
     ) -> Result<Vec<IssueComment>> {
-        self.issue_lane()?;
+        self.issue_read()?;
         let state = self.observe(remote)?;
         if !state.issues.contains_key(&(remote.to_owned(), number)) {
             return Err(ForgeError::NotFound {
@@ -814,6 +839,7 @@ impl ForgeAdapter for FakeForge {
         Self::issue_response(&mut state, remote, created)
     }
     fn comment_on_issue(&self, remote: &str, number: u64, body: &str) -> Result<IssueComment> {
+        self.own_issue_read(remote, number)?;
         let mut state = self.issue_write(remote)?;
         Self::own_issue(&state, remote, number)?;
         state.next_issue_comment += 1;
@@ -839,6 +865,7 @@ impl ForgeAdapter for FakeForge {
         Self::issue_response(&mut state, remote, comment)
     }
     fn close_issue(&self, remote: &str, number: u64) -> Result<Issue> {
+        self.own_issue_read(remote, number)?;
         let mut state = self.issue_write(remote)?;
         let issue = Self::own_issue(&state, remote, number)?;
         if issue.state != IssueState::Open {

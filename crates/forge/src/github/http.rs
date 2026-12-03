@@ -194,7 +194,7 @@ impl Http {
         conditional: bool,
         deadline: Deadline,
     ) -> Result<(T, String)> {
-        deadline.bound(self.get_versioned_by(path, token, conditional, deadline))
+        deadline.bound(self.get_versioned_by(path, token, conditional, deadline.clone()))
     }
 
     fn get_versioned_by<T: DeserializeOwned>(
@@ -266,7 +266,7 @@ impl Http {
         body: &Value,
         deadline: Deadline,
     ) -> Result<T> {
-        deadline.bound(self.installation_token_by(id, jwt, body, deadline))
+        deadline.bound(self.installation_token_by(id, jwt, body, deadline.clone()))
     }
 
     fn installation_token_by<T: DeserializeOwned>(
@@ -306,7 +306,7 @@ impl Http {
         expected: u16,
         deadline: Deadline,
     ) -> Result<T> {
-        deadline.bound(self.mutate_by(method, path, token, value, expected, deadline))
+        deadline.bound(self.mutate_by(method, path, token, value, expected, deadline.clone()))
     }
 
     fn mutate_by<T: DeserializeOwned>(

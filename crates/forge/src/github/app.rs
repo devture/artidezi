@@ -412,7 +412,7 @@ impl GithubForge {
         }
         // Recheck installation identity/permission changes whenever a repository token is renewed.
         let jwt = self.jwt()?;
-        let (app, _): (App, _) = http.get_versioned("/app", Some(&jwt), false, deadline)?;
+        let (app, _): (App, _) = http.get_versioned("/app", Some(&jwt), false, deadline.clone())?;
         if app.client_id != self.identity.client_id
             || format!("{}[bot]", app.slug) != self.identity.bot_login
         {
@@ -424,7 +424,7 @@ impl GithubForge {
             &format!("/app/installations/{}", self.identity.installation_id),
             Some(&jwt),
             false,
-            deadline,
+            deadline.clone(),
         )?;
         if installation.id != self.identity.installation_id
             || installation.app_id != app.id
@@ -504,7 +504,7 @@ impl GithubForge {
             self.identity.installation_id,
             &jwt,
             &json!({"repositories": [name], "permissions": permissions}),
-            deadline,
+            deadline.clone(),
         )?;
         if reply.permissions != permissions {
             return Err(invalid(
@@ -582,7 +582,7 @@ impl GithubForge {
     ) -> Result<T> {
         let http = self.lane_http(lane);
         let reader = GithubReader {
-            token: Some(self.scoped_token_on(remote, scope, lane, deadline)?),
+            token: Some(self.scoped_token_on(remote, scope, lane, deadline.clone())?),
             http: http.clone(),
             conditional: true,
             deadline,
@@ -646,8 +646,12 @@ impl GithubForge {
         expected: u16,
         deadline: Deadline,
     ) -> Result<T> {
-        let token =
-            self.scoped_token_on(remote, TokenScope::IssueWrite, Lane::Improvements, deadline)?;
+        let token = self.scoped_token_on(
+            remote,
+            TokenScope::IssueWrite,
+            Lane::Improvements,
+            deadline.clone(),
+        )?;
         let result = self
             .issue_http
             .mutate(method, path, &token, body, expected, deadline);
@@ -914,17 +918,22 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
             remote,
             TokenScope::Read,
             Lane::Improvements,
-            self.deadline,
+            self.deadline.clone(),
             |reader| self.forge.pull(reader, remote, number, false),
         )
     }
     fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<crate::MergeRequestReview>> {
         self.forge
-            .list_reviews_on(Lane::Improvements, self.deadline, remote, number)
+            .list_reviews_on(Lane::Improvements, self.deadline.clone(), remote, number)
     }
     fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>> {
-        self.forge
-            .proposals_for_branch_on(Lane::Improvements, self.deadline, remote, branch, false)
+        self.forge.proposals_for_branch_on(
+            Lane::Improvements,
+            self.deadline.clone(),
+            remote,
+            branch,
+            false,
+        )
     }
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
         // Oldest first: an issue opened during pagination is appended, so none is skipped.
@@ -932,20 +941,21 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
             "/repos/{remote}/issues?state=open&labels={}&sort=created&direction=asc",
             crate::encode_component(label)
         );
-        self.forge.issue_read(remote, self.deadline, |reader| {
-            Ok(self
-                .forge
-                .issue_pages(reader, &path)?
-                .into_iter()
-                .filter(|issue| issue.state == IssueState::Open && issue.has_label(label))
-                .collect())
-        })
+        self.forge
+            .issue_read(remote, self.deadline.clone(), |reader| {
+                Ok(self
+                    .forge
+                    .issue_pages(reader, &path)?
+                    .into_iter()
+                    .filter(|issue| issue.state == IssueState::Open && issue.has_label(label))
+                    .collect())
+            })
     }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
         if number == 0 {
             return Err(invalid("issue number must be positive"));
         }
-        self.forge.issue_read(remote, self.deadline, |reader| {
+        self.forge.issue_read(remote, self.deadline.clone(), |reader| {
             let not_found =
                 match reader.get::<IssueRecord>(&format!("/repos/{remote}/issues/{number}")) {
                     Ok(record) if record.number == number => {
@@ -997,17 +1007,18 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
             "/repos/{remote}/issues?state=all&since={}&sort=created&direction=asc",
             crate::query_time(since)
         );
-        self.forge.issue_read(remote, self.deadline, |reader| {
-            Ok(self
-                .forge
-                .issue_pages(reader, &path)?
-                .into_iter()
-                .filter(|issue| {
-                    issue.author.login == self.forge.identity.bot_login
-                        && issue.body.contains(marker)
-                })
-                .collect())
-        })
+        self.forge
+            .issue_read(remote, self.deadline.clone(), |reader| {
+                Ok(self
+                    .forge
+                    .issue_pages(reader, &path)?
+                    .into_iter()
+                    .filter(|issue| {
+                        issue.author.login == self.forge.identity.bot_login
+                            && issue.body.contains(marker)
+                    })
+                    .collect())
+            })
     }
     fn list_issue_comments(
         &self,
@@ -1018,7 +1029,7 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
         let query = since
             .map(|since| format!("since={}&", crate::query_time(since)))
             .unwrap_or_default();
-        self.forge.issue_read(remote, self.deadline, |reader| {
+        self.forge.issue_read(remote, self.deadline.clone(), |reader| {
             let batch: Vec<IssueCommentRecord> = stable_pages(
                 reader,
                 |page| {
@@ -1045,39 +1056,40 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
         if limit == 0 || limit > 100 {
             return Err(invalid("latest issue comments: limit must be 1 to 100"));
         }
-        self.forge.issue_read(remote, self.deadline, |reader| {
-            // GitHub lists an issue's comments oldest first and in no other order, so the issue's
-            // comment count tells which pages hold the latest: the last one, and the one before
-            // when the last is not full. A comment added meanwhile may be missed; the result is
-            // the latest as of the count.
-            let issue: IssueRecord = reader.get(&format!("/repos/{remote}/issues/{number}"))?;
-            if issue.number != number || issue.pull_request.is_some() {
-                return Err(invalid("GitHub returned another issue"));
-            }
-            let size = limit as u64;
-            let last = issue.comments.div_ceil(size).max(1);
-            let page = |page: u64| {
-                reader.get::<Vec<IssueCommentRecord>>(&format!(
-                    "/repos/{remote}/issues/{number}/comments?per_page={limit}&page={page}"
-                ))
-            };
-            let mut records = page(last)?;
-            if records.len() < limit && last > 1 {
-                let mut earlier = page(last - 1)?;
-                earlier.append(&mut records);
-                records = earlier;
-            }
-            let mut seen = BTreeSet::new();
-            let mut comments: Vec<IssueComment> = records
-                .into_iter()
-                .filter(|comment| comment.id != 0 && seen.insert(comment.id))
-                .map(|comment| comment.into_comment(number))
-                .collect();
-            comments.sort_by_key(|comment| (comment.created_at, comment.id));
-            let total = issue.comments.max(comments.len() as u64);
-            comments.drain(..comments.len().saturating_sub(limit));
-            Ok(LatestIssueComments { comments, total })
-        })
+        self.forge
+            .issue_read(remote, self.deadline.clone(), |reader| {
+                // GitHub lists an issue's comments oldest first and in no other order, so the issue's
+                // comment count tells which pages hold the latest: the last one, and the one before
+                // when the last is not full. A comment added meanwhile may be missed; the result is
+                // the latest as of the count.
+                let issue: IssueRecord = reader.get(&format!("/repos/{remote}/issues/{number}"))?;
+                if issue.number != number || issue.pull_request.is_some() {
+                    return Err(invalid("GitHub returned another issue"));
+                }
+                let size = limit as u64;
+                let last = issue.comments.div_ceil(size).max(1);
+                let page = |page: u64| {
+                    reader.get::<Vec<IssueCommentRecord>>(&format!(
+                        "/repos/{remote}/issues/{number}/comments?per_page={limit}&page={page}"
+                    ))
+                };
+                let mut records = page(last)?;
+                if records.len() < limit && last > 1 {
+                    let mut earlier = page(last - 1)?;
+                    earlier.append(&mut records);
+                    records = earlier;
+                }
+                let mut seen = BTreeSet::new();
+                let mut comments: Vec<IssueComment> = records
+                    .into_iter()
+                    .filter(|comment| comment.id != 0 && seen.insert(comment.id))
+                    .map(|comment| comment.into_comment(number))
+                    .collect();
+                comments.sort_by_key(|comment| (comment.created_at, comment.id));
+                let total = issue.comments.max(comments.len() as u64);
+                comments.drain(..comments.len().saturating_sub(limit));
+                Ok(LatestIssueComments { comments, total })
+            })
     }
     fn create_issue(&self, remote: &str, issue: &NewIssue) -> Result<Issue> {
         self.forge.remote(remote)?;
@@ -1089,7 +1101,7 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
             &format!("/repos/{remote}/issues"),
             &json!({"title": issue.title, "body": issue.body, "labels": [issue.label]}),
             201,
-            self.deadline,
+            self.deadline.clone(),
         )?;
         let created = record.into_issue()?;
         // GitHub silently drops labels a token may not set, so the receipt is checked.
@@ -1114,7 +1126,7 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
             &format!("/repos/{remote}/issues/{number}/comments"),
             &json!({ "body": body }),
             201,
-            self.deadline,
+            self.deadline.clone(),
         )?;
         let comment = record.into_comment(number);
         if comment.id == 0 || comment.author.login != self.forge.identity.bot_login {
@@ -1137,7 +1149,7 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
             &format!("/repos/{remote}/issues/{number}"),
             &json!({"state": "closed"}),
             200,
-            self.deadline,
+            self.deadline.clone(),
         )?;
         let closed = record.into_issue()?;
         if closed.number != number || !matches!(closed.state, IssueState::Closed { .. }) {

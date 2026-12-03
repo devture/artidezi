@@ -1638,3 +1638,54 @@ fn the_latest_issue_comments_are_read_from_the_last_pages_only() {
     assert_eq!(latest.comments[0].body, "Comment 41");
     assert_eq!(fixture.state.lock().unwrap().issue_comment_reads.len(), 1);
 }
+
+#[test]
+fn a_stop_during_a_writes_own_reads_or_token_renewal_sends_no_write() {
+    let fixture = fixture();
+    fixture.state.lock().unwrap().issue_write_permission = true;
+    let forge = fixture
+        .forge()
+        .with_issue_writes(["org/app".to_owned()].into_iter().collect())
+        .unwrap();
+    // Stops once the fixture received a request `is_stop` matches, after `since` requests.
+    let stopping = |since: usize, is_stop: fn(&crate::github::fixture::Request) -> bool| {
+        let state = fixture.state.clone();
+        crate::Deadline::at(std::time::Instant::now() + std::time::Duration::from_secs(30))
+            .with_stop(move || state.lock().unwrap().requests[since..].iter().any(is_stop))
+    };
+    let writes = |since: usize| {
+        fixture.state.lock().unwrap().requests[since..]
+            .iter()
+            .filter(|r| r.method != "GET" && !r.path.starts_with("/app"))
+            .count()
+    };
+
+    // Stopped while the issue-write token is renewed: the issue is not created.
+    let since = fixture.state.lock().unwrap().requests.len();
+    let lane = forge.lane(stopping(since, |r| r.path.ends_with("/access_tokens")));
+    assert!(matches!(
+        lane.create_issue("org/app", &new_issue(1)),
+        Err(ForgeError::Stopped)
+    ));
+    assert_eq!(writes(since), 0);
+    assert!(fixture.state.lock().unwrap().issues.is_empty());
+
+    let number = forge.create_issue("org/app", &new_issue(1)).unwrap().number;
+    // Stopped while the issue's ownership is read: no comment or close follows.
+    for close in [false, true] {
+        let since = fixture.state.lock().unwrap().requests.len();
+        let lane = forge.lane(stopping(since, |r| {
+            r.method == "GET" && r.path.starts_with("/repos/org/app/issues/")
+        }));
+        let result = if close {
+            lane.close_issue("org/app", number).map(|_| ())
+        } else {
+            lane.comment_on_issue("org/app", number, "Hi").map(|_| ())
+        };
+        assert!(matches!(result, Err(ForgeError::Stopped)), "{result:?}");
+        assert_eq!(writes(since), 0);
+    }
+    let state = fixture.state.lock().unwrap();
+    assert!(state.issue_comments.is_empty());
+    assert_eq!(state.issues[&number]["state"], "open");
+}

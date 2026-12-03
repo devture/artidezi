@@ -1193,7 +1193,7 @@ impl ForgeAdapter for ForgejoForge {
         deadline: crate::Deadline,
     ) -> Option<Box<dyn crate::ImprovementClient + '_>> {
         let copy = Self {
-            deadline,
+            deadline: deadline.clone(),
             ..self.clone()
         };
         Some(Box::new(crate::SameLane(Box::new(copy), deadline)))
@@ -1567,6 +1567,7 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct Stub {
@@ -2204,6 +2205,82 @@ mod tests {
         ));
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(*accepted.lock().unwrap(), sent);
+    }
+
+    /// Loopback API that answers reads with `reply(path)` and stops its caller (`stopped`) while
+    /// it answers the first one. Returns the URL, the stop flag and the requests it received.
+    fn serve_stopping_reads(
+        reply: fn(&str) -> Value,
+    ) -> (String, Arc<AtomicBool>, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let (stop, log) = (stopped.clone(), requested.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut parts = line.split_whitespace();
+                let (method, path) = (parts.next().unwrap(), parts.next().unwrap().to_owned());
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                log.lock().unwrap().push(format!("{method} {path}"));
+                stop.store(true, Ordering::SeqCst);
+                let body = reply(&path).to_string();
+                write!(stream, "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nX-Total-Count: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (url, stopped, requested)
+    }
+
+    #[test]
+    fn a_stop_during_a_writes_own_reads_sends_no_write() {
+        let (url, stopped, requested) = serve_stopping_reads(|path| {
+            if path.contains("/labels") {
+                json!([{"id": 7, "name": "artidezi-improvement"}])
+            } else {
+                issue_record(4, "artidezi", "open", &["artidezi-improvement"])
+            }
+        });
+        let forge = ForgejoForge::new(&url, "token", "artidezi")
+            .with_issue_writes(["o/r".to_owned()].into_iter().collect());
+        let stop = stopped.clone();
+        let deadline =
+            crate::Deadline::at(std::time::Instant::now() + std::time::Duration::from_secs(30))
+                .with_stop(move || stop.load(Ordering::SeqCst));
+        let client = forge.improvement_client(deadline).unwrap();
+        let issue = NewIssue {
+            title: "Debt".into(),
+            body: "text".into(),
+            label: "artidezi-improvement".into(),
+        };
+        // Stopped while the label is looked up: the issue is not created.
+        assert!(matches!(
+            client.create_issue("o/r", &issue),
+            Err(ForgeError::Stopped)
+        ));
+        // Stopped while the issue's ownership is read: no comment or close follows.
+        stopped.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            client.comment_on_issue("o/r", 4, "text"),
+            Err(ForgeError::Stopped)
+        ));
+        stopped.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            client.close_issue("o/r", 4),
+            Err(ForgeError::Stopped)
+        ));
+        let requested = requested.lock().unwrap();
+        assert_eq!(requested.len(), 3, "{requested:?}");
+        assert!(requested.iter().all(|request| request.starts_with("GET ")));
     }
 
     #[test]

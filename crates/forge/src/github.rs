@@ -280,8 +280,12 @@ impl GithubReader {
 
     /// A GET with the version of the page it returned; see `Http::get_versioned`.
     fn get_versioned<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<(T, String)> {
-        self.http
-            .get_versioned(path, self.token.as_deref(), self.conditional, self.deadline)
+        self.http.get_versioned(
+            path,
+            self.token.as_deref(),
+            self.conditional,
+            self.deadline.clone(),
+        )
     }
 
     /// Reads every commit status and latest check run on `head`. `excluded_suites` names check

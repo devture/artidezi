@@ -1128,6 +1128,77 @@ fn covered_findings_comment_new_evidence_only_on_artidezis_issues() {
     assert_eq!(events_of(&w, &task, "improvement.comment_posted").len(), 1);
 }
 
+#[test]
+fn pausing_during_a_writes_own_read_sends_no_write() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let marked = "Earlier debt.\n\n<!-- artidezi:improvement:att_old:0 -->";
+    w.forge.put_issue(
+        "org/role",
+        forge_issue(
+            70,
+            "Older debt",
+            "artidezi[bot]",
+            "artidezi-improvement",
+            marked,
+        ),
+    );
+    let findings = r#"{"schema_version": 1, "improvements": [
+     {"kind": "covered", "repository": "role", "issue": 70, "new_evidence": "Also in the docs."}]}"#;
+    let task = undelivered(&mut w, findings);
+    let report = w.orchestrator.tick_at(later(60)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    // Paused while the comment's write reads the issue's ownership, after its plan.
+    let db = w.orchestrator.db.clone();
+    w.forge.during_issue_reads(move || {
+        db.clone().set_discovery_paused(true, "test").unwrap();
+    });
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(later(60))
+        .unwrap();
+    assert!(
+        errors.iter().any(|error| error.contains("paused")),
+        "{errors:?}"
+    );
+    assert_eq!(events_of(&w, &task, "improvement.comment_planned").len(), 1);
+    assert!(
+        w.forge
+            .list_issue_comments("org/role", 70, None)
+            .unwrap()
+            .is_empty()
+    );
+    // The row is left as it was: a pause is no failed try.
+    assert!(rows(&w, &task).iter().all(|row| {
+        row.state == ImprovementIssueState::Pending
+            && row.retry_count == 0
+            && row.next_attempt_at.is_none()
+    }));
+    assert!(events_of(&w, &task, "improvement.retry_scheduled").is_empty());
+
+    // Resuming posts the comment once.
+    w.forge.during_issue_reads(|| {});
+    w.orchestrator
+        .db
+        .clone()
+        .set_discovery_paused(false, "test")
+        .unwrap();
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(later(60))
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(states(&w, &task), vec![ImprovementIssueState::Covered]);
+    assert_eq!(
+        w.forge
+            .list_issue_comments("org/role", 70, None)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 /// An assessment that delivered its verdict, with findings waiting to be reported, and a second
 /// one whose verdict waits for a delivery retry.
 fn delivered_and_waiting(w: &mut World) -> (Task, Task) {

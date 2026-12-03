@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use artidezi_config::ResolvedProjectPolicy;
@@ -292,18 +293,38 @@ impl ImprovementReporter {
 /// One reporting pass, with its deadline.
 pub(crate) struct Pass<'a> {
     reporter: &'a ImprovementReporter,
+    /// Also refuses each forge request once automatic work was paused; see [`Self::new`].
     pub(crate) deadline: Deadline,
-    /// Whether the pass saw automatic work paused, which stops it like its deadline.
-    paused: std::cell::Cell<bool>,
+    /// Whether the pass saw automatic work paused, which stops it like its deadline. Its forge
+    /// requests set it too.
+    paused: Arc<AtomicBool>,
 }
 
 impl<'a> Pass<'a> {
     fn new(reporter: &'a ImprovementReporter) -> Self {
+        let paused = Arc::new(AtomicBool::new(false));
+        // Asked by the improvement lanes immediately before each request, also the reads and
+        // token renewals inside one adapter call: pausing during them refuses the write that
+        // would follow. A pause the database cannot confirm refuses too.
+        let stop = {
+            let (db, paused) = (reporter.state.db.clone(), paused.clone());
+            move || {
+                if !paused.load(Ordering::SeqCst) && db.discovery_paused().unwrap_or(true) {
+                    paused.store(true, Ordering::SeqCst);
+                }
+                paused.load(Ordering::SeqCst)
+            }
+        };
         Pass {
             reporter,
-            deadline: Deadline::at(std::time::Instant::now() + reporter.deadline),
-            paused: std::cell::Cell::new(false),
+            deadline: Deadline::at(std::time::Instant::now() + reporter.deadline).with_stop(stop),
+            paused,
         }
+    }
+
+    /// Whether automatic work was seen paused during this pass.
+    fn seen_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
     }
 }
 
@@ -327,13 +348,14 @@ impl Pass<'_> {
     /// short by either stays as it was, without counting as a retry, and continues in a later
     /// pass.
     pub(crate) fn stopped(&self) -> bool {
-        if self.deadline.passed() || self.paused.get() {
+        if self.deadline.passed() || self.seen_paused() {
             return true;
         }
         // A storage failure here surfaces on the next request, which checks the pause again.
-        let paused = self.state.db.discovery_paused().unwrap_or(false);
-        self.paused.set(paused);
-        paused
+        if self.state.db.discovery_paused().unwrap_or(false) {
+            self.paused.store(true, Ordering::SeqCst);
+        }
+        self.seen_paused()
     }
 
     /// Fails when the pass must stop, before a write's plan is recorded: a pause never leaves a
@@ -347,7 +369,7 @@ impl Pass<'_> {
 
     /// Why [`Self::stopped`] stopped the pass.
     pub(crate) fn stop_reason(&self) -> &'static str {
-        if self.paused.get() {
+        if self.seen_paused() {
             PAUSED
         } else {
             OUT_OF_TIME
@@ -484,9 +506,10 @@ impl Pass<'_> {
     /// [`issue_backoff_key`]).
     pub(crate) fn client(&self, name: &str) -> Result<Box<dyn ImprovementClient + '_>> {
         // Pausing automatic work takes effect before the pass's next request, also in the middle
-        // of a row: a write never follows a pause, even after a slow read.
-        if self.paused.get() || self.state.db.discovery_paused()? {
-            self.paused.set(true);
+        // of a row or of one adapter call: a write never follows a pause, even after a slow read.
+        // The client's deadline checks it again before each request it sends.
+        if self.seen_paused() || self.state.db.discovery_paused()? {
+            self.paused.store(true, Ordering::SeqCst);
             return Err(invalid(PAUSED));
         }
         for key in [name.to_owned(), issue_backoff_key(name)] {
@@ -506,7 +529,7 @@ impl Pass<'_> {
             .ok_or_else(|| invalid(format!("unknown forge {name}")))?;
         Ok(artidezi_forge::improvement_client(
             adapter.as_ref(),
-            self.deadline,
+            self.deadline.clone(),
         ))
     }
 
