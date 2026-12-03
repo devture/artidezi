@@ -346,15 +346,21 @@ impl ConnectionDb {
         Ok(())
     }
 
-    /// Every issue number recorded for an improvement row, with its forge and remote, for
-    /// observation to tell ArtiDezi's improvement issues from its other threads.
-    pub fn improvement_issue_numbers(&self) -> Result<Vec<(String, String, u64)>> {
+    /// Every issue number recorded for an improvement row, with its forge, remote, assessment and
+    /// repository, for observation to tell ArtiDezi's improvement issues from its other threads.
+    pub fn improvement_issue_numbers(&self) -> Result<Vec<ImprovementIssueNumber>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT DISTINCT forge, remote, issue_number FROM improvement_issues
-             WHERE issue_number IS NOT NULL",
+            "SELECT DISTINCT forge, remote, issue_number, task_id, repository_id
+             FROM improvement_issues WHERE issue_number IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u64))
+            Ok(ImprovementIssueNumber {
+                forge: row.get(0)?,
+                remote: row.get(1)?,
+                number: row.get::<_, i64>(2)? as u64,
+                task_id: row.get(3)?,
+                repository_id: row.get(4)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

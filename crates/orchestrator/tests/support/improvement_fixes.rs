@@ -1026,6 +1026,24 @@ fn an_unresolved_fix_publication_keeps_its_slot_until_its_branch_is_read() {
 
 /// A fix on a GitHub forge, published and merged; returns the fix task.
 fn merged_github_fix(w: &mut World, keep_improvements: bool) -> Task {
+    let fix = github_fix_merged_by_person(w);
+    if !keep_improvements {
+        w.orchestrator
+            .config
+            .projects
+            .get_mut("roles")
+            .unwrap()
+            .improvements = None;
+    }
+    assert_eq!(
+        w.orchestrator.reconcile_task(&fix.id).unwrap(),
+        TaskState::Done
+    );
+    fix
+}
+
+/// A fix on a GitHub forge, published and merged by a person, before ArtiDezi saw the merge.
+fn github_fix_merged_by_person(w: &mut World) -> Task {
     // Before the assessment, as `landed` would do it: the forge's instance, provider included,
     // is frozen for its issues.
     enable(w, PullRequestMode::Publish);
@@ -1054,18 +1072,6 @@ fn merged_github_fix(w: &mut World, keep_improvements: bool) -> Task {
     assert_eq!(fix.state, TaskState::AwaitingReview);
     let mr = w.orchestrator.db.list_merge_requests(&fix.id).unwrap()[0].clone();
     merge_as_person(w, "org/role", mr.number);
-    if !keep_improvements {
-        w.orchestrator
-            .config
-            .projects
-            .get_mut("roles")
-            .unwrap()
-            .improvements = None;
-    }
-    assert_eq!(
-        w.orchestrator.reconcile_task(&fix.id).unwrap(),
-        TaskState::Done
-    );
     fix
 }
 
@@ -1926,4 +1932,308 @@ fn a_lost_fix_pr_creation_found_closed_declines_the_fix() {
     w.orchestrator
         .try_fix_again(&row.finding_id, "operator")
         .unwrap();
+}
+
+/// Another instance than the fake forge's, with the same bot login.
+const OTHER_INSTANCE: &str = "https://forge.example.org/api/v1";
+
+/// The fake forge's pull request reads and branch listings so far.
+fn pull_request_reads(w: &World) -> (u64, u64) {
+    (w.forge.merge_request_reads(), w.forge.branch_listings())
+}
+
+/// Whether a row notes that it was left for its instance.
+fn left_for_instance(row: &ImprovementIssue) -> bool {
+    row.observation
+        .as_deref()
+        .is_some_and(|note| note.contains("another forge instance"))
+}
+
+#[test]
+fn the_delivery_gate_waits_for_its_instance() {
+    let mut w = World::new();
+    let task = reported(&mut w, ONE_FINDING);
+    let source = source_pull(&w, &task);
+    merge_as_person(&w, "org/role", source.number);
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, OTHER_INSTANCE);
+    // The source's number names another pull request there: nothing is read, the gate stays
+    // unsettled and the row notes why.
+    let reads = pull_request_reads(&w);
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(later(5))
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(pull_request_reads(&w), reads);
+    assert_eq!(gates(&w, &task), vec![None]);
+    assert!(events_of(&w, &task, "improvement.delivery_settled").is_empty());
+    let row = rows(&w, &task)[0].clone();
+    assert_eq!(row.state, ImprovementIssueState::Open);
+    assert!(left_for_instance(&row), "{row:?}");
+
+    repoint(&mut w, &original);
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(later(20))
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(gates(&w, &task), vec![Some(FixGate::Landed)]);
+}
+
+#[test]
+fn fix_pr_reconciliation_and_revisions_wait_for_their_instance() {
+    let mut w = World::new();
+    let (task, fix, mr, _) = published_fix(&mut w);
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, OTHER_INSTANCE);
+    merge_as_person(&w, "org/role", mr.number);
+    let reads = pull_request_reads(&w);
+    let report = w.orchestrator.tick_at(later(20)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    // The PR's number names another pull request there: nothing is read, and the task, its PR
+    // and its row stay as they are.
+    assert_eq!(pull_request_reads(&w), reads);
+    let state = |w: &World| w.orchestrator.db.get_task(&fix.id).unwrap().state;
+    assert_eq!(state(&w), TaskState::AwaitingReview);
+    assert_eq!(
+        w.orchestrator.db.list_merge_requests(&fix.id).unwrap()[0].state,
+        MergeRequestState::Open
+    );
+    assert!(!rows(&w, &task)[0].fixed);
+    assert!(events_of(&w, &task, "fix.merged").is_empty());
+    // A person's revision is refused, before anything changes.
+    let attempts = w.orchestrator.db.list_attempts(&fix.id).unwrap().len();
+    let error = w
+        .orchestrator
+        .request_revision(&fix.id, "Keep the option documented.", "operator")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("another forge instance"),
+        "{error}"
+    );
+    assert_eq!(
+        w.orchestrator.db.list_attempts(&fix.id).unwrap().len(),
+        attempts
+    );
+    assert_eq!(state(&w), TaskState::AwaitingReview);
+
+    repoint(&mut w, &original);
+    let report = w.orchestrator.tick_at(later(30)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(state(&w), TaskState::Done);
+    assert!(rows(&w, &task)[0].fixed);
+}
+
+#[test]
+fn the_pr_of_a_closed_fix_is_observed_only_on_its_instance() {
+    let mut w = World::new();
+    let (task, fix, mr, _) = published_fix(&mut w);
+    w.orchestrator.close_task(&fix.id, "operator").unwrap();
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, OTHER_INSTANCE);
+    merge_as_person(&w, "org/role", mr.number);
+    let reads = pull_request_reads(&w);
+    let report = w.orchestrator.tick_at(later(20)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(pull_request_reads(&w), reads);
+    assert_eq!(
+        w.orchestrator.db.list_merge_requests(&fix.id).unwrap()[0].state,
+        MergeRequestState::Open
+    );
+    assert!(!rows(&w, &task)[0].fixed);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
+
+    repoint(&mut w, &original);
+    let report = w.orchestrator.tick_at(later(30)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(rows(&w, &task)[0].fixed);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 0);
+}
+
+#[test]
+fn retiring_a_fix_and_recovering_its_publication_wait_for_its_instance() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    pass(&mut w.orchestrator, later(10));
+    w.forge.lose_next_create_response("org/role");
+    let fix = {
+        let script = fix_agent(&w, "fix.sh");
+        work_fix(&mut w, &script)
+    };
+    assert_eq!(fix.state, TaskState::WaitingToRetry);
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    w.forge.close_issue("org/role", number).unwrap();
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(later(30))
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
+
+    // The row ended, but its fix's branch and PR are on the fix's instance: neither the lost
+    // creation is looked up nor the PR closed, and the task keeps waiting.
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, OTHER_INSTANCE);
+    let reads = pull_request_reads(&w);
+    for minutes in [60, 70] {
+        let report = w.orchestrator.tick_at(later(minutes)).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    assert_eq!(pull_request_reads(&w), reads);
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::WaitingToRetry
+    );
+    for kind in [
+        "fix.publication_recovered",
+        "fix.retired",
+        "fix.close_planned",
+    ] {
+        assert!(events_of(&w, &fix, kind).is_empty(), "{kind}");
+    }
+    let row = rows(&w, &task)[0].clone();
+    assert_eq!(row.state, ImprovementIssueState::Closed);
+    assert!(left_for_instance(&row), "{row:?}");
+    let branch = format!("artidezi/{}", fix.id);
+    let pulls = w.forge.proposals_for_branch("org/role", &branch).unwrap();
+    assert_eq!(pulls[0].state, RemoteState::Open);
+
+    repoint(&mut w, &original);
+    for minutes in [80, 90] {
+        let report = w.orchestrator.tick_at(later(minutes)).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::Closed
+    );
+    let pulls = w.forge.proposals_for_branch("org/role", &branch).unwrap();
+    assert_eq!(pulls[0].state, RemoteState::Closed);
+    assert_eq!(events_of(&w, &fix, "fix.publication_recovered").len(), 1);
+}
+
+#[test]
+fn a_fix_result_waits_for_its_instance_and_is_not_retried_there() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, OTHER_INSTANCE);
+    let reads = pull_request_reads(&w);
+    let script = fix_agent(&w, "fix.sh");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    // The result waits, as for a confirmation the reporter gives only on the fix's instance.
+    let state = |w: &World| w.orchestrator.db.get_task(&fix.id).unwrap().state;
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    assert_eq!(events_of(&w, &fix, "fix.confirmation_awaited").len(), 1);
+    // A person's retry is refused before anything changes.
+    let events = w.orchestrator.db.list_events(&fix.id).unwrap().len();
+    let error = w
+        .orchestrator
+        .retry_publication(&fix.id, "operator")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("another forge instance"),
+        "{error}"
+    );
+    assert_eq!(
+        w.orchestrator.db.list_events(&fix.id).unwrap().len(),
+        events
+    );
+    // Neither maintenance nor the reporter acts on it there.
+    confirm(&w, Timestamp::now());
+    let report = w.orchestrator.tick_at(later(11)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    assert_eq!(
+        w.orchestrator.db.list_events(&fix.id).unwrap().len(),
+        events
+    );
+    assert_eq!(pull_request_reads(&w), reads);
+    assert!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&fix.id)
+            .unwrap()
+            .is_empty()
+    );
+
+    repoint(&mut w, &original);
+    confirm(&w, Timestamp::now());
+    w.orchestrator.tick_at(later(12)).unwrap();
+    assert_eq!(state(&w), TaskState::AwaitingReview);
+}
+
+#[test]
+fn a_fix_is_not_tried_again_on_another_instance() {
+    let mut w = World::new();
+    let (task, _, mr, _) = published_fix(&mut w);
+    let finding = rows(&w, &task)[0].finding_id.clone();
+    w.forge.close_as_person("org/role", mr.number);
+    pass(&mut w.orchestrator, later(20));
+    assert!(rows(&w, &task)[0].declined);
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, OTHER_INSTANCE);
+    let error = w
+        .orchestrator
+        .try_fix_again(&finding, "operator")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("another forge instance"),
+        "{error}"
+    );
+    assert!(rows(&w, &task)[0].declined);
+    assert!(events_of(&w, &task, "fix.retry_requested").is_empty());
+    repoint(&mut w, &original);
+    let row = w.orchestrator.try_fix_again(&finding, "operator").unwrap();
+    assert!(!row.declined);
+}
+
+#[test]
+fn a_fix_branch_cleanup_retry_waits_for_its_instance() {
+    let mut w = World::new();
+    let fix = github_fix_merged_by_person(&mut w);
+    // A transient Git failure queues the cleanup's retry.
+    let repo = w.forge.ensure_repository("org/role").unwrap();
+    let lock = repo
+        .path()
+        .join(format!("refs/heads/artidezi/{}.lock", fix.id));
+    std::fs::write(&lock, "held by another git operation").unwrap();
+    assert_eq!(
+        w.orchestrator.reconcile_task(&fix.id).unwrap(),
+        TaskState::Done
+    );
+    let cleanup_events = |w: &World| {
+        w.orchestrator
+            .db
+            .list_events(&fix.id)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind.starts_with("merge_request.branch_delete"))
+            .count()
+    };
+    let before = cleanup_events(&w);
+    assert_eq!(
+        events_of(&w, &fix, "merge_request.branch_delete_retry_scheduled").len(),
+        1
+    );
+    std::fs::remove_file(&lock).unwrap();
+    // On another instance the retry is not tried, and stays queued.
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, OTHER_INSTANCE);
+    w.orchestrator.tick_at(later(3)).unwrap();
+    assert_eq!(cleanup_events(&w), before);
+    assert_eq!(
+        w.orchestrator
+            .db
+            .due_branch_cleanups(later(3), 16)
+            .unwrap()
+            .len(),
+        1
+    );
+    repoint(&mut w, &original);
+    w.orchestrator.tick_at(later(6)).unwrap();
+    assert_eq!(events_of(&w, &fix, "merge_request.branch_deleted").len(), 1);
 }

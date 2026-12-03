@@ -316,3 +316,46 @@ fn replies_on_improvement_issues_are_observed_like_replies_on_bot_pull_requests(
     observe(&mut w, last);
     assert!(people(&mut w, last).is_empty());
 }
+
+#[test]
+fn replies_count_as_on_improvement_issues_only_on_their_instance() {
+    let mut w = World::new();
+    let task = reported(&mut w, FINDINGS);
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    let t0 = Timestamp::from_unix_seconds(Timestamp::now().unix_seconds()).unwrap();
+    w.forge.put_thread("org/role", listed_issue(number, t0));
+    observe(&mut w, t0);
+    let enrolled = t0 + SignedDuration::from_secs(120);
+    observe(&mut w, enrolled);
+    w.forge.add_comment(
+        "org/role",
+        reply(1, number, "ann", enrolled + SignedDuration::from_secs(60)),
+    );
+    let next = enrolled + SignedDuration::from_secs(700);
+    observe(&mut w, next);
+    let replies = |w: &mut World| -> usize {
+        w.orchestrator.project_attention_at(next).unwrap();
+        w.orchestrator
+            .db
+            .list_attention_items()
+            .unwrap()
+            .into_iter()
+            .filter(|item| item.resolved_at.is_none() && item.subject.starts_with("people:"))
+            .count()
+    };
+    assert_eq!(replies(&mut w), 1);
+    // On another instance the row's number names another issue, here one by a bot.
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    let repoint = |w: &mut World, url: &str| {
+        w.orchestrator
+            .config
+            .forges
+            .get_mut("fake")
+            .unwrap()
+            .api_base_url = url.into();
+    };
+    repoint(&mut w, "https://forge.example.org/api/v1");
+    assert_eq!(replies(&mut w), 0);
+    repoint(&mut w, &original);
+    assert_eq!(replies(&mut w), 1);
+}

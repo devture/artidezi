@@ -23,6 +23,19 @@ impl Orchestrator {
         mr: &PublishedMergeRequest,
         now: Timestamp,
     ) {
+        // A fix's branch is on the instance its policy froze: its cleanup stays queued, untried,
+        // while the forge is another one.
+        match self.fix_instance_changed(task) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                tracing::info!(task = %task.id, %reason, "fix branch cleanup waits for its instance");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(task = %task.id, %error, "could not check the fix's forge instance");
+                return;
+            }
+        }
         let queued = if mr.state == MergeRequestState::Merged {
             match self.db.begin_branch_cleanup(mr, now) {
                 Ok(Some(pending)) => Some(pending),

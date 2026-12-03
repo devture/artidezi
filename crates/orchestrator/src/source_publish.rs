@@ -1513,6 +1513,13 @@ impl Orchestrator {
                 "only a held source assessment or manual merge request can authorize publication",
             ));
         }
+        // A fix's PR and issue are on the instance its policy froze: nothing is authorized or
+        // retried, and the task stays as it is, while its forge is another one.
+        if let Some(reason) = self.fix_instance_changed(&task)? {
+            return Err(invalid(&format!(
+                "{reason}; retry once it points at the fix's instance again"
+            )));
+        }
         let attempt = self
             .db
             .latest_attempt(task_id)?
@@ -1692,7 +1699,8 @@ fn matches_plan(
 /// only when every planned one exists as planned, in any state. `None` when nothing was
 /// planned or the forge shows no such delivery; a failed read is an error. Improvement
 /// reporting asks this, so its reads use that reporting's lane and never set the forge's own
-/// backoff, which approvals and merges wait for.
+/// backoff, which approvals and merges wait for. `client` gives the client of a repository of the
+/// task's policy, by its ID.
 pub(crate) fn observe_unreceipted_delivery<'a>(
     config: &artidezi_config::Config,
     db: &artidezi_store::Db,
@@ -1726,7 +1734,7 @@ pub(crate) fn observe_unreceipted_delivery<'a>(
     });
     if let Some(planned) = planned_review {
         let marker = format!("<!-- artidezi:assessment:{} -->", task.id);
-        if let Some(review) = client(&repo.forge)?
+        if let Some(review) = client(&source.repository_id)?
             .list_reviews(&repo.remote, source.number)?
             .into_iter()
             .find(|review| {
@@ -1745,7 +1753,8 @@ pub(crate) fn observe_unreceipted_delivery<'a>(
         .iter()
         .any(|event| event.kind == "source.merge_planned" && event.payload["head"] == head)
     {
-        let current = client(&repo.forge)?.get_merge_request(&repo.remote, source.number)?;
+        let current =
+            client(&source.repository_id)?.get_merge_request(&repo.remote, source.number)?;
         if current.state == RemoteState::Merged && current.head_commit == source.input.commit {
             return Ok(Some(
                 serde_json::json!({"kind": "merge", "number": source.number}),
@@ -1776,7 +1785,7 @@ pub(crate) fn observe_unreceipted_delivery<'a>(
             .get(&plan.repository)
             .ok_or_else(|| invalid("planned repository is absent from frozen policy"))?;
         // A proposal closed or merged since was still delivered.
-        let matching = client(&repo.forge)?
+        let matching = client(&plan.repository)?
             .proposals_for_branch(&repo.remote, &plan.branch)?
             .into_iter()
             .find(|info| {

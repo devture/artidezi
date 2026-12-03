@@ -132,6 +132,13 @@ impl Orchestrator {
                 "only held manual merge-request tasks can retry publication".into(),
             ));
         }
+        // A fix's PR and issue are on the instance its policy froze: nothing is retried, and
+        // the task stays as it is, while its forge is another one.
+        if let Some(reason) = self.fix_instance_changed(&task)? {
+            return Err(OrchestratorError::Invalid(format!(
+                "{reason}; retry once it points at the fix's instance again"
+            )));
+        }
         let attempt = self
             .db
             .latest_attempt(task_id)?

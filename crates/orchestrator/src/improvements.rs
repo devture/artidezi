@@ -525,7 +525,7 @@ impl Pass<'_> {
             };
             let started = now;
             let listed = self
-                .client(&forge)
+                .listing_client(&forge)
                 .and_then(|client| Ok(client.list_open_issues_with_label(&remote, &label)?));
             let mut snapshot = ImprovementIssueSnapshot {
                 forge,

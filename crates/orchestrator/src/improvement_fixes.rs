@@ -25,8 +25,9 @@ use artidezi_forge::MergeRequestState as RemoteState;
 use artidezi_store::model::*;
 
 use crate::fix_tasks::{IssueStanding, standing};
-use crate::improvement_issues::{Pass, finding_marker};
+use crate::improvement_issues::{FrozenForge, Pass, finding_marker};
 use crate::improvements::standalone_marker;
+use crate::instance_guard::{Guarded, delivery_instance_changed, frozen_policy};
 use crate::{OrchestratorError, Result};
 
 /// Issue closes per pass at most; each takes several requests.
@@ -57,20 +58,6 @@ fn invalid(message: impl Into<String>) -> OrchestratorError {
 const INSTANCE_RECHECK: SignedDuration = SignedDuration::from_mins(5);
 
 impl Pass<'_> {
-    /// Why the forge configured now is not the instance the row's assessment froze, if it is not:
-    /// the row's issue number would name another issue there, or none, so nothing is read or
-    /// written for the row until the forge points at its instance again.
-    pub(crate) fn foreign_instance(&self, row: &ImprovementIssue) -> Result<Option<String>> {
-        let assessment = self.state.db.get_task(&row.task_id)?;
-        let assessed: ResolvedProjectPolicy = serde_json::from_str(&assessment.policy_snapshot)
-            .map_err(|e| invalid(e.to_string()))?;
-        Ok(crate::fix_tasks::instance_changed(
-            &self.state.config,
-            &assessed,
-            row,
-        ))
-    }
-
     /// Leaves a row of another forge instance as it is, in its state, with why noted on it; with
     /// `defer`, its delivery or close waits for [`INSTANCE_RECHECK`] before it is looked at again.
     pub(crate) fn leave_for_instance(
@@ -166,7 +153,18 @@ impl Pass<'_> {
             if task.project != project {
                 continue;
             }
-            match self.delivery(&task) {
+            // On another instance the source's and the proposals' numbers name other pull
+            // requests, or none: nothing is read there, and the gate stays unsettled.
+            let policy = frozen_policy(&task)?;
+            if let Some(reason) = delivery_instance_changed(&self.state.config, &policy) {
+                for row in db.open_improvement_issues()? {
+                    if row.task_id == task.id && row.kind == ImprovementIssueKind::Fix {
+                        self.leave_for_instance(&row, &reason, false, now)?;
+                    }
+                }
+                continue;
+            }
+            match self.delivery(&task, &policy) {
                 Ok(Delivery::Settled(gate, payload)) => {
                     db.settle_fix_gate(&task.id, gate, payload, now)?;
                 }
@@ -182,9 +180,10 @@ impl Pass<'_> {
     /// Whether the assessed change's delivery settled: none of the task's adaptation proposals is
     /// open, and one of them merged or the source closed. Read-only: recorded proposals, plans
     /// without a receipt (by their branch) and the source, on the improvement lane.
-    fn delivery(&self, task: &Task) -> Result<Delivery> {
-        let policy: ResolvedProjectPolicy =
-            serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
+    fn delivery(&self, task: &Task, policy: &ResolvedProjectPolicy) -> Result<Delivery> {
+        // Reached only for an assessment whose instances are the frozen ones; the guard refuses
+        // the reads otherwise.
+        let forge = |id: &str| self.frozen_forge(policy, id)?.required();
         let source = policy
             .source_pull_request
             .as_ref()
@@ -196,15 +195,15 @@ impl Pass<'_> {
                 .ok_or_else(|| invalid(format!("repository {id} is not in the task's policy")))
         };
         let source_repository = repository(&source.repository_id)?;
-        let pull = self
-            .client(&source_repository.forge)?
+        let pull = forge(&source.repository_id)?
+            .client()?
             .get_merge_request(&source_repository.remote, source.number)?;
         let mut proposals = Vec::new();
         let recorded = self.state.db.list_merge_requests(&task.id)?;
         for mr in &recorded {
             let repo = repository(&mr.repository_id)?;
-            let info = self
-                .client(&repo.forge)?
+            let info = forge(&mr.repository_id)?
+                .client()?
                 .get_merge_request(&repo.remote, mr.number)?;
             proposals.push((mr.repository_id.clone(), Some(mr.number), info.state));
         }
@@ -231,8 +230,8 @@ impl Pass<'_> {
         }
         for (id, branch) in plans {
             let repo = repository(&id)?;
-            let found = self
-                .client(&repo.forge)?
+            let found = forge(&id)?
+                .client()?
                 .proposals_for_branch(&repo.remote, &branch)?;
             let state = if found.iter().any(|info| info.state == RemoteState::Open) {
                 RemoteState::Open
@@ -297,11 +296,14 @@ impl Pass<'_> {
                 continue;
             };
             // On another instance the row's number names another issue: the close waits.
-            if let Some(reason) = self.foreign_instance(&row)? {
-                self.leave_for_instance(&row, &reason, true, now)?;
-                continue;
-            }
-            match self.close_issue(&row) {
+            let forge = match self.row_forge(&row)? {
+                Guarded::Same(forge) => forge,
+                Guarded::Other(reason) => {
+                    self.leave_for_instance(&row, &reason, true, now)?;
+                    continue;
+                }
+            };
+            match self.close_issue(&forge, &row) {
                 Ok(()) => {}
                 Err(error @ OrchestratorError::Store(_)) => return Err(error),
                 Err(error) if self.stopped() => {
@@ -318,7 +320,7 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn close_issue(&self, row: &ImprovementIssue) -> Result<()> {
+    fn close_issue(&self, forge: &FrozenForge<'_>, row: &ImprovementIssue) -> Result<()> {
         let db = &self.state.db;
         let now = Timestamp::now();
         let number = row
@@ -346,7 +348,7 @@ impl Pass<'_> {
             .map(|improvements| improvements.label.clone())
             .ok_or_else(|| invalid("the project no longer has improvements"))?;
         let bot_login = row.forge_bot_login.clone().unwrap_or_default();
-        let lookup = self.client(&row.forge)?.get_issue(&row.remote, number)?;
+        let lookup = forge.client()?.get_issue(&row.remote, number)?;
         match standing(row, lookup, &label, &bot_login)? {
             IssueStanding::Current => {}
             // Already closed, also by a close whose response was lost: that is the receipt.
@@ -397,8 +399,8 @@ impl Pass<'_> {
             );
             let mut posted = None;
             if let Some(plan) = plan(COMMENT_PLANNED) {
-                posted = self
-                    .client(&row.forge)?
+                posted = forge
+                    .client()?
                     .list_issue_comments(&row.remote, number, Some(plan.at))?
                     .into_iter()
                     .find(|comment| {
@@ -417,8 +419,8 @@ impl Pass<'_> {
             }
             let comment = match posted {
                 Some(comment) => comment,
-                None => self
-                    .client(&row.forge)?
+                None => forge
+                    .client()?
                     .comment_on_issue(&row.remote, number, &body)?,
             };
             db.record_event(
@@ -439,7 +441,7 @@ impl Pass<'_> {
                 serde_json::json!({"finding_id": row.finding_id, "issue": number}),
             )?;
         }
-        let closed = self.client(&row.forge)?.close_issue(&row.remote, number)?;
+        let closed = forge.client()?.close_issue(&row.remote, number)?;
         let at = match closed.state {
             artidezi_forge::IssueState::Closed { at } => at,
             artidezi_forge::IssueState::Open => {
@@ -526,10 +528,13 @@ impl Pass<'_> {
             for row in crate::fix_tasks::head_batch(&waiting) {
                 // On another instance the row's number names another issue: nothing is read
                 // there, the row's last read stays, and admission leaves the row out.
-                if let Some(reason) = self.foreign_instance(row)? {
-                    self.leave_for_instance(row, &reason, false, now)?;
-                    continue;
-                }
+                let forge = match self.row_forge(row)? {
+                    Guarded::Same(forge) => forge,
+                    Guarded::Other(reason) => {
+                        self.leave_for_instance(row, &reason, false, now)?;
+                        continue;
+                    }
+                };
                 if db
                     .fix_context(&row.finding_id)?
                     .is_some_and(|(_, read_at)| read_at > now - CONTEXT_REFRESH && read_at <= now)
@@ -544,7 +549,7 @@ impl Pass<'_> {
                     return Ok(());
                 }
                 remaining -= 1;
-                match self.read_fix_context(row, now) {
+                match self.read_fix_context(&forge, row, now) {
                     Ok(()) => {}
                     Err(error @ OrchestratorError::Store(_)) => return Err(error),
                     Err(error) if self.stopped() => {
@@ -559,7 +564,12 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn read_fix_context(&self, row: &ImprovementIssue, now: Timestamp) -> Result<()> {
+    fn read_fix_context(
+        &self,
+        forge: &FrozenForge<'_>,
+        row: &ImprovementIssue,
+        now: Timestamp,
+    ) -> Result<()> {
         let db = &self.state.db;
         let number = row
             .issue_number
@@ -579,11 +589,12 @@ impl Pass<'_> {
             .get(&row.forge)
             .map(|forge| forge.bot_login.clone())
             .ok_or_else(|| invalid("the forge is no longer configured"))?;
-        let lookup = self.client(&row.forge)?.get_issue(&row.remote, number)?;
+        let lookup = forge.client()?.get_issue(&row.remote, number)?;
         // Forges also answer "not found" when the repository's issues are not readable: an issue
         // counts as gone only when a listing of the same repository succeeds.
         if matches!(lookup, artidezi_forge::IssueLookup::Gone) {
-            self.client(&row.forge)?
+            forge
+                .client()?
                 .list_open_issues_with_label(&row.remote, &label)?;
         }
         let issue = match &lookup {
@@ -610,7 +621,7 @@ impl Pass<'_> {
             },
             IssueStanding::Current => {
                 let issue = issue.ok_or_else(|| invalid("the issue read found no issue"))?;
-                let comments = self.client(&row.forge)?.latest_issue_comments(
+                let comments = forge.client()?.latest_issue_comments(
                     &row.remote,
                     number,
                     crate::fix_tasks::ISSUE_COMMENTS,
@@ -640,7 +651,9 @@ fn confirmation_backoff(failures: u32) -> SignedDuration {
 }
 
 /// A fix task whose issue is due for a confirmation.
-struct DueConfirmation {
+struct DueConfirmation<'p> {
+    /// The forge of the row's instance.
+    forge: FrozenForge<'p>,
     row: ImprovementIssue,
     task_id: String,
     attempt_id: String,
@@ -677,10 +690,13 @@ impl Pass<'_> {
             };
             // On another instance the row's number names another issue: nothing is read there
             // and nothing confirmed, so the task's effects wait.
-            if let Some(reason) = self.foreign_instance(&row)? {
-                self.leave_for_instance(&row, &reason, false, now)?;
-                continue;
-            }
+            let forge = match self.row_forge(&row)? {
+                Guarded::Same(forge) => forge,
+                Guarded::Other(reason) => {
+                    self.leave_for_instance(&row, &reason, false, now)?;
+                    continue;
+                }
+            };
             let task = db.get_task(task_id)?;
             let running = match task.state {
                 TaskState::WaitingToRetry => false,
@@ -713,6 +729,7 @@ impl Pass<'_> {
                 continue;
             }
             due.push(DueConfirmation {
+                forge,
                 row,
                 task_id: task.id,
                 attempt_id: attempt.id,
@@ -737,7 +754,7 @@ impl Pass<'_> {
                 attempt_id: due.attempt_id.clone(),
                 foreign: None,
             };
-            match self.confirm_fix_issue(row, confirmation, now) {
+            match self.confirm_fix_issue(&due.forge, row, confirmation, now) {
                 Ok(()) => {}
                 Err(error @ OrchestratorError::Store(_)) => return Err(error),
                 Err(error) if self.stopped() => {
@@ -772,6 +789,7 @@ impl Pass<'_> {
 
     fn confirm_fix_issue(
         &self,
+        forge: &FrozenForge<'_>,
         row: &ImprovementIssue,
         mut confirmation: FixConfirmation,
         now: Timestamp,
@@ -796,11 +814,12 @@ impl Pass<'_> {
             .get(&row.forge)
             .map(|forge| forge.bot_login.clone())
             .ok_or_else(|| invalid("the forge is no longer configured"))?;
-        let lookup = self.client(&row.forge)?.get_issue(&row.remote, number)?;
+        let lookup = forge.client()?.get_issue(&row.remote, number)?;
         // Forges also answer "not found" when the repository's issues are not readable: an issue
         // counts as gone only when a listing of the same repository succeeds.
         if matches!(lookup, artidezi_forge::IssueLookup::Gone) {
-            self.client(&row.forge)?
+            forge
+                .client()?
                 .list_open_issues_with_label(&row.remote, &label)?;
         }
         match standing(row, lookup, &label, &bot_login)? {
@@ -842,24 +861,32 @@ impl Pass<'_> {
         else {
             return Ok(());
         };
-        let mut repositories: std::collections::BTreeMap<(String, String), Vec<ImprovementIssue>> =
-            Default::default();
+        // The rows of each repository, with the forge of their instance: all rows granted one
+        // are of the instance configured now.
+        let mut repositories: std::collections::BTreeMap<
+            (String, String),
+            (FrozenForge<'_>, Vec<ImprovementIssue>),
+        > = Default::default();
         for row in db.open_improvement_issues()? {
             if row.project != project {
                 continue;
             }
             // On another instance the row's number names another issue, or none: nothing is
             // read there, and the row keeps its state.
-            if let Some(reason) = self.foreign_instance(&row)? {
-                self.leave_for_instance(&row, &reason, false, now)?;
-                continue;
-            }
+            let forge = match self.row_forge(&row)? {
+                Guarded::Same(forge) => forge,
+                Guarded::Other(reason) => {
+                    self.leave_for_instance(&row, &reason, false, now)?;
+                    continue;
+                }
+            };
             repositories
                 .entry((row.forge.clone(), row.remote.to_lowercase()))
-                .or_default()
+                .or_insert_with(|| (forge, Vec::new()))
+                .1
                 .push(row);
         }
-        for ((forge, _), rows) in repositories {
+        for ((forge_name, _), (forge, rows)) in repositories {
             if self.stopped() {
                 return Ok(());
             }
@@ -868,11 +895,11 @@ impl Pass<'_> {
                 .state
                 .config
                 .forges
-                .get(&forge)
+                .get(&forge_name)
                 .map(|forge| forge.bot_login.clone())
                 .unwrap_or_default();
-            let listed: BTreeSet<u64> = match self
-                .client(&forge)
+            let listed: BTreeSet<u64> = match forge
+                .client()
                 .and_then(|client| Ok(client.list_open_issues_with_label(&remote, &label)?))
             {
                 Ok(issues) => issues.into_iter().map(|issue| issue.number).collect(),
@@ -898,8 +925,8 @@ impl Pass<'_> {
                     db.observe_improvement_issue(&row.finding_id, None, now)?;
                     continue;
                 }
-                let lookup = self
-                    .client(&forge)
+                let lookup = forge
+                    .client()
                     .and_then(|client| Ok(client.get_issue(&remote, number)?))
                     .and_then(|lookup| standing(&row, lookup, &label, &bot_login));
                 match lookup {

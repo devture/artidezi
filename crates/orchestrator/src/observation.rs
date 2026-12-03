@@ -681,16 +681,39 @@ fn conversation(
         || !is_bot(&thread.author, thread.author_bot)
 }
 
-/// The numbers of ArtiDezi's improvement issues, by observed repository key.
-fn improvement_numbers(db: &artidezi_store::Db) -> Result<BTreeMap<String, BTreeSet<u64>>> {
-    let mut numbers: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-    for (forge, remote, number) in db.improvement_issue_numbers()? {
-        numbers
-            .entry(repository_key(&forge, &remote))
-            .or_default()
-            .insert(number);
+impl Orchestrator {
+    /// The numbers of ArtiDezi's improvement issues, by observed repository key. A number of a
+    /// row whose forge is now another instance names another issue there, or none, so it counts
+    /// for nothing.
+    fn improvement_numbers(&self) -> Result<BTreeMap<String, BTreeSet<u64>>> {
+        let mut numbers: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        let mut policies: BTreeMap<String, artidezi_config::ResolvedProjectPolicy> =
+            BTreeMap::new();
+        for row in self.db.improvement_issue_numbers()? {
+            if !policies.contains_key(&row.task_id) {
+                let assessment = self.db.get_task(&row.task_id)?;
+                policies.insert(
+                    row.task_id.clone(),
+                    crate::instance_guard::frozen_policy(&assessment)?,
+                );
+            }
+            if crate::instance_guard::instance_changed(
+                &self.config,
+                &policies[&row.task_id],
+                &row.repository_id,
+                &row.forge,
+            )
+            .is_some()
+            {
+                continue;
+            }
+            numbers
+                .entry(repository_key(&row.forge, &row.remote))
+                .or_default()
+                .insert(row.number);
+        }
+        Ok(numbers)
     }
-    Ok(numbers)
 }
 
 impl Orchestrator {
@@ -770,7 +793,8 @@ impl Orchestrator {
             changed: BTreeSet::new(),
             signals: Vec::new(),
             people_enrolled: false,
-            improvements: improvement_numbers(&self.db)?
+            improvements: self
+                .improvement_numbers()?
                 .remove(&watch.key)
                 .unwrap_or_default(),
         };
@@ -1461,7 +1485,7 @@ impl Orchestrator {
             .attention
             .observation
             .renovate_stale_days;
-        let improvements = improvement_numbers(&self.db)?;
+        let improvements = self.improvement_numbers()?;
         let mut items = Vec::new();
         for (key, watch) in &watched {
             let Some(repository) = repositories.get(key) else {

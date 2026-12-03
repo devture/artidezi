@@ -25,7 +25,6 @@ use std::sync::{Arc, Mutex};
 use artidezi_config::ResolvedProjectPolicy;
 use artidezi_config::model::same_api_base_url;
 use artidezi_config::resolve::{PullRequestSource, ResolvedRepository};
-use artidezi_contract::common::RepositoryAccess;
 use artidezi_contract::improvements::{
     CoveredFinding, Finding, ImprovementsDocument, JobImprovements, NewFinding, TEXT_MAX_BYTES,
     TITLE_MAX_CHARS, decode_improvements,
@@ -36,6 +35,7 @@ use artidezi_forge::{Deadline, ForgeAdapter, ForgeError, ImprovementClient, NewI
 use artidezi_store::model::*;
 
 use crate::improvements::{MARKER_PREFIX, standalone_marker};
+use crate::instance_guard::{Guarded, delivery_instance_changed, frozen_policy, instance_changed};
 use crate::source_publish::{digest, evidence_details, inline_code, limited, markdown_prose};
 use crate::state::StateAccess;
 use crate::{Orchestrator, OrchestratorError, Result, issue_backoff_key};
@@ -404,6 +404,21 @@ impl std::ops::Deref for Pass<'_> {
     }
 }
 
+/// A forge of the instance a row or an assessment froze, granted only by the instance guard
+/// ([`Pass::frozen_forge`], [`Pass::row_forge`]): the reporter's only way to a forge for a row or
+/// an assessment.
+pub(crate) struct FrozenForge<'p> {
+    pass: &'p Pass<'p>,
+    name: String,
+}
+
+impl<'p> FrozenForge<'p> {
+    /// The improvement client for one request; see [`Pass::client`].
+    pub(crate) fn client(&self) -> Result<Box<dyn ImprovementClient + 'p>> {
+        self.pass.client(&self.name)
+    }
+}
+
 /// Why a pass stopped early.
 pub(crate) const OUT_OF_TIME: &str =
     "the reporting pass reached its deadline; the rest waits for the next";
@@ -467,7 +482,9 @@ impl Pass<'_> {
             if matches!(verdict, Verdict::Retired) {
                 // Its reads would find nothing of the delivery on another instance: the rows wait
                 // until the forges point at the instances the assessment froze again.
-                if let Some(reason) = self.delivery_instance_changed(&task)? {
+                if let Some(reason) =
+                    delivery_instance_changed(&self.state.config, &frozen_policy(&task)?)
+                {
                     for row in db.reportable_improvement_issues_of(&attempt_id, now, u32::MAX)? {
                         self.leave_for_instance(&row, &reason, true, now)?;
                     }
@@ -571,10 +588,15 @@ impl Pass<'_> {
         task: &Task,
         attempt_id: &str,
     ) -> Result<Option<serde_json::Value>> {
+        let policy = frozen_policy(task)?;
         crate::source_publish::observe_unreceipted_delivery(
             &self.state.config,
             &self.state.db,
-            |name| self.client(name),
+            |repository_id| {
+                self.frozen_forge(&policy, repository_id)?
+                    .required()?
+                    .client()
+            },
             task,
             attempt_id,
         )
@@ -584,7 +606,12 @@ impl Pass<'_> {
     /// request, since it refuses once automatic work was paused. It waits for the forge's own
     /// backoff and for the improvement lane's, which only its requests set (see
     /// [`issue_backoff_key`]).
-    pub(crate) fn client(&self, name: &str) -> Result<Box<dyn ImprovementClient + '_>> {
+    ///
+    /// Private, so that the reporter's steps for a row or an assessment reach a forge only through
+    /// the instance guard ([`Self::frozen_forge`], [`Self::row_forge`]). Only the listings of task
+    /// preparation, which record the instance they were taken from, use it directly
+    /// ([`Self::listing_client`]).
+    fn client(&self, name: &str) -> Result<Box<dyn ImprovementClient + '_>> {
         // Pausing automatic work takes effect before the pass's next request, also in the middle
         // of a row or of one adapter call: a write never follows a pause, even after a slow read.
         // The client's deadline checks it again before each request it sends.
@@ -613,6 +640,53 @@ impl Pass<'_> {
         ))
     }
 
+    /// The client for the task preparation's listing of a repository's labelled issues, which
+    /// records the instance it was taken from and is used only on that one; it is no row's.
+    pub(crate) fn listing_client(&self, name: &str) -> Result<Box<dyn ImprovementClient + '_>> {
+        self.client(name)
+    }
+
+    /// The forge of a repository of a frozen policy, only while it is the instance the policy
+    /// froze; see [`crate::instance_guard`].
+    pub(crate) fn frozen_forge(
+        &self,
+        frozen: &ResolvedProjectPolicy,
+        repository_id: &str,
+    ) -> Result<Guarded<FrozenForge<'_>>> {
+        let name = frozen
+            .repositories
+            .get(repository_id)
+            .ok_or_else(|| invalid(format!("{repository_id} is not in the task's policy")))?
+            .forge
+            .clone();
+        Ok(
+            match instance_changed(&self.state.config, frozen, repository_id, &name) {
+                Some(reason) => Guarded::Other(reason),
+                None => Guarded::Same(FrozenForge { pass: self, name }),
+            },
+        )
+    }
+
+    /// The forge of a row's issue, only while it is the instance the row's assessment froze:
+    /// every step for a row starts with it, and leaves the row as it is without it.
+    pub(crate) fn row_forge(&self, row: &ImprovementIssue) -> Result<Guarded<FrozenForge<'_>>> {
+        let assessed = frozen_policy(&self.state.db.get_task(&row.task_id)?)?;
+        Ok(
+            match instance_changed(
+                &self.state.config,
+                &assessed,
+                &row.repository_id,
+                &row.forge,
+            ) {
+                Some(reason) => Guarded::Other(reason),
+                None => Guarded::Same(FrozenForge {
+                    pass: self,
+                    name: row.forge.clone(),
+                }),
+            },
+        )
+    }
+
     fn report_improvement_issue(
         &self,
         task: &Task,
@@ -620,13 +694,6 @@ impl Pass<'_> {
         row: &ImprovementIssue,
         now: Timestamp,
     ) -> Result<()> {
-        // On another instance the issue would be opened or commented on where the assessment's
-        // findings do not apply: the row waits for its instance.
-        if matches!(verdict, Verdict::Delivered)
-            && let Some(reason) = self.foreign_instance(row)?
-        {
-            return self.leave_for_instance(row, &reason, true, now);
-        }
         let change = match verdict {
             Verdict::Undelivered => return Ok(()),
             Verdict::Retired => settle(
@@ -634,14 +701,19 @@ impl Pass<'_> {
                 "improvement.superseded",
                 serde_json::json!({"task_state": task.state.as_str()}),
             ),
-            Verdict::Delivered => match self.deliver_improvement(task, row) {
-                Ok(change) => change,
-                // ArtiDezi's own storage failed, not the write: try again on the next pass.
-                Err(error @ OrchestratorError::Store(_)) => return Err(error),
-                // The pass's deadline cut it short, which tells nothing about the forge: the row
-                // stays as it was, and a write that went through is found by its marker.
-                Err(error) if self.stopped() => return Err(error),
-                Err(error) => self.improvement_write_failed(task, row, &error, now),
+            // On another instance the issue would be opened or commented on where the
+            // assessment's findings do not apply: the row waits for its instance.
+            Verdict::Delivered => match self.row_forge(row)? {
+                Guarded::Same(forge) => match self.deliver_improvement(&forge, task, row) {
+                    Ok(change) => change,
+                    // ArtiDezi's own storage failed, not the write: try again on the next pass.
+                    Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                    // The pass's deadline cut it short, which tells nothing about the forge: the row
+                    // stays as it was, and a write that went through is found by its marker.
+                    Err(error) if self.stopped() => return Err(error),
+                    Err(error) => self.improvement_write_failed(task, row, &error, now),
+                },
+                Guarded::Other(reason) => return self.leave_for_instance(row, &reason, true, now),
             },
         };
         self.state.db.change_improvement_issue(
@@ -657,31 +729,6 @@ impl Pass<'_> {
                 .request_improvement_issue_snapshot_refresh(&row.forge, &row.remote)?;
         }
         Ok(())
-    }
-
-    /// Why a forge of the assessment's source or of a repository it may publish to is no longer
-    /// the instance the assessment froze, if one is not.
-    fn delivery_instance_changed(&self, task: &Task) -> Result<Option<String>> {
-        let policy: ResolvedProjectPolicy =
-            serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
-        let source = policy
-            .source_pull_request
-            .as_ref()
-            .map(|source| source.repository_id.as_str());
-        Ok(policy
-            .repositories
-            .iter()
-            .filter(|(id, repository)| {
-                Some(id.as_str()) == source || repository.access == RepositoryAccess::ReadWrite
-            })
-            .find_map(|(id, repository)| {
-                crate::fix_tasks::repository_instance_changed(
-                    &self.state.config,
-                    &policy,
-                    id,
-                    &repository.forge,
-                )
-            }))
     }
 
     /// Whether the attempt's verdict reached the forge: a published review, an accepted or
@@ -835,9 +882,11 @@ impl Pass<'_> {
             }))
     }
 
-    /// Writes what a delivered row reports and returns its settlement.
+    /// Writes what a delivered row reports, on the forge of its instance, and returns its
+    /// settlement.
     fn deliver_improvement(
         &self,
+        forge: &FrozenForge<'_>,
         task: &Task,
         row: &ImprovementIssue,
     ) -> Result<ImprovementIssueChange> {
@@ -880,13 +929,18 @@ impl Pass<'_> {
         }
         let found = Self::found(&policy, &job, &row.repository_id)?;
         match &finding {
-            Finding::New(new) => self.open_improvement_issue(task, row, new, &found, &policy),
-            Finding::Covered(covered) => self.comment_covered_issue(task, row, covered, &found),
+            Finding::New(new) => {
+                self.open_improvement_issue(forge, task, row, new, &found, &policy)
+            }
+            Finding::Covered(covered) => {
+                self.comment_covered_issue(forge, task, row, covered, &found)
+            }
         }
     }
 
     fn open_improvement_issue(
         &self,
+        forge: &FrozenForge<'_>,
         task: &Task,
         row: &ImprovementIssue,
         finding: &NewFinding,
@@ -912,8 +966,8 @@ impl Pass<'_> {
         if let Some(plan) = &plan {
             // An earlier request may have opened the issue and lost the response.
             let title = plan.payload["title"].as_str().unwrap_or_default();
-            let marked: Vec<_> = self
-                .client(&row.forge)?
+            let marked: Vec<_> = forge
+                .client()?
                 .find_own_issues_with_marker(&row.remote, &marker, plan.at)?
                 .into_iter()
                 .filter(|issue| standalone_marker(&issue.body) == Some(marker.as_str()))
@@ -936,8 +990,8 @@ impl Pass<'_> {
             }
         }
         let title = issue_title(finding);
-        if let Some(duplicate) = self
-            .client(&row.forge)?
+        if let Some(duplicate) = forge
+            .client()?
             .list_open_issues_with_label(&row.remote, &label)?
             .into_iter()
             .find(|issue| issue.title == title)
@@ -949,7 +1003,7 @@ impl Pass<'_> {
             ));
         }
         let repository = &policy.repositories[&row.repository_id];
-        let forge = self
+        let configured = self
             .state
             .config
             .forges
@@ -959,7 +1013,7 @@ impl Pass<'_> {
             finding,
             found,
             repository,
-            forge,
+            configured,
             row.kind == ImprovementIssueKind::ReportOnly,
             &row.finding_id,
         );
@@ -979,7 +1033,7 @@ impl Pass<'_> {
                 }),
             )?;
         }
-        let issue = self.client(&row.forge)?.create_issue(
+        let issue = forge.client()?.create_issue(
             &row.remote,
             &NewIssue {
                 title: plan
@@ -995,6 +1049,7 @@ impl Pass<'_> {
 
     fn comment_covered_issue(
         &self,
+        forge: &FrozenForge<'_>,
         task: &Task,
         row: &ImprovementIssue,
         finding: &CoveredFinding,
@@ -1017,11 +1072,10 @@ impl Pass<'_> {
         };
         let plan = self.improvement_plan(row, COMMENT_PLANNED)?;
         if let Some(plan) = &plan {
-            let comments = self.client(&row.forge)?.list_issue_comments(
-                &row.remote,
-                finding.issue,
-                Some(plan.at),
-            )?;
+            let comments =
+                forge
+                    .client()?
+                    .list_issue_comments(&row.remote, finding.issue, Some(plan.at))?;
             let marked: Vec<_> = comments
                 .iter()
                 .filter(|comment| standalone_marker(&comment.body) == Some(marker.as_str()))
@@ -1064,9 +1118,9 @@ impl Pass<'_> {
                 }),
             )?;
         }
-        let comment =
-            self.client(&row.forge)?
-                .comment_on_issue(&row.remote, finding.issue, &body)?;
+        let comment = forge
+            .client()?
+            .comment_on_issue(&row.remote, finding.issue, &body)?;
         Ok(posted(&comment))
     }
 

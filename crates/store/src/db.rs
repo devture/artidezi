@@ -194,7 +194,7 @@ impl Db {
         self.connection().troubled_improvement_findings(since)
     }
 
-    pub fn improvement_issue_numbers(&self) -> Result<Vec<(String, String, u64)>> {
+    pub fn improvement_issue_numbers(&self) -> Result<Vec<ImprovementIssueNumber>> {
         self.connection().improvement_issue_numbers()
     }
 

@@ -48,6 +48,7 @@ struct State {
     observation_requests: u64,
     /// Full merge request reads, which on real forges also read checks.
     merge_request_reads: u64,
+    branch_listings: u64,
     /// Review listings served, by observation or discovery.
     review_reads: u64,
     fail_next_observation: BTreeSet<String>,
@@ -265,6 +266,11 @@ impl FakeForge {
     /// Full merge request reads served so far.
     pub fn merge_request_reads(&self) -> u64 {
         self.state.lock().unwrap().merge_request_reads
+    }
+
+    /// Listings of a branch's pull requests served so far.
+    pub fn branch_listings(&self) -> u64 {
+        self.state.lock().unwrap().branch_listings
     }
 
     /// Fails the next observation request for `remote` with a temporary error.
@@ -899,6 +905,7 @@ impl ForgeAdapter for FakeForge {
         self.git_push_credentials(remote)
     }
     fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>> {
+        self.state.lock().unwrap().branch_listings += 1;
         let numbers: Vec<_> = self
             .state
             .lock()

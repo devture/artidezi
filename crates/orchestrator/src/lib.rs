@@ -17,6 +17,7 @@ mod improvement_fixes;
 mod improvement_issues;
 pub mod improvement_view;
 pub mod improvements;
+mod instance_guard;
 pub use improvement_issues::{ImprovementReporter, improvement_issue_preview};
 pub mod ingest;
 pub mod maintenance;

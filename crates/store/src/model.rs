@@ -1445,6 +1445,17 @@ pub enum FixGate {
     NotLanded,
 }
 
+/// An issue number recorded for an improvement row, with where it belongs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImprovementIssueNumber {
+    pub forge: String,
+    pub remote: String,
+    pub number: u64,
+    /// The assessment, whose policy froze the issue's forge instance.
+    pub task_id: String,
+    pub repository_id: String,
+}
+
 /// One accepted finding, keyed by its immutable finding ID `<attempt id>:<index>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImprovementIssue {

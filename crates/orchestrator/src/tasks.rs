@@ -213,6 +213,12 @@ impl Orchestrator {
         let policy: ResolvedProjectPolicy = serde_json::from_str(&task.policy_snapshot)
             .map_err(|e| OrchestratorError::Invalid(e.to_string()))?;
         if task.kind == TaskKind::Improvement {
+            // Its PR and issue are on the instance its policy froze.
+            if let Some(reason) = self.fix_instance_changed(&task)? {
+                return Err(OrchestratorError::Invalid(format!(
+                    "{reason}; revise once it points at the fix's instance again"
+                )));
+            }
             self.require_fix_authority(&task)?;
         } else if policy.effects.publish_adaptation_merge_requests {
             self.require_policy_writes(&policy)?;

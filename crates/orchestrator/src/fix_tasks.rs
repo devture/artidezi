@@ -21,7 +21,7 @@ use artidezi_store::model::*;
 use artidezi_store::new_id;
 
 use crate::improvement_issues::{Pass, finding_marker, stored_finding};
-use crate::improvements::{ForgeInstance, standalone_marker};
+use crate::improvements::standalone_marker;
 use crate::source_publish::{evidence_details, limited, markdown_prose, plain_note};
 use crate::{Orchestrator, OrchestratorError, Result};
 use artidezi_contract::common::CommitSha;
@@ -213,39 +213,6 @@ pub(crate) fn standing(
     }
 }
 
-/// Why the forge configured now is not the instance a row's issue was opened on, if it is not: the
-/// row's issue number then names another issue there, or none. `assessed` is the policy of the
-/// row's assessment, which froze the instance.
-pub(crate) fn instance_changed(
-    config: &artidezi_config::Config,
-    assessed: &ResolvedProjectPolicy,
-    row: &ImprovementIssue,
-) -> Option<String> {
-    repository_instance_changed(config, assessed, &row.repository_id, &row.forge)
-}
-
-/// Why the forge configured now is not the instance `assessed` froze for a repository on `forge`,
-/// if it is not.
-pub(crate) fn repository_instance_changed(
-    config: &artidezi_config::Config,
-    assessed: &ResolvedProjectPolicy,
-    repository_id: &str,
-    forge: &str,
-) -> Option<String> {
-    let changed = || Some(format!("{forge} is now another forge instance"));
-    let frozen = assessed
-        .repositories
-        .get(repository_id)
-        .filter(|repository| repository.forge == forge)
-        .and_then(|repository| ForgeInstance::frozen(repository, config));
-    let (Some(frozen), Some(configured)) = (frozen, config.forges.get(forge)) else {
-        return changed();
-    };
-    ForgeInstance::configured(configured)
-        .mismatch(&frozen)
-        .and_then(|_| changed())
-}
-
 /// How old the reporter's confirmation of a fix task's issue may be when an effect on the issue's
 /// behalf relies on it.
 pub(crate) const FIX_CONFIRMATION_MAX_AGE: SignedDuration = SignedDuration::from_mins(10);
@@ -382,6 +349,11 @@ impl Orchestrator {
     /// The task and first attempt that fix a row, built from the reporter's stored read of its
     /// issue. Sends no issue request.
     fn prepare_fix_task(&mut self, row: &ImprovementIssue, now: Timestamp) -> Result<Prepared> {
+        // On another instance the row's number names another issue, and a stored read may predate
+        // the change: the row is left out until the forge points at its instance again.
+        if self.row_instance_changed(row)?.is_some() {
+            return Ok(Prepared::Foreign);
+        }
         let number = row
             .issue_number
             .ok_or_else(|| invalid("the row has no issue"))?;
@@ -405,10 +377,6 @@ impl Orchestrator {
         let assessment = self.db.get_task(&row.task_id)?;
         let assessed: ResolvedProjectPolicy = serde_json::from_str(&assessment.policy_snapshot)
             .map_err(|e| invalid(e.to_string()))?;
-        // The read may predate a change of the forge's instance: it is of another issue then.
-        if instance_changed(&self.config, &assessed, row).is_some() {
-            return Ok(Prepared::Foreign);
-        }
         let Finding::New(finding) = stored_finding(&self.db, &self.artifacts, row)? else {
             return Err(invalid("only new findings have issues to fix"));
         };
@@ -689,7 +657,9 @@ impl Orchestrator {
     }
 
     /// Applies a fix task's accepted outcome. Effects on the issue's behalf need the reporter's
-    /// fresh confirmation of the issue; one that ended retires the task instead.
+    /// fresh confirmation of the issue; one that ended retires the task instead. While the fix's
+    /// forge is another instance, they wait like for a confirmation, which the reporter gives
+    /// only on the fix's instance.
     pub(crate) fn apply_fix_outcome(
         &mut self,
         task: &Task,
@@ -698,6 +668,17 @@ impl Orchestrator {
         record: &artidezi_contract::attempt::AttemptRecord,
         result: &AgentResult,
     ) -> Result<()> {
+        if matches!(
+            result.outcome,
+            Outcome::Proposal | Outcome::ApproveUntouched
+        ) && self.fix_instance_changed(task)?.is_some()
+        {
+            let row = self
+                .db
+                .fix_row_of(&task.id)?
+                .ok_or_else(|| invalid("the fix task's row is gone"))?;
+            return self.await_fix_confirmation(task, attempt, &row);
+        }
         match result.outcome {
             Outcome::Proposal => {
                 self.require_fix_authority(task)?;
@@ -957,7 +938,8 @@ impl Orchestrator {
             .map(|forge| forge.bot_login.clone())
             .ok_or_else(|| invalid("the forge is no longer configured"))?;
         let info = self
-            .forge(&repo.forge)?
+            .fix_forge(task, &mr.repository_id)?
+            .required()?
             .get_merge_request(&repo.remote, mr.number)?;
         let head = CommitSha(mr.head_commit.clone());
         let expected = ExpectedProposal {
@@ -998,7 +980,8 @@ impl Orchestrator {
                     "fix.close_planned",
                     serde_json::json!({"repository": mr.repository_id, "number": mr.number, "head": mr.head_commit}),
                 )?;
-                self.forge(&repo.forge)?
+                self.fix_forge(task, &mr.repository_id)?
+                    .required()?
                     .close_merge_request(&repo.remote, &expected, comment)?;
                 FixClose::Closed
             }
@@ -1106,7 +1089,13 @@ impl Orchestrator {
     /// Reconciles a fix task awaiting review: a merged fix PR fixes the row, queues the issue's
     /// close in case the forge did not close it, and finishes the task; one closed unmerged by
     /// someone declines the fix and closes the task.
+    ///
+    /// While the fix's forge is another instance, the PR's number names another pull request
+    /// there, or none: nothing is read and the task keeps its state.
     pub(crate) fn reconcile_fix_task(&mut self, task: &Task) -> Result<TaskState> {
+        if self.fix_instance_changed(task)?.is_some() {
+            return Ok(task.state);
+        }
         let policy: ResolvedProjectPolicy =
             serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
         for mr in self.db.list_merge_requests(&task.id)? {
@@ -1118,7 +1107,8 @@ impl Orchestrator {
                 .get(&mr.repository_id)
                 .ok_or_else(|| invalid("the fix PR's repository is not in its policy"))?;
             let info = self
-                .forge(&repo.forge)?
+                .fix_forge(task, &mr.repository_id)?
+                .required()?
                 .get_merge_request(&repo.remote, mr.number)?;
             match info.state {
                 RemoteState::Open => {
@@ -1155,7 +1145,8 @@ impl Orchestrator {
     }
 
     /// Observes the open fix PRs of fix tasks that ended without them, such as a task a person
-    /// closed: they keep their slot until merged or closed, and their outcome still counts.
+    /// closed: they keep their slot until merged or closed, and their outcome still counts. A
+    /// fix whose forge is another instance is left as it is.
     pub(crate) fn observe_retired_fix_prs(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
         let rows = match self.db.improvement_issues_with_fixes() {
@@ -1175,7 +1166,7 @@ impl Orchestrator {
 
     fn observe_retired_fix_pr(&mut self, task_id: &str) -> Result<()> {
         let task = self.db.get_task(task_id)?;
-        if !task.state.is_terminal() {
+        if !task.state.is_terminal() || self.fix_instance_changed(&task)?.is_some() {
             return Ok(());
         }
         self.recover_fix_publications(&task)?;
@@ -1190,7 +1181,8 @@ impl Orchestrator {
                 .get(&mr.repository_id)
                 .ok_or_else(|| invalid("the fix PR's repository is not in its policy"))?;
             let info = self
-                .forge(&repo.forge)?
+                .fix_forge(&task, &mr.repository_id)?
+                .required()?
                 .get_merge_request(&repo.remote, mr.number)?;
             match info.state {
                 RemoteState::Open => {}
@@ -1287,7 +1279,8 @@ impl Orchestrator {
             .map(|forge| forge.bot_login.clone())
             .ok_or_else(|| invalid("the forge is no longer configured"))?;
         let mut found: Vec<_> = self
-            .forge(&repo.forge)?
+            .fix_forge(task, repository)?
+            .required()?
             .proposals_for_branch(&repo.remote, &branch)?
             .into_iter()
             .filter(|info| {
@@ -1403,7 +1396,8 @@ impl Orchestrator {
 
     /// Retires the fixes of rows whose issue ended: a fix task that is not terminal is retired,
     /// and every open fix PR of the row is closed under the supersession ownership checks, whatever
-    /// its task's state. A PR someone else changed is left open, recorded on the row.
+    /// its task's state. A PR someone else changed is left open, recorded on the row. While the
+    /// fix's forge is another instance, the fix is left as it is and the row notes why.
     pub(crate) fn retire_ended_fixes(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
         let rows = match self.db.improvement_issues_with_fixes() {
@@ -1423,6 +1417,16 @@ impl Orchestrator {
             return Ok(());
         };
         let task = self.db.get_task(task_id)?;
+        if let Some(reason) = self.fix_instance_changed(&task)? {
+            self.db.leave_improvement_issue(
+                &row.finding_id,
+                row.state,
+                &format!("left as it is: {reason}"),
+                None,
+                Timestamp::now(),
+            )?;
+            return Ok(());
+        }
         let number = row.issue_number.unwrap_or_default();
         let why = match row.state {
             ImprovementIssueState::Unlabelled => format!("#{number} no longer carries the label"),
@@ -1466,6 +1470,7 @@ impl Orchestrator {
 
     /// **Try again**: queues a new fix task for an open row whose last fix ended without an open
     /// fix PR, such as a declined fix or a fix task a person closed. It joins the next batch.
+    /// Refused while the row's forge is another instance, where its issue is not.
     pub fn try_fix_again(&mut self, finding_id: &str, actor: &str) -> Result<ImprovementIssue> {
         let row = self
             .db
@@ -1478,6 +1483,11 @@ impl Orchestrator {
             return Err(invalid(
                 "only open issues ArtiDezi fixes and has not fixed can be tried again",
             ));
+        }
+        if let Some(reason) = self.row_instance_changed(&row)? {
+            return Err(invalid(format!(
+                "{reason}; try again once it points at the issue's instance"
+            )));
         }
         if !self.db.retry_fix(finding_id, actor, Timestamp::now())? {
             return Err(invalid(
@@ -1505,7 +1515,7 @@ impl Orchestrator {
         mr: &PublishedMergeRequest,
         info: &artidezi_forge::MergeRequestInfo,
     ) -> Result<Option<TaskState>> {
-        let forge = self.forge(&repo.forge)?;
+        let forge = self.fix_forge(task, &mr.repository_id)?.required()?;
         let target = forge.branch_head(&repo.remote, &repo.branch)?;
         let base = task
             .repositories

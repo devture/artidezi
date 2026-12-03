@@ -349,6 +349,11 @@ impl Orchestrator {
         let mut overdue: Vec<(Task, String)> = Vec::new();
         for task in self.db.list_tasks(Some(TaskState::WaitingToRetry))? {
             let hold = holds.remove(&task.id).filter(Hold::waits);
+            // A fix whose forge is another instance waits as it is: its delivery would read and
+            // write there.
+            if self.fix_instance_changed(&task)?.is_some() {
+                continue;
+            }
             // A fix waiting for its issue's confirmation goes on only once the reporter gave one,
             // and goes to a person once the reporter's reads kept failing for too long.
             if hold.as_ref().is_some_and(awaits_confirmation)

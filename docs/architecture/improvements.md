@@ -325,14 +325,37 @@ listings, issue reads, confirmations, rows and their writes): scheme and host lo
 port compared as a number, the default port (443 for `https`, 80 for `http`) and a trailing slash
 dropped, the path's case kept. So `https://Forge.example.org:443/api/v1/` and
 `https://forge.example.org:0443/api/v1` are the same instance as
-`https://forge.example.org/api/v1`, while another port, scheme or path case is another one. While the forge is configured with another instance, every step of the job leaves the row
-as it is: no request is sent for it, not even a read, and its state, stored reads and queued
-writes stay. The row only notes why ("left as it is: … is now another forge instance"). The
-delivery of a pending row and a queued issue close are looked at again five minutes later;
-reconciliation, issue reads for admission and confirmations skip the row on each pass. The
-read-only checks of a retired assessment's unreceipted delivery wait likewise while the forge of
-its source or of a repository it may publish to is another instance. Once the forge points at
-the row's instance again, everything continues where it stopped.
+`https://forge.example.org/api/v1`, while another port, scheme or path case is another one.
+
+The same holds for an assessment's delivery (its source and adaptation proposals) and for a fix
+task's PR and branch: a fix task's policy froze the instance at admission, which admits a row
+only on the instance its assessment froze. One instance guard enforces it. Every step for a row,
+an assessment's delivery or a fix task checks it at its entry and, on another instance, leaves the
+row or task as it is: no request is sent for it, not even a read, and its state, stored reads,
+queued writes, PRs and holds stay. The forge handles of these steps come only from the guard, so a
+step that missed its entry's check still cannot reach the other instance; a test holds fix tasks'
+code to the guard, and the reporter's forge access is private to it.
+
+While the forge is configured with another instance:
+
+- The reporter's steps skip the row and note why on it ("left as it is: … is now another forge
+  instance"). The delivery of a pending row and a queued issue close are looked at again five
+  minutes later; reconciliation, issue reads for admission and confirmations skip the row on each
+  pass. The delivery gate stays unsettled, noted on the assessment's waiting fix rows. The
+  read-only checks of a retired assessment's unreceipted delivery wait likewise while the forge of
+  its source or of a repository it may publish to is another instance.
+- Admission leaves the row out. An arriving fix result waits like for a confirmation of its issue
+  (`fix.confirmation_awaited`), which the reporter gives only on the fix's instance, and
+  maintenance neither resumes nor escalates it there.
+- Maintenance neither reconciles a fix PR nor observes the PR of an ended fix task, and does not
+  retire the fix of an ended row or look up its lost publication: the row notes why. A queued
+  cleanup of a fix's branch stays queued, untried.
+- **Try again**, **Retry publication** (also with a workflow-file authorization) and revision
+  requests of a fix are refused, before anything changes.
+- Attention does not count a person's reply on the row's issue number as one on an improvement
+  issue: on the other instance the number names another issue.
+
+Once the forge points at the instance again, everything continues where it stopped.
 
 ## Fix tasks
 
