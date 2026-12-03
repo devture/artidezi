@@ -406,6 +406,260 @@ pub(in super::super) fn origin_row(origin: &FixOrigin) -> String {
     format!(r#"<div class="source-row fix-origin">{issue}{found}</div>"#)
 }
 
+/// The badge pill of a row on the Improvements page.
+pub(in super::super) fn badge_pill(badge: &Badge) -> String {
+    let (tone, symbol, title) = match badge {
+        Badge::Waiting(reason) => ("closed", "clock", reason.as_str()),
+        Badge::FixInProgress => ("working", "clock", "A fix task is working on it"),
+        Badge::FixReady => ("awaiting_review", "eye", "A fix PR waits for review"),
+        Badge::NeedsAttention(problem) => ("needs_human", "alert", problem.reason.as_str()),
+        Badge::ReportOnly => (
+            "report_only",
+            "forge-issue",
+            "The issue is in a repository ArtiDezi does not change",
+        ),
+        Badge::Closed => (
+            "closed",
+            "closed",
+            "The issue is closed, unlabelled or gone",
+        ),
+    };
+    format!(
+        r#"<span class="status {tone}" title="{}">{}{}</span>"#,
+        e(title),
+        icon(symbol),
+        badge.label()
+    )
+}
+
+/// A row of the Improvements page: an issue ArtiDezi opened.
+pub(in super::super) struct PageRow {
+    pub view: RowView,
+    pub issue_link: Option<String>,
+    pub assessment_number: Option<i64>,
+}
+
+/// Whether a row's issue is open, as the page's tabs split them.
+fn is_open(row: &ImprovementIssue) -> bool {
+    row.state == ImprovementIssueState::Open
+}
+
+/// Loads the issues ArtiDezi opened in projects the user may read, newest first. Only
+/// ArtiDezi's records are read; the page makes no forge request.
+pub(in super::super) fn page_rows(
+    o: &StateAccess,
+    access: &Access,
+) -> Result<(Vec<PageRow>, Vec<String>), ApiError> {
+    let rows: Vec<_> =
+        o.db.all_improvement_issues()?
+            .into_iter()
+            .filter(|row| row.issue_number.is_some() && access.can_read(&row.project))
+            .collect();
+    let mut projects: Vec<String> = o
+        .config
+        .projects
+        .iter()
+        .filter(|(name, project)| project.improvements.is_some() && access.can_read(name))
+        .map(|(name, _)| name.clone())
+        .chain(rows.iter().map(|row| row.project.clone()))
+        .collect();
+    projects.sort();
+    projects.dedup();
+    let mut standings = Standings::new(&o.db, &o.config).with_tasks(o.db.list_tasks(None)?);
+    let mut page = Vec::with_capacity(rows.len());
+    for row in rows {
+        let view = standings.view(&row)?;
+        let assessment_number = match o.db.get_task(&row.task_id) {
+            Ok(task) => Some(task.number),
+            Err(artidezi_store::StoreError::NotFound { .. }) => None,
+            Err(error) => return Err(error.into()),
+        };
+        page.push(PageRow {
+            issue_link: issue_link(&o.config, &row, row.issue_number.unwrap_or_default()),
+            view,
+            assessment_number,
+        });
+    }
+    Ok((page, projects))
+}
+
+pub(in super::super) fn improvements_url(query: &TaskQuery) -> String {
+    format!(
+        "/improvements?project={}&filter={}&q={}&page={}",
+        url(&query.project),
+        url(&query.filter),
+        url(&query.q),
+        query.page.max(1)
+    )
+}
+
+fn scope_fields(query: &TaskQuery) -> String {
+    format!(
+        r#"<input type="hidden" name="project" value="{}"><input type="hidden" name="filter" value="{}"><input type="hidden" name="q" value="{}"><input type="hidden" name="page" value="{}">"#,
+        e(&query.project),
+        e(&query.filter),
+        e(&query.q),
+        query.page.max(1)
+    )
+}
+
+fn matches(row: &ImprovementIssue, search: &str) -> bool {
+    if search.is_empty() {
+        return true;
+    }
+    let number = row.issue_number.unwrap_or_default();
+    [
+        row.remote.to_lowercase(),
+        row.project.to_lowercase(),
+        format!("#{number}"),
+        format!("{} #{number}", row.remote.to_lowercase()),
+        row.title.as_deref().unwrap_or_default().to_lowercase(),
+    ]
+    .iter()
+    .any(|text| text.contains(search))
+}
+
+/// The Improvements page: the issues ArtiDezi opened and where their fixes stand.
+pub(in super::super) fn improvements_page(
+    rows: &[PageRow],
+    projects: &[String],
+    token: &Session,
+    query: &TaskQuery,
+    access: &Access,
+) -> String {
+    let mut body = search_form(
+        "/improvements",
+        "Search issues or repositories",
+        query,
+        Some(projects.iter().map(String::as_str).collect()),
+    );
+    body.push_str(r#"<section class="task-board" id="live-content" data-refresh="true"><div class="incoming-controls">"#);
+    let search = query.q.trim().to_lowercase();
+    let matching: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            (query.project.is_empty() || query.project == row.view.row.project)
+                && matches(&row.view.row, &search)
+        })
+        .collect();
+    let filter = if query.filter == "closed" {
+        "closed"
+    } else {
+        ""
+    };
+    let in_filter = |row: &&PageRow, filter: &str| is_open(&row.view.row) == filter.is_empty();
+    write!(body, r#"<form id="task-filters" class="tabs" method="get" action="/improvements" aria-label="Filter improvement issues"><input type="hidden" name="q" value="{}"><input type="hidden" name="project" value="{}">"#, e(&query.q), e(&query.project)).unwrap();
+    for (key, label, symbol, tone) in [
+        ("", "Open", "eye", "open"),
+        ("closed", "Closed", "closed", "closed"),
+    ] {
+        let count = matching.iter().filter(|row| in_filter(row, key)).count();
+        write!(body, r#"<button type="submit" name="filter" value="{key}" class="filter-tab {}" aria-pressed="{}">{}{label}<span class="filter-count {} {tone}">{count}</span></button>"#, if filter == key { "active" } else { "" }, filter == key, icon(symbol), if count > 0 { "nonzero" } else { "" }).unwrap();
+    }
+    body.push_str("</form></div><div class=\"discovery-list\">");
+    let filtered: Vec<_> = matching
+        .into_iter()
+        .filter(|row| in_filter(row, filter))
+        .collect();
+    const PAGE_SIZE: usize = 25;
+    let pages = filtered.len().div_ceil(PAGE_SIZE).max(1);
+    let page = query.page.clamp(1, pages);
+    if filtered.is_empty() {
+        write!(
+            body,
+            r#"<div class="empty-state"><h2>No matching issues</h2><p>{}</p></div>"#,
+            if projects.is_empty() {
+                "No project reports improvements. Configure a project's improvements to have assessments open issues."
+            } else {
+                "Issues ArtiDezi opens for improvements its assessments find appear here."
+            }
+        )
+        .unwrap();
+    }
+    for row in filtered.iter().skip((page - 1) * PAGE_SIZE).take(PAGE_SIZE) {
+        let issue = &row.view.row;
+        let number = issue.issue_number.unwrap_or_default();
+        let title = issue
+            .title
+            .as_deref()
+            .map_or_else(|| "Untitled finding".into(), |title| e(&short(title, 220)));
+        let reference = match &row.issue_link {
+            Some(link) => format!(
+                r#"<a class="source-number" href="{0}" target="_blank" rel="noopener noreferrer">#{number}</a> <span class="source-title-group">(<a class="source-title" href="{0}" target="_blank" rel="noopener noreferrer">{title}</a>)</span>"#,
+                e(link)
+            ),
+            None => format!(
+                r#"<span class="source-number">#{number}</span> <span class="source-title-group">(<span class="source-title">{title}</span>)</span>"#
+            ),
+        };
+        let tone = match &row.view.badge {
+            Badge::FixInProgress => "working",
+            Badge::FixReady => "awaiting_review",
+            Badge::NeedsAttention(_) => "needs_human",
+            Badge::ReportOnly => "report_only",
+            Badge::Waiting(_) | Badge::Closed => "closed",
+        };
+        let found = row.assessment_number.map_or_else(String::new, |task| {
+            format!(
+                r##"<a class="text-link" href="/tasks/{task}#finding-{}">Found in Task #{task}</a>"##,
+                e(&issue.finding_id)
+            )
+        });
+        let line = fix_line(&row.view);
+        write!(
+            body,
+            r#"<article class="task-row discovery-source improvement-issue row-tone-{tone}" id="finding-{}"><div class="task-row-main source-main"><h3 class="source-heading"><span class="source-repository">{}<span>{}</span></span> {reference}</h3><div class="task-meta source-meta"><a class="source-project text-link" href="/improvements?project={}" title="Project">{}{}</a>{found}</div>{}</div><div class="task-row-end source-end"><div class="source-actions">"#,
+            e(&issue.finding_id),
+            icon("forge-issue"),
+            e(&issue.remote),
+            url(&issue.project),
+            icon("project"),
+            e(&issue.project),
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="task-meta source-meta improvement-fix">{line}</div>"#)
+            }
+        )
+        .unwrap();
+        if let Badge::NeedsAttention(problem) = &row.view.badge
+            && problem.try_again
+            && access.can_write(&issue.project)
+        {
+            write!(
+                body,
+                r#"<form method="post" action="/improvements/{}/try-again">{}{}<button class="button positive" title="Queues a new fix task for this issue; it joins the next batch">{}Try again</button></form>"#,
+                url(&issue.finding_id),
+                csrf(token),
+                scope_fields(query),
+                icon("play")
+            )
+            .unwrap();
+        }
+        write!(
+            body,
+            "</div>{}</div></article>",
+            badge_pill(&row.view.badge)
+        )
+        .unwrap();
+    }
+    body.push_str("</div>");
+    if pages > 1 {
+        write!(body, r#"<nav class="pagination" aria-label="Improvement issue pages"><span>Page {page} of {pages} · {} issues</span><div>"#, filtered.len()).unwrap();
+        for (number, label, rel) in [
+            (page.saturating_sub(1), "Previous", "prev"),
+            (page + 1, "Next", "next"),
+        ] {
+            if number > 0 && number <= pages {
+                write!(body, r#"<a class="button secondary" rel="{rel}" href="/improvements?project={}&amp;filter={}&amp;q={}&amp;page={number}">{label}</a>"#, url(&query.project), url(filter), url(&query.q)).unwrap();
+            }
+        }
+        body.push_str("</div></nav>");
+    }
+    body.push_str("</section>");
+    root_shell("Improvements", token, "improvements", "", &body)
+}
+
 /// The issue an event names, as `#N`, when it names one.
 fn issue_ref(event: &Event) -> String {
     event.payload["issue"]

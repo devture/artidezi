@@ -794,6 +794,28 @@ impl ConnectionDb {
             .collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Every row, newest first: the Improvements page and the attention projection.
+    pub fn all_improvement_issues(&self) -> Result<Vec<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues ORDER BY id DESC"
+        ))?;
+        Ok(stmt
+            .query_map([], issue_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// How many issues ArtiDezi opened are still open, per project.
+    pub fn open_improvement_issue_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT project, COUNT(*) FROM improvement_issues
+             WHERE state = 'open' AND issue_number IS NOT NULL GROUP BY project",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Stores a worker's findings document for an attempt. The first offer is final: offering the
     /// same document again returns true without a change, and any other document returns false.
     pub fn receive_improvement_document(

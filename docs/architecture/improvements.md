@@ -16,10 +16,11 @@ settled-delivery gate ([`improvement_fixes.rs`](../../crates/orchestrator/src/im
 admission of fix tasks in batches, their input and prompt (template version 18) and the
 publication of fix PRs ([`fix_tasks.rs`](../../crates/orchestrator/src/fix_tasks.rs)), their
 outcomes, closing issues after a fix, reconciliation of issue state with the retirement of fixes
-whose issue ended, **Try again** as an admin API operation, conflict revisions, and the task
-page's Improvements panel with the links between fix tasks and their assessments
+whose issue ended, **Try again** as an admin API operation and on the Improvements page, conflict
+revisions, the task page's Improvements panel with the links between fix tasks and their
+assessments, and the Improvements page
 ([`improvement_view.rs`](../../crates/orchestrator/src/improvement_view.rs) derives each row's
-standing from stored state). Not yet: the Improvements page and attention items.
+standing from stored state). Not yet: attention items.
 
 ## Goal
 
@@ -568,7 +569,10 @@ number, title, "found in Task #N" and a badge:
 - **Report only**: the issue is in a repository ArtiDezi does not change.
 - **Closed**: the issue is closed, unlabelled or gone, fixed or not.
 
-The page reads only ArtiDezi's records, updated by the scans above; it makes no forge request.
+The page reads only ArtiDezi's records, updated by the scans above; it makes no forge request. It
+lists issues of the projects a user may read, and its navigation entry counts their open issues.
+**Try again** shows on rows whose fix was declined or closed without a PR, for users who may change
+the project.
 
 **Attention and digests.** Only steps that need a person become [attention items](attention.md),
 all of kind Decision:

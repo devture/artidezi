@@ -25,7 +25,10 @@ pub(super) use notifications::{
 mod diff;
 #[path = "improvements.rs"]
 mod improvements;
-pub(super) use improvements::{FixOrigin, TaskImprovements, fix_origin, task_improvements};
+pub(super) use improvements::{
+    FixOrigin, TaskImprovements, fix_origin, improvements_page, improvements_url, page_rows,
+    task_improvements,
+};
 #[path = "markdown.rs"]
 mod markdown;
 
@@ -240,6 +243,7 @@ pub(super) struct NavCounts {
     attention: usize,
     tasks_attention: usize,
     incoming_open: usize,
+    improvements_open: u64,
 }
 
 /// Whether a user may see an attention item.
@@ -253,6 +257,7 @@ pub(super) fn nav_counts(
     tasks: &[Task],
     items: &[AttentionItem],
     snoozes: &[AttentionSnooze],
+    improvements: &std::collections::BTreeMap<String, u64>,
 ) -> NavCounts {
     NavCounts {
         attention: attention::count(access, items, snoozes, Timestamp::now()),
@@ -269,6 +274,11 @@ pub(super) fn nav_counts(
             .iter()
             .filter(|source| !source_is_closed(source) && !source.paused)
             .count(),
+        improvements_open: improvements
+            .iter()
+            .filter(|(project, _)| access.can_read(project))
+            .map(|(_, count)| count)
+            .sum(),
     }
 }
 
@@ -318,6 +328,12 @@ fn shell_with_breadcrumb(
             "incoming",
             "/incoming-changes",
         ),
+        (
+            "improvements",
+            "Improvements",
+            "forge-issue",
+            "/improvements",
+        ),
         ("projects", "Projects", "project", "/projects"),
         ("agents", "Agent profiles", "agent", "/agent-profiles"),
         ("workers", "Workers", "worker", "/workers"),
@@ -326,9 +342,10 @@ fn shell_with_breadcrumb(
             "attention" => token.nav_counts.attention,
             "tasks" => token.nav_counts.tasks_attention,
             "incoming" => token.nav_counts.incoming_open,
+            "improvements" => token.nav_counts.improvements_open as usize,
             _ => 0,
         };
-        let badge = if matches!(key, "attention" | "tasks" | "incoming") {
+        let badge = if matches!(key, "attention" | "tasks" | "incoming" | "improvements") {
             format!(
                 r#"<span class="nav-count {}" title="{}">{count}</span>"#,
                 if count > 0 { "nonzero" } else { "" },
@@ -336,6 +353,7 @@ fn shell_with_breadcrumb(
                     "attention" => "Items that need a person",
                     "tasks" => "Tasks needing attention or review",
                     "incoming" => "Open incoming changes",
+                    "improvements" => "Open issues ArtiDezi opened for improvements",
                     _ => "",
                 }
             )

@@ -22,10 +22,20 @@ pub(super) const TWO_FINDINGS: &str = r#"{"schema_version": 1, "improvements": [
 /// An update assessed in `mode` whose findings were processed, and reported when `mode`
 /// publishes. Returns the assessment.
 pub(super) async fn assessed(mode: PullRequestMode, findings: &str) -> (World, Task) {
+    assessed_with(mode, findings, |_| {}).await
+}
+
+/// [`assessed`], with more setup of the project's configuration.
+pub(super) async fn assessed_with(
+    mode: PullRequestMode,
+    findings: &str,
+    setup: impl FnOnce(&mut artidezi_config::model::Project) + Send + 'static,
+) -> (World, Task) {
     let w = world_with_setup(Some(UiConfig::new(false)), move |o| {
         enable_improvements(o);
         let project = o.config.projects.get_mut("roles").unwrap();
         project.pull_requests.as_mut().unwrap().handlers[0].mode = mode;
+        setup(project);
     })
     .await;
     w.forge
@@ -283,4 +293,246 @@ async fn assessments_say_why_they_have_no_improvements() {
         .unwrap();
     }
     assert!(page(&task).contains("Not offered: the issue listing of role is out of date"));
+}
+
+fn decline(w: &World, row: &ImprovementIssue) {
+    let o = w.state.orchestrator.lock().unwrap();
+    let change = FixRowChange {
+        declined: Some(true),
+        ..FixRowChange::event("fix.declined", serde_json::json!({}))
+    };
+    assert!(
+        o.db.change_fix_row(&row.finding_id, None, &change, Timestamp::now())
+            .unwrap()
+    );
+}
+
+fn close_issue(w: &World, row: &ImprovementIssue) {
+    let o = w.state.orchestrator.lock().unwrap();
+    let change = ImprovementIssueChange {
+        state: ImprovementIssueState::Closed,
+        issue: None,
+        retry_count: None,
+        next_attempt_at: None,
+        event: "improvement.issue_closed".into(),
+        payload: serde_json::json!({"issue": row.issue_number}),
+    };
+    assert!(
+        o.db.change_improvement_issue(
+            &row.finding_id,
+            ImprovementIssueState::Open,
+            &change,
+            Timestamp::now()
+        )
+        .unwrap()
+    );
+}
+
+/// The rows of the Improvements page.
+fn page_rows(page: &str) -> Vec<&str> {
+    page.split(r#"<article class="task-row discovery-source improvement-issue"#)
+        .skip(1)
+        .map(|row| row.split("</article>").next().unwrap())
+        .collect()
+}
+
+fn nav_count(page: &str) -> &str {
+    page.split(r#"href="/improvements">"#)
+        .nth(1)
+        .unwrap()
+        .split(r#"title="Open issues ArtiDezi opened for improvements">"#)
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_improvements_page_lists_issues_by_state_within_grants() {
+    let (w, task) = assessed(PullRequestMode::Publish, TWO_FINDINGS).await;
+    let issues = rows(&w, &task);
+    let base = w.base_url.clone();
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        for user in [
+            test_ui_user(
+                "reader",
+                "Reader",
+                false,
+                BTreeMap::from([("roles".into(), UiGrant::Read)]),
+            ),
+            test_ui_user("stranger", "Stranger", false, BTreeMap::new()),
+        ] {
+            o.db.create_ui_user(&user).unwrap();
+        }
+    }
+    let admin = login_browser(&base);
+    let reader = login_named_browser(&base, "reader", UI_PASSWORD);
+    let stranger = login_named_browser(&base, "stranger", UI_PASSWORD);
+    let page = |cookie: &str, path: &str| {
+        let (status, _, body) = browser_request(&base, path, Some(cookie), None, None);
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    };
+
+    let open = page(&admin, "/improvements");
+    assert_eq!(nav_count(&open), "2");
+    let listed = page_rows(&open);
+    assert_eq!(listed.len(), 2);
+    // Newest first; each row names its issue, where it was found and why its fix waits.
+    let (first, second) = (
+        issues[0].issue_number.unwrap(),
+        issues[1].issue_number.unwrap(),
+    );
+    assert!(listed[1].contains(&format!(">#{first}</a>")));
+    assert!(listed[1].contains("Drop the ignored legacy option &lt;b&gt;now&lt;/b&gt;"));
+    assert!(listed[1].contains(&format!(
+        r#"href="/tasks/{0}#finding-{1}">Found in Task #{0}</a>"#,
+        task.number, issues[0].finding_id
+    )));
+    assert!(listed[1].contains("Waiting for #1 to land"));
+    assert!(listed[1].contains(">Waiting</span>"));
+    assert!(!open.contains(">Try again</button>"));
+    // Readers see the same rows; users without a grant see none.
+    assert_eq!(page_rows(&page(&reader, "/improvements")).len(), 2);
+    let hidden = page(&stranger, "/improvements");
+    assert_eq!(nav_count(&hidden), "0");
+    assert!(page_rows(&hidden).is_empty());
+    assert!(!hidden.contains("legacy option"));
+
+    // A closed issue moves to the Closed tab.
+    close_issue(&w, &issues[1]);
+    let open = page(&admin, "/improvements");
+    assert_eq!(nav_count(&open), "1");
+    assert_eq!(page_rows(&open).len(), 1);
+    assert!(open.contains(r#"<span class="filter-count nonzero closed">1</span>"#));
+    let closed = page(&admin, "/improvements?filter=closed");
+    let listed = page_rows(&closed);
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].contains(&format!(">#{second}</a>")));
+    assert!(listed[0].contains(">Closed</span>"));
+
+    // Search covers titles, repositories and numbers; the project filter applies too.
+    assert_eq!(page_rows(&page(&admin, "/improvements?q=LEGACY")).len(), 1);
+    assert_eq!(
+        page_rows(&page(&admin, &format!("/improvements?q=%23{first}"))).len(),
+        1
+    );
+    assert_eq!(
+        page_rows(&page(&admin, "/improvements?q=org%2Frole")).len(),
+        1
+    );
+    assert!(page_rows(&page(&admin, "/improvements?project=other")).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declined_fixes_can_be_tried_again_by_writers() {
+    let (w, task) = assessed(PullRequestMode::Publish, TWO_FINDINGS).await;
+    let issues = rows(&w, &task);
+    let base = w.base_url.clone();
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.create_ui_user(&test_ui_user(
+            "reader",
+            "Reader",
+            false,
+            BTreeMap::from([("roles".into(), UiGrant::Read)]),
+        ))
+        .unwrap();
+    }
+    decline(&w, &issues[0]);
+    let admin = login_browser(&base);
+    let reader = login_named_browser(&base, "reader", UI_PASSWORD);
+    let get =
+        |cookie: &str| browser_request(&base, "/improvements?q=legacy", Some(cookie), None, None).2;
+
+    let page = get(&admin);
+    let row = page_rows(&page)[0];
+    assert!(row.contains(">Needs attention</span>"), "{row}");
+    assert!(row.contains(">Try again</button>"));
+    let action = format!(
+        "/improvements/{}/try-again",
+        issues[0].finding_id.replace(':', "%3A")
+    );
+    assert!(row.contains(&format!(r#"action="{action}""#)), "{row}");
+    // Readers see the problem but not the button, and cannot post it.
+    let reader_page = get(&reader);
+    assert!(!reader_page.contains(">Try again</button>"));
+    let csrf = page_csrf(&reader_page);
+    let post = |cookie: &str, csrf: &str| {
+        browser_request(
+            &base,
+            &action,
+            Some(cookie),
+            Some(&base),
+            Some(&[
+                ("csrf", csrf),
+                ("q", "legacy"),
+                ("filter", ""),
+                ("project", ""),
+                ("page", "1"),
+            ]),
+        )
+    };
+    assert_eq!(post(&reader, &csrf).0, 403);
+    // A form without the session's token is refused.
+    assert_eq!(post(&admin, "wrong").0, 403);
+    let still = rows(&w, &task);
+    assert!(still[0].declined);
+
+    let (status, headers, _) = post(&admin, &page_csrf(&page));
+    assert_eq!(status, 303);
+    assert_eq!(
+        headers["location"],
+        "/improvements?project=&filter=&q=legacy&page=1"
+    );
+    let row = &rows(&w, &task)[0];
+    assert!(!row.declined);
+    assert!(row.fix_queued_at.is_some());
+    let page = get(&admin);
+    assert!(!page.contains(">Try again</button>"));
+    assert!(page_rows(&page)[0].contains(">Waiting</span>"));
+    // Trying again once more is refused, since nothing ended.
+    assert_eq!(post(&admin, &page_csrf(&page)).0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_improvements_page_shows_25_issues_per_page() {
+    let improvements: Vec<_> = (1..=27)
+        .map(|n| {
+            serde_json::json!({"kind": "new", "repository": "role",
+                "title": format!("Finding number {n:02}"), "what": "What.", "why": "Why.",
+                "where": [{"path": "defaults.yml", "anchor": "option"}], "suggested_fix": "Fix it."})
+        })
+        .collect();
+    let findings = serde_json::json!({"schema_version": 1, "improvements": improvements});
+    let (w, task) = assessed_with(PullRequestMode::Publish, &findings.to_string(), |project| {
+        project.improvements.as_mut().unwrap().max_issues_per_review = 30;
+    })
+    .await;
+    assert_eq!(rows(&w, &task).len(), 27);
+    // Each pass opens a few issues.
+    for _ in 0..10 {
+        let o = w.state.orchestrator.lock().unwrap();
+        assert!(
+            o.report_improvement_issues_at(Timestamp::now())
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(rows(&w, &task).iter().all(|row| row.issue_number.is_some()));
+    let cookie = login_browser(&w.base_url);
+    let page = |path: &str| browser_request(&w.base_url, path, Some(&cookie), None, None).2;
+    let first = page("/improvements");
+    assert_eq!(page_rows(&first).len(), 25);
+    assert!(first.contains("Page 1 of 2 · 27 issues"));
+    assert!(
+        first.contains(r#"rel="next" href="/improvements?project=&amp;filter=&amp;q=&amp;page=2""#)
+    );
+    let second = page("/improvements?page=2");
+    assert_eq!(page_rows(&second).len(), 2);
+    // The oldest findings come last.
+    assert!(second.contains("Finding number 01"));
+    assert!(second.contains(r#"rel="prev""#));
 }

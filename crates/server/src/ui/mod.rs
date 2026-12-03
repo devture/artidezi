@@ -155,6 +155,8 @@ pub(super) fn router(api: SharedState, config: UiConfig) -> Router {
         .route("/incoming-changes/scan", post(scan_incoming))
         .route("/incoming-changes/{id}/resume", post(resume_source))
         .route("/incoming-changes/{id}/pause", post(pause_source))
+        .route("/improvements", get(improvements))
+        .route("/improvements/{id}/try-again", post(try_fix_again))
         .route("/assets/{name}", get(assets::serve))
         // 32,000 Unicode characters can occupy 384 KB in a URL-encoded form.
         .layer(DefaultBodyLimit::max(512 * 1024))
@@ -369,7 +371,9 @@ async fn session(state: &UiState, headers: &HeaderMap) -> Result<Option<Session>
         visible_data(&access, &mut sources, &mut tasks);
         let items = o.db.list_attention_items()?;
         let snoozes = o.db.list_attention_snoozes(&access.id)?;
-        let nav_counts = render::nav_counts(&access, &sources, &tasks, &items, &snoozes);
+        let improvements = o.db.open_improvement_issue_counts()?;
+        let nav_counts =
+            render::nav_counts(&access, &sources, &tasks, &items, &snoozes, &improvements);
         Ok(Some(Session {
             csrf: stored.csrf,
             access,
@@ -1667,6 +1671,53 @@ async fn incoming_changes(
         &session.access,
     ))
     .into_response())
+}
+
+async fn improvements(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Query(query): Query<TaskQuery>,
+) -> Result<Response, UiError> {
+    let Some(session) = session(&state, &headers).await? else {
+        return Ok(Redirect::to("/login").into_response());
+    };
+    let access = session.access.clone();
+    let (rows, projects) = with_state(&state.api, move |o| render::page_rows(o, &access)).await?;
+    Ok(Html(render::improvements_page(
+        &rows,
+        &projects,
+        &session,
+        &query,
+        &session.access,
+    ))
+    .into_response())
+}
+
+/// **Try again** on the Improvements page: a new fix task for a row whose fix ended without an
+/// open fix PR.
+async fn try_fix_again(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<IncomingActionForm>,
+) -> Result<Response, UiError> {
+    let session = require_form(&state, &headers, &form.csrf).await?;
+    let next = render::improvements_url(&form.query());
+    let access = session.access;
+    with_orchestrator(&state.api, move |o| {
+        let access = fresh_access(o, &access)?;
+        let row =
+            o.db.get_improvement_issue(&id)?
+                .filter(|row| access.can_read(&row.project))
+                .ok_or_else(|| ApiError::not_found("Improvement issue not found."))?;
+        if !access.can_write(&row.project) {
+            return Err(ApiError::forbidden());
+        }
+        o.try_fix_again(&id, &access.actor())?;
+        Ok(())
+    })
+    .await?;
+    Ok(Redirect::to(&next).into_response())
 }
 
 async fn agent_profiles(

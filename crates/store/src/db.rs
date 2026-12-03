@@ -191,6 +191,14 @@ impl Db {
         self.connection().list_improvement_issues(task_id)
     }
 
+    pub fn all_improvement_issues(&self) -> Result<Vec<ImprovementIssue>> {
+        self.connection().all_improvement_issues()
+    }
+
+    pub fn open_improvement_issue_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        self.connection().open_improvement_issue_counts()
+    }
+
     pub fn get_improvement_issue(&self, finding_id: &str) -> Result<Option<ImprovementIssue>> {
         self.connection().get_improvement_issue(finding_id)
     }
