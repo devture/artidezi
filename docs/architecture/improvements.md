@@ -405,11 +405,15 @@ Outcomes:
   observed merge of the fix PR marks the row `fixed`, which permanently ends fix scheduling for it,
   and the task is `done`. The forge usually closes the issue itself, but not always (GitHub ignores
   closing keywords for PRs into a non-default branch). The merge is observed by the task's
-  reconciliation, or for a fix PR whose task a person closed by a read of the PR in maintenance;
-  either queues the issue's close on the row (`fix.merged`). The PR's terminal receipt is stored in
-  one transaction with what follows from it (the row's `fixed` flag and queued close, or its
-  `declined` flag, and the task's new state), so a crash never leaves a merged receipt whose
-  outcome is missing, which reconciliation of open PRs would skip. The reporting step then reads the
+  reconciliation, for a fix PR whose task a person closed by a read of the PR in maintenance, and
+  also by every other read that finds it merged: a close for "no longer applies" or for retirement,
+  and a revision about to update it. Each records the same outcome (`fix.merged`): the row is
+  fixed, the issue's close is queued while the row is open, and a fix task that is not terminal is
+  `done` (a closed or retired one keeps its state); the revision or close then stops. The PR's
+  terminal receipt is stored in one transaction with what follows from it (the row's `fixed` flag
+  and queued close, or its `declined` flag, and the task's new state), so a crash never leaves a
+  merged receipt whose outcome is missing, which reconciliation of open PRs would skip. The
+  retention pass, which observes other retired tasks' PRs, leaves fix PRs to these paths. The reporting step then reads the
   issue: one the forge closed just ends the row; one still open gets a comment naming the merged PR
   and is closed, as authorized, planned and receipted issue writes (`fix.issue_comment_planned`,
   `fix.issue_commented`, `fix.issue_close_planned`, `improvement.issue_closed`). A lost comment is
@@ -420,7 +424,8 @@ Outcomes:
 - `approve_untouched` means "no longer applies": after the issue reread, the controller closes the
   task's own open fix PR if it has one (below, with `fix.close_planned` and its receipt), queues the
   issue's close with a comment carrying the agent's summary and the base commit
-  (`fix.no_longer_applies`), and the task is `done`. The reporting step comments on and closes the
+  (`fix.no_longer_applies`), and the task is `done`. A PR found merged instead counts as the fix,
+  as above, and nothing is queued for "no longer applies". The reporting step comments on and closes the
   issue as above, so an interrupted sequence continues where it stopped.
 - `needs_human` and `failed` follow manual-task handling and give **Fix needs attention** items.
   Fix tasks have no automatic reevaluation.

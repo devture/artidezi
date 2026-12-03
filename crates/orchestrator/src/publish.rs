@@ -573,6 +573,12 @@ impl Orchestrator {
             // Merged between two tries of the same delivery; only the others remain.
             return Ok(true);
         }
+        if task.kind == TaskKind::Improvement && info.state == ForgeMrState::Merged {
+            // A person merged the fix while it was revised: the merge counts like any other
+            // observed one, and the revision has nothing left to publish.
+            self.record_fix_merged(task, Some(&attempt.id), mr)?;
+            return Ok(false);
+        }
         let reason = if info.state != ForgeMrState::Open {
             Some("proposal was closed or merged; not rewriting")
         } else if info.source_branch != source_branch(&task.id)

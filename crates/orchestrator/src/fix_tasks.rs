@@ -691,11 +691,11 @@ pub(crate) enum FixClose {
     Conflict(String),
 }
 
-/// A merged fix PR: the row is fixed for good and its issue is closed unless it already is.
-fn fix_merged(task: &Task, mr: &PublishedMergeRequest) -> FixRowChange {
+/// A merged fix PR: the row is fixed for good, and its issue's close is queued while it is open.
+fn fix_merged(task: &Task, mr: &PublishedMergeRequest, issue_open: bool) -> FixRowChange {
     FixRowChange {
         fixed: true,
-        close_comment: Some(Some(format!("Fixed by {}.", mr.url))),
+        close_comment: issue_open.then(|| Some(format!("Fixed by {}.", mr.url))),
         ..FixRowChange::event("fix.merged", serde_json::json!({"fix_task": task.id}))
     }
 }
@@ -727,13 +727,16 @@ impl Orchestrator {
             if mr.state != MergeRequestState::Open {
                 continue;
             }
-            if let FixClose::Conflict(reason) = self.close_fix_pr(
+            match self.close_fix_pr(
                 task,
                 Some(&attempt.id),
                 &mr,
                 &format!("Closed because #{} no longer applies.", fix.issue_number),
             )? {
-                return self.needs_human(task, attempt, &reason);
+                FixClose::Conflict(reason) => return self.needs_human(task, attempt, &reason),
+                // A person merged the fix meanwhile: the row is fixed and the task done.
+                FixClose::Merged => return Ok(()),
+                FixClose::Closed => {}
             }
         }
         let base = job
@@ -850,8 +853,39 @@ impl Orchestrator {
                 FixClose::Closed
             }
         };
-        self.record_fix_pr_state(task, attempt_id, mr, &outcome, None, None)?;
+        if outcome == FixClose::Merged {
+            // A person merged it meanwhile: the merge counts like any other observed one.
+            self.record_fix_merged(task, attempt_id, mr)?;
+        } else {
+            self.record_fix_pr_state(task, attempt_id, mr, &outcome, None, None)?;
+        }
         Ok(outcome)
+    }
+
+    /// Records an observed merge of a fix PR with what follows from it, wherever it is observed:
+    /// the row is fixed, its issue's close is queued while the row is open, and a fix task that
+    /// is not terminal is done. A terminal one, such as a task a person closed or a retired one,
+    /// keeps its state.
+    pub(crate) fn record_fix_merged(
+        &mut self,
+        task: &Task,
+        attempt_id: Option<&str>,
+        mr: &PublishedMergeRequest,
+    ) -> Result<()> {
+        let issue_open = self
+            .db
+            .fix_row_of(&task.id)?
+            .is_some_and(|row| row.state == ImprovementIssueState::Open);
+        let current = self.db.get_task(&task.id)?.state;
+        let task_state = (!current.is_terminal()).then_some((TaskState::Done, "orchestrator"));
+        self.record_fix_pr_state(
+            task,
+            attempt_id,
+            mr,
+            &FixClose::Merged,
+            Some(fix_merged(task, mr, issue_open)),
+            task_state,
+        )
     }
 
     /// Whether this task planned closing the PR at its recorded head.
@@ -950,15 +984,7 @@ impl Orchestrator {
                     }
                 }
                 RemoteState::Merged => {
-                    let row = fix_merged(task, &mr);
-                    self.record_fix_pr_state(
-                        task,
-                        None,
-                        &mr,
-                        &FixClose::Merged,
-                        Some(row),
-                        Some((TaskState::Done, "orchestrator")),
-                    )?;
+                    self.record_fix_merged(task, None, &mr)?;
                     return Ok(TaskState::Done);
                 }
                 RemoteState::Closed => {
@@ -1022,10 +1048,7 @@ impl Orchestrator {
                 .get_merge_request(&repo.remote, mr.number)?;
             match info.state {
                 RemoteState::Open => {}
-                RemoteState::Merged => {
-                    let row = fix_merged(&task, &mr);
-                    self.record_fix_pr_state(&task, None, &mr, &FixClose::Merged, Some(row), None)?;
-                }
+                RemoteState::Merged => self.record_fix_merged(&task, None, &mr)?,
                 RemoteState::Closed => {
                     let row = if self.fix_close_planned(&task, &mr)? {
                         None

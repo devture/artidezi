@@ -1249,3 +1249,88 @@ fn a_slow_issue_forge_postpones_a_fix_effect_instead_of_holding_up_the_controlle
         1
     );
 }
+
+#[test]
+fn retiring_a_fix_whose_pr_a_person_merged_records_the_fix() {
+    let mut w = World::new();
+    let (task, fix, mr, number) = published_fix(&mut w);
+    w.orchestrator.close_task(&fix.id, "operator").unwrap();
+    merge_as_person(&w, "org/role", mr.number);
+    w.forge.close_issue("org/role", number).unwrap();
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(later(20))
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rows(&w, &task)[0].state, ImprovementIssueState::Closed);
+    // Retirement finds the PR merged instead of closing it.
+    let report = w.orchestrator.tick_at(later(21)).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        w.orchestrator.db.list_merge_requests(&fix.id).unwrap()[0].state,
+        MergeRequestState::Merged
+    );
+    let row = rows(&w, &task)[0].clone();
+    assert!(row.fixed, "merged receipt persisted without fixed outcome");
+    // The issue is already closed: nothing is queued for it.
+    assert!(row.close_comment.is_none());
+    assert_eq!(events_of(&w, &task, "fix.merged").len(), 1);
+}
+
+#[test]
+fn a_fix_that_no_longer_applies_after_a_person_merged_it_records_the_fix() {
+    let mut w = World::new();
+    let (task, fix, mr, number) = published_fix(&mut w);
+    w.orchestrator
+        .request_revision(&fix.id, "Check again", "operator")
+        .unwrap();
+    merge_as_person(&w, "org/role", mr.number);
+    let revised = {
+        let script = unchanged_agent(&w, "approve_untouched");
+        work_fix(&mut w, &script)
+    };
+    assert_eq!(revised.state, TaskState::Done);
+    assert_eq!(
+        w.orchestrator.db.list_merge_requests(&fix.id).unwrap()[0].state,
+        MergeRequestState::Merged
+    );
+    let row = rows(&w, &task)[0].clone();
+    assert!(row.fixed, "merged receipt persisted without fixed outcome");
+    assert!(events_of(&w, &task, "fix.no_longer_applies").is_empty());
+    assert!(
+        w.orchestrator
+            .try_fix_again(&row.finding_id, "operator")
+            .is_err()
+    );
+    // The issue is still open: it is closed as fixed, not as no longer applying.
+    let report = pass(&mut w.orchestrator, later(20));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!issue_open(&w, number));
+    let comments = issue_comments(&w, number);
+    assert!(
+        comments[0].starts_with(&format!("Fixed by {}.", mr.url)),
+        "{comments:?}"
+    );
+}
+
+#[test]
+fn a_revised_fix_whose_pr_a_person_merged_records_the_fix() {
+    let mut w = World::new();
+    let (task, fix, mr, _) = published_fix(&mut w);
+    w.orchestrator
+        .request_revision(&fix.id, "Also update the docs", "operator")
+        .unwrap();
+    merge_as_person(&w, "org/role", mr.number);
+    let revised = {
+        let script = fix_agent(&w, "fix.sh");
+        work_fix(&mut w, &script)
+    };
+    assert_eq!(revised.state, TaskState::Done);
+    assert_eq!(
+        w.orchestrator.db.list_merge_requests(&fix.id).unwrap()[0].state,
+        MergeRequestState::Merged
+    );
+    let row = rows(&w, &task)[0].clone();
+    assert!(row.fixed);
+    assert!(row.close_comment.is_some());
+}

@@ -178,6 +178,11 @@ impl Orchestrator {
             {
                 continue;
             }
+            // A fix PR's terminal state has outcomes of its own, which the maintenance pass
+            // records when it observes the PRs of ended fix tasks.
+            if task.kind == TaskKind::Improvement {
+                continue;
+            }
             for mr in self.db.list_merge_requests(&task.id)? {
                 if mr.state != MergeRequestState::Open {
                     continue;
