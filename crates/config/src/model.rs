@@ -596,6 +596,39 @@ pub struct Project {
     /// Attention page settings that differ from the instance's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<ProjectAttention>,
+    /// Improvement issues and fix PRs for debt that assessments notice. Absent means off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improvements: Option<Improvements>,
+}
+
+/// How assessments of this project report debt next to their verdict. Applies to every `assess`
+/// handler: `dry_run` handlers only record proposed issues, `publish` handlers open them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Improvements {
+    pub level: artidezi_contract::improvements::ImprovementLevel,
+    /// Fix tasks and fix PRs open at once (1 to 20).
+    pub max_open_fix_prs: u32,
+    /// Runaway guard: an assessment reporting more findings has them all rejected (1 to 50).
+    #[serde(default = "default_max_issues_per_review")]
+    pub max_issues_per_review: u32,
+    /// The one label of ArtiDezi's improvement issues.
+    #[serde(default = "default_improvement_label")]
+    pub label: String,
+    /// `read_only` repositories of the project that may receive issues, which ArtiDezi never fixes.
+    #[serde(default)]
+    pub report_repositories: Vec<String>,
+    /// Trusted guidance added to the level's prompt section. Cannot widen authority.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
+}
+
+fn default_max_issues_per_review() -> u32 {
+    20
+}
+
+fn default_improvement_label() -> String {
+    "artidezi-improvement".to_owned()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

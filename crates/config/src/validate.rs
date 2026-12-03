@@ -791,6 +791,9 @@ pub fn validate(config: &Config) -> Vec<Problem> {
                 }
             }
         }
+        if let Some(improvements) = &project.improvements {
+            validate_improvements(&ctx, project, improvements, &mut problems);
+        }
         if project
             .allowed_delivery_modes
             .contains(&DeliveryMode::Shadow)
@@ -1090,6 +1093,61 @@ pub fn validate(config: &Config) -> Vec<Problem> {
     }
 
     problems
+}
+
+fn validate_improvements(
+    ctx: &str,
+    project: &crate::model::Project,
+    improvements: &crate::model::Improvements,
+    problems: &mut Vec<Problem>,
+) {
+    use artidezi_contract::improvements::MAX_ISSUES_PER_REVIEW;
+    if !(1..=20).contains(&improvements.max_open_fix_prs) {
+        problems.push(problem(format!(
+            "{ctx}: improvements.max_open_fix_prs must be 1 to 20"
+        )));
+    }
+    if !(1..=MAX_ISSUES_PER_REVIEW).contains(&improvements.max_issues_per_review) {
+        problems.push(problem(format!(
+            "{ctx}: improvements.max_issues_per_review must be 1 to {MAX_ISSUES_PER_REVIEW}"
+        )));
+    }
+    let label = &improvements.label;
+    if label.trim().is_empty()
+        || label.trim() != label
+        || label.chars().count() > 50
+        || label.chars().any(char::is_control)
+    {
+        problems.push(problem(format!(
+            "{ctx}: improvements.label must be a nonempty label of at most 50 characters without surrounding spaces"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for id in &improvements.report_repositories {
+        if !seen.insert(id) {
+            problems.push(problem(format!(
+                "{ctx}: improvements.report_repositories lists {id} twice"
+            )));
+        }
+        if project
+            .repositories
+            .get(id)
+            .is_none_or(|r| r.agent_access != RepositoryAccess::ReadOnly)
+        {
+            problems.push(problem(format!(
+                "{ctx}: improvements.report_repositories entry {id} must be a read_only repository of the project"
+            )));
+        }
+    }
+    if !project.pull_requests.as_ref().is_some_and(|d| {
+        d.handlers
+            .iter()
+            .any(|h| h.action == crate::model::PullRequestAction::Assess)
+    }) {
+        problems.push(problem(format!(
+            "{ctx}: improvements require a pull request handler with action: assess"
+        )));
+    }
 }
 
 pub(crate) fn validate_network(ctx: &str, network: &NetworkPolicy, problems: &mut Vec<Problem>) {

@@ -1508,3 +1508,137 @@ fn ntfy_notifications_need_https_credentials_and_a_topic_per_person() {
         problems_of(&text.replace("https://ntfy.example.com", "http://localhost:2586")).is_empty()
     );
 }
+
+#[test]
+fn improvements_have_defaults_and_validate_repositories_and_handlers() {
+    use artidezi_config::model::{
+        Improvements, PullRequestAction, PullRequestDiscovery, PullRequestHandler,
+    };
+    use artidezi_contract::improvements::ImprovementLevel;
+
+    let block: Improvements = serde_saphyr::from_str(
+        "level: important\nmax_open_fix_prs: 3\nreport_repositories: [acme-playbook]\n",
+    )
+    .unwrap();
+    assert_eq!(block.level, ImprovementLevel::Important);
+    assert_eq!(block.max_issues_per_review, 20);
+    assert_eq!(block.label, "artidezi-improvement");
+    assert!(serde_saphyr::from_str::<Improvements>("max_open_fix_prs: 3\n").is_err());
+    assert!(serde_saphyr::from_str::<Improvements>("level: important\n").is_err());
+
+    let mut config = parse(VALID).unwrap();
+    let name = config.projects.keys().next().unwrap().clone();
+    let handler = |action| PullRequestHandler {
+        adaptation_action: Default::default(),
+        target_conflicts: Default::default(),
+        safe_verdict_action: Default::default(),
+        safe_verdict_checks: Default::default(),
+        mode: Default::default(),
+        id: "renovate".into(),
+        agent_profile: None,
+        authors: Some(vec!["renovate[bot]".into()]),
+        author_regex: None,
+        title_regex: None,
+        catch_all: false,
+        action,
+        wait_for_checks_to_finish: true,
+        require_successful_checks: false,
+        ci_context: Default::default(),
+        instructions: "Assess".into(),
+    };
+    let project = config.projects.get_mut(&name).unwrap();
+    project.improvements = Some(block.clone());
+    let problems = artidezi_config::validate(&config);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.0.contains("improvements require a pull request handler")),
+        "{problems:?}"
+    );
+
+    let project = config.projects.get_mut(&name).unwrap();
+    project.pull_requests = Some(PullRequestDiscovery {
+        poll_interval_seconds: 60,
+        settle_seconds: 10,
+        max_runs_per_pull_request: 3,
+        max_active_tasks: 1,
+        repositories: vec!["ansible-role-notes".into()],
+        ci_log_context: Default::default(),
+        retries: Default::default(),
+        handlers: vec![handler(PullRequestAction::Assess)],
+    });
+    assert!(artidezi_config::validate(&config).is_empty());
+
+    for (change, needle) in [
+        (
+            Improvements {
+                report_repositories: vec!["ansible-role-notes".into()],
+                ..block.clone()
+            },
+            "must be a read_only repository",
+        ),
+        (
+            Improvements {
+                report_repositories: vec!["missing".into()],
+                ..block.clone()
+            },
+            "must be a read_only repository",
+        ),
+        (
+            Improvements {
+                max_open_fix_prs: 21,
+                ..block.clone()
+            },
+            "max_open_fix_prs",
+        ),
+        (
+            Improvements {
+                max_open_fix_prs: 0,
+                ..block.clone()
+            },
+            "max_open_fix_prs",
+        ),
+        (
+            Improvements {
+                max_issues_per_review: 51,
+                ..block.clone()
+            },
+            "max_issues_per_review",
+        ),
+        (
+            Improvements {
+                label: " ".into(),
+                ..block.clone()
+            },
+            "improvements.label",
+        ),
+    ] {
+        let mut changed = config.clone();
+        changed.projects.get_mut(&name).unwrap().improvements = Some(change);
+        let problems = artidezi_config::validate(&changed);
+        assert!(problems.iter().any(|p| p.0.contains(needle)), "{needle}");
+    }
+
+    let mut ignoring = config.clone();
+    ignoring
+        .projects
+        .get_mut(&name)
+        .unwrap()
+        .pull_requests
+        .as_mut()
+        .unwrap()
+        .handlers = vec![handler(PullRequestAction::Ignore)];
+    assert!(
+        artidezi_config::validate(&ignoring)
+            .iter()
+            .any(|p| p.0.contains("improvements require"))
+    );
+
+    // Manual tasks never carry the block; discovery freezes it for assessments.
+    let policy = config
+        .resolve_project(&name, &TaskSelection::default(), vec![Outcome::Proposal])
+        .unwrap();
+    assert!(policy.improvements.is_none());
+    let schema = serde_json::to_string(&schemars::schema_for!(artidezi_config::Config)).unwrap();
+    assert!(schema.contains("max_open_fix_prs"));
+}

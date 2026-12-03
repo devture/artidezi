@@ -55,6 +55,10 @@ pub struct ResolvedProjectPolicy {
     pub allowed_outcomes: Vec<Outcome>,
     /// Keyed by repository id.
     pub repositories: BTreeMap<String, ResolvedRepository>,
+    /// The project's improvements block, frozen for assessments of incoming changes only.
+    /// Absent on manual tasks, historical tasks and projects without the block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improvements: Option<crate::model::Improvements>,
 }
 
 /// Trusted source identity and immutable input, resolved by the controller, never by the agent.
@@ -300,6 +304,7 @@ impl Config {
             effects: project.effects,
             allowed_outcomes,
             repositories,
+            improvements: None,
         })
     }
 }

@@ -806,6 +806,8 @@ impl Orchestrator {
             && handler.adaptation_action == artidezi_config::model::AdaptationAction::Merge;
         // Patches may be prepared and verified in shadow mode even when publishing is forbidden.
         policy.effects.publish_adaptation_merge_requests &= publishing;
+        // Every assessing handler offers improvements; dry-run tasks only record them.
+        policy.improvements = self.config.projects[&source.project].improvements.clone();
         for repository in policy.repositories.values_mut() {
             repository.tagging = None;
         }
