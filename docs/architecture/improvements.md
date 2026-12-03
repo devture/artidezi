@@ -594,9 +594,10 @@ has no open fix PR; it clears the `declined` flag and records `fix.retry_request
 ## Visibility
 
 **Task page.** The assessing task has an **Improvements** panel under "Published changes": one row
-per finding with the issue link and title and its state (Would open, Waiting, Opened, Already
-covered, Skipped as duplicate, Dropped as superseded, Refused, Failed), the fix PR and its state, or
-why the fix waits. The page keeps refreshing after the assessment finished while a row can still
+per finding with the issue link and title, the fix PR and its state, or why the fix waits, and the
+same badge as the Improvements page below. A finding that never became an issue of its own shows
+what happened to it instead: Would open, Already covered, Skipped as duplicate or Dropped as
+superseded. The page keeps refreshing after the assessment finished while a row can still
 change: its verdict awaits delivery, its issue is open or a fix PR is open. A task offered the feature that found nothing says "None found (level: …)"; one
 whose findings were rejected or not offered says why. Fix tasks link both ways ("Fixes #12 · found
 in Task #31"), and the task list shows their origin as **Improvement**. A held fix task whose
@@ -613,7 +614,8 @@ number, title, "found in Task #N" and a badge:
 - **Fix ready for review**: a fix PR is open.
 - **Needs attention**: the fix task needs a person, its PR was declined, or a write failed.
 - **Report only**: the issue is in a repository ArtiDezi does not change.
-- **Closed**: the issue is closed, unlabelled or gone, fixed or not.
+- **Fixed**, **Closed**, **Label removed** or **Deleted**: how the issue ended; Fixed once a fix PR
+  merged.
 
 The page reads only ArtiDezi's records, updated by the scans above; it makes no forge request. It
 lists issues of the projects a user may read, and its navigation entry counts their open issues.

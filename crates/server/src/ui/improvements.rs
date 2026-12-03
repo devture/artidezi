@@ -171,24 +171,15 @@ pub(in super::super) fn fix_origin(
     }))
 }
 
-/// The status pill of a row's state, as the task's panel names it.
+/// The status pill of a finding that never became an issue of its own.
 fn state_pill(row: &ImprovementIssue) -> String {
-    let (tone, symbol) = match row.state {
-        ImprovementIssueState::Pending => ("working", "clock"),
-        ImprovementIssueState::WouldOpen => ("closed", "search"),
-        ImprovementIssueState::Open => ("done", "check"),
-        ImprovementIssueState::Covered => ("closed", "check"),
-        ImprovementIssueState::DuplicateTitle | ImprovementIssueState::Superseded => {
-            ("closed", "minus")
-        }
-        ImprovementIssueState::Refused
-        | ImprovementIssueState::Failed
-        | ImprovementIssueState::Conflict => ("needs_human", "alert"),
-        ImprovementIssueState::Closed if row.fixed => ("done", "check"),
-        _ => ("closed", "closed"),
+    let symbol = match row.state {
+        ImprovementIssueState::WouldOpen => "search",
+        ImprovementIssueState::Covered => "check",
+        _ => "minus",
     };
     format!(
-        r#"<span class="status {tone}">{}{}</span>"#,
+        r#"<span class="status closed">{}{}</span>"#,
         icon(symbol),
         improvement_view::state_label(row)
     )
@@ -389,7 +380,7 @@ pub(in super::super) fn panel(improvements: &TaskImprovements) -> String {
             )
             .unwrap();
         }
-        write!(body, "</div>{}</div>", state_pill(&row.view.row)).unwrap();
+        write!(body, "</div>{}</div>", badge_pill(&row.view)).unwrap();
     }
     if !improvements.rows.is_empty() {
         body.push_str("</div>");
@@ -420,29 +411,67 @@ pub(in super::super) fn origin_row(origin: &FixOrigin) -> String {
     format!(r#"<div class="source-row fix-origin">{issue}{found}</div>"#)
 }
 
-/// The badge pill of a row on the Improvements page.
-pub(in super::super) fn badge_pill(badge: &Badge) -> String {
-    let (tone, symbol, title) = match badge {
-        Badge::Waiting(reason) => ("closed", "clock", reason.as_str()),
-        Badge::FixInProgress => ("working", "clock", "A fix task is working on it"),
-        Badge::FixReady => ("awaiting_review", "eye", "A fix PR waits for review"),
-        Badge::NeedsAttention(problem) => ("needs_human", "alert", problem.reason.as_str()),
+/// Where a row's fix stands: its tone, icon, label and explanation. An ended issue shows how it
+/// ended, such as Fixed.
+fn standing(view: &RowView) -> (&'static str, &'static str, &'static str, String) {
+    match &view.badge {
+        Badge::Waiting(reason) => ("closed", "clock", "Waiting", reason.clone()),
+        Badge::FixInProgress => (
+            "working",
+            "clock",
+            "Fix in progress",
+            "A fix task is working on it".into(),
+        ),
+        Badge::FixReady => (
+            "awaiting_review",
+            "eye",
+            "Fix ready for review",
+            "A fix PR waits for review".into(),
+        ),
+        Badge::NeedsAttention(problem) => (
+            "needs_human",
+            "alert",
+            "Needs attention",
+            problem.reason.clone(),
+        ),
         Badge::ReportOnly => (
             "report_only",
             "forge-issue",
-            "The issue is in a repository ArtiDezi does not change",
+            "Report only",
+            "The issue is in a repository ArtiDezi does not change".into(),
+        ),
+        Badge::Closed if view.row.fixed => (
+            "done",
+            "check",
+            improvement_view::state_label(&view.row),
+            "A fix PR was merged".into(),
         ),
         Badge::Closed => (
             "closed",
             "closed",
-            "The issue is closed, unlabelled or gone",
+            improvement_view::state_label(&view.row),
+            "The issue ended without a merged fix".into(),
         ),
-    };
+    }
+}
+
+/// The status pill of a row: where its fix stands, or for findings that never became an issue
+/// of their own, what happened to them.
+pub(in super::super) fn badge_pill(view: &RowView) -> String {
+    if matches!(
+        view.row.state,
+        ImprovementIssueState::WouldOpen
+            | ImprovementIssueState::Covered
+            | ImprovementIssueState::DuplicateTitle
+            | ImprovementIssueState::Superseded
+    ) {
+        return state_pill(&view.row);
+    }
+    let (tone, symbol, label, title) = standing(view);
     format!(
-        r#"<span class="status {tone}" title="{}">{}{}</span>"#,
-        e(title),
-        icon(symbol),
-        badge.label()
+        r#"<span class="status {tone}" title="{}">{}{label}</span>"#,
+        e(&title),
+        icon(symbol)
     )
 }
 
@@ -606,13 +635,7 @@ pub(in super::super) fn improvements_page(
                 r#"<span class="source-number">#{number}</span> <span class="source-title-group">(<span class="source-title">{title}</span>)</span>"#
             ),
         };
-        let tone = match &row.view.badge {
-            Badge::FixInProgress => "working",
-            Badge::FixReady => "awaiting_review",
-            Badge::NeedsAttention(_) => "needs_human",
-            Badge::ReportOnly => "report_only",
-            Badge::Waiting(_) | Badge::Closed => "closed",
-        };
+        let (tone, ..) = standing(&row.view);
         let found = row.assessment_number.map_or_else(String::new, |task| {
             format!(
                 r##"<a class="text-link" href="/tasks/{task}#finding-{}">Found in Task #{task}</a>"##,
@@ -650,12 +673,7 @@ pub(in super::super) fn improvements_page(
             )
             .unwrap();
         }
-        write!(
-            body,
-            "</div>{}</div></article>",
-            badge_pill(&row.view.badge)
-        )
-        .unwrap();
+        write!(body, "</div>{}</div></article>", badge_pill(&row.view)).unwrap();
     }
     body.push_str("</div>");
     if pages > 1 {

@@ -197,7 +197,7 @@ async fn assessments_show_their_improvements_and_fix_tasks_link_back() {
     // Agent text is escaped.
     assert!(panel.contains("Drop the ignored legacy option &lt;b&gt;now&lt;/b&gt;"));
     assert!(!panel.contains("<b>now</b>"));
-    assert_eq!(panel.matches(">Opened</span>").count(), 2);
+    assert_eq!(panel.matches(">Waiting</span>").count(), 2);
     assert!(panel.contains("Waiting for #1 to land"), "{panel}");
     // The panel comes after the task's published changes and before its results.
     let at = |needle: &str| detail.find(needle).unwrap();
