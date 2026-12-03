@@ -13,7 +13,7 @@ use crate::model::*;
 
 mod connection;
 use connection::ConnectionDb;
-pub use connection::digests::{DigestClaim, DigestSnapshot, NextRun};
+pub use connection::digests::{DigestClaim, DigestSnapshot, NextRun, SubscriptionSnapshot};
 pub use connection::observation::SignalUpdate;
 pub use connection::sessions::UiSession;
 pub use connection::ui_users::{UiAccountDeclaration, UiGrant, UiUser};
@@ -656,6 +656,24 @@ impl Db {
 
     pub fn attention_digest_snapshot(&self, id: &str) -> Result<Option<DigestSnapshot>> {
         self.connection().attention_digest_snapshot(id)
+    }
+
+    pub fn attention_subscription_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<Option<SubscriptionSnapshot>> {
+        self.connection().attention_subscription_snapshot(id)
+    }
+
+    pub fn attention_subscription_current(
+        &self,
+        id: &str,
+        version: i64,
+        user_id: &str,
+        user_revision: i64,
+    ) -> Result<bool> {
+        self.connection()
+            .attention_subscription_current(id, version, user_id, user_revision)
     }
 
     pub fn claim_attention_digest(&self, id: &str, claim: &DigestClaim<'_>) -> Result<bool> {

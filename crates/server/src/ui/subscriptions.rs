@@ -5,7 +5,7 @@
 
 use artidezi_orchestrator::digests::{self, MAX_SUBSCRIPTIONS_PER_USER};
 
-use super::render::{KINDS, NotificationsView, SubscriptionForm};
+use super::render::{KINDS, NotificationsView, SubscriptionForm, TestOutcome};
 use super::*;
 
 /// The longest subscription name, in characters.
@@ -46,6 +46,7 @@ pub(super) fn view(
         form,
         error,
         confirm_delete: None,
+        test: None,
     })
 }
 
@@ -391,5 +392,155 @@ pub(super) async fn change_state(
             let page = render::account(&session.access, &session, None, None, &view);
             Ok((status, Html(page)).into_response())
         }
+    }
+}
+
+/// One test digest per subscription in this period, sent or not.
+const TEST_INTERVAL: Duration = Duration::from_secs(60);
+/// Builds of a test before it is given up as changing too often.
+const TEST_ROUNDS: usize = 3;
+
+#[derive(Deserialize)]
+pub(super) struct TestForm {
+    csrf: String,
+    id: String,
+}
+
+/// Sends a test of a subscription's digest to its destination right away and shows the outcome on
+/// its card. The test changes nothing: no batch, delivery record, schedule, rate limit or error.
+pub(super) async fn send_test(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Form(form): Form<TestForm>,
+) -> Result<Response, UiError> {
+    let session = require_form(&state, &headers, &form.csrf).await?;
+    let failed = |message: String| {
+        Some(TestOutcome {
+            sent: false,
+            message,
+        })
+    };
+    let mut access = session.access.clone();
+    let mut limited = None;
+    let mut result = (StatusCode::CONFLICT, None);
+    // Like a batch, a test is built from one snapshot and sent only if the subscription and the
+    // account (and so its grants) are unchanged right before sending; otherwise it is built again.
+    for _ in 0..TEST_ROUNDS {
+        let prior = access.clone();
+        let id = form.id.clone();
+        let (fresh, built) = with_state(&state.api, move |o| {
+            let access = fresh_db_access(&o.db, &prior)?;
+            let built = digests::test_digest(&o.db, &o.config, &access.id, &id, Timestamp::now())?;
+            Ok((access, built))
+        })
+        .await?;
+        access = fresh;
+        let test = match built {
+            Err(digests::TestRefused::NotFound) => break,
+            Err(digests::TestRefused::AccountDisabled) => {
+                return Err(
+                    ApiError::new(StatusCode::FORBIDDEN, "The account is disabled.").into(),
+                );
+            }
+            Err(digests::TestRefused::Unavailable(reason)) => {
+                result = (
+                    StatusCode::CONFLICT,
+                    failed(format!("Cannot send a test: {}.", reason.reason())),
+                );
+                break;
+            }
+            Ok(test) => test,
+        };
+        let limited = *limited.get_or_insert_with(|| {
+            let mut browser = state.browser.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            browser
+                .test_digests
+                .retain(|_, at| now.duration_since(*at) < TEST_INTERVAL);
+            if browser.test_digests.contains_key(&form.id) {
+                true
+            } else {
+                browser.test_digests.insert(form.id.clone(), now);
+                false
+            }
+        });
+        let Some(transport) = state.config.transport.clone().filter(|_| !limited) else {
+            result = if limited {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    failed(
+                        "A test was tried less than a minute ago. Wait a minute before trying again."
+                            .into(),
+                    ),
+                )
+            } else {
+                (
+                    StatusCode::CONFLICT,
+                    failed("Cannot send a test: digests are not set up on this instance.".into()),
+                )
+            };
+            break;
+        };
+        let (user_id, id) = (access.id.clone(), form.id.clone());
+        let destination = test.destination.clone();
+        // The final check and the send run in one blocking task, as for scheduled digests: the
+        // server is contacted right after the check, without holding the database lock.
+        let sent = with_state(&state.api, move |o| {
+            Ok(digests::send_test(
+                &o.db,
+                &user_id,
+                &id,
+                &test,
+                transport.as_ref(),
+            )?)
+        })
+        .await?;
+        let Some(sent) = sent else {
+            continue;
+        };
+        result = match sent {
+            Ok(()) => (
+                StatusCode::OK,
+                Some(TestOutcome {
+                    sent: true,
+                    message: format!(
+                        "Test sent to {}. It changes nothing: the next digest is sent as usual.",
+                        test_destination(&destination)
+                    ),
+                }),
+            ),
+            Err(error) => {
+                let message: String = error.message.chars().take(300).collect();
+                tracing::warn!(subscription = %form.id, "test digest failed: {message}");
+                (
+                    StatusCode::BAD_GATEWAY,
+                    failed(format!("The test could not be sent: {message}")),
+                )
+            }
+        };
+        break;
+    }
+    let (status, outcome) = result;
+    let id = form.id;
+    let view = with_state(&state.api, move |o| {
+        let mut view = view(
+            o,
+            &access,
+            None,
+            outcome.is_none().then(|| CHANGED.to_owned()),
+        )?;
+        view.test = outcome.map(|outcome| (id, outcome));
+        Ok(view)
+    })
+    .await?;
+    let page = render::account(&session.access, &session, None, None, &view);
+    Ok((status, Html(page)).into_response())
+}
+
+/// Where a test went, as the user knows it: the address, or the topic.
+fn test_destination(destination: &str) -> String {
+    match destination.strip_prefix("ntfy:") {
+        Some(topic) => format!("your ntfy topic {topic}"),
+        None => destination.to_owned(),
     }
 }

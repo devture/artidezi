@@ -20,7 +20,7 @@ use artidezi_store::model::*;
 use serde::Serialize;
 
 use super::Selection;
-use super::render::{plain, summary, untrusted};
+use super::render::{plain, summary, test_note, untrusted};
 
 /// The longest untrusted title shown in a push message, in characters.
 pub const PUSH_TITLE_LIMIT: usize = 80;
@@ -103,7 +103,7 @@ fn title_counts_new(selection: &Selection<'_>) -> bool {
 fn title(instance: &str, selection: &Selection<'_>) -> String {
     let total = selection.listed.len() + selection.more;
     let verb = |n: usize| if n == 1 { "needs" } else { "need" };
-    if selection.only_new && !selection.reminder {
+    if selection.only_new && !selection.reminder && selection.new > 0 {
         let new = selection.new;
         return format!("New: {new} {} attention · ArtiDezi {instance}", verb(new));
     }
@@ -138,11 +138,21 @@ pub fn render(
     let instance: String = plain(&config.instance.name).chars().take(40).collect();
     let name: String = plain(&subscription.name).chars().take(40).collect();
     let summary = summary(selection);
-    let mut message = if selection.reminder {
-        format!("Still open, nothing new · {summary} · {name}\n")
+    let summary = if summary.is_empty() {
+        "Nothing open".to_owned()
     } else {
-        format!("{summary} · {name}\n")
+        summary
     };
+    let nothing_open = selection.listed.is_empty() && selection.more == 0;
+    let mut message =
+        if selection.reminder || (selection.test && selection.new == 0 && !nothing_open) {
+            format!("Still open, nothing new · {summary} · {name}\n")
+        } else {
+            format!("{summary} · {name}\n")
+        };
+    if let Some(note) = test_note(selection) {
+        message = format!("{note}\n{message}");
+    }
 
     // Items are shown by project, but cut in selection order, so the ones a cut leaves out are
     // the last selected: never-delivered items stay ahead of the rest.
@@ -218,9 +228,14 @@ pub fn render(
         shown -= 1;
     };
     message = body.trim_end().to_owned();
+    let title = title(&instance, selection);
     let ntfy = NtfyMessage {
         topic: topic.to_owned(),
-        title: title(&instance, selection),
+        title: if selection.test {
+            format!("[Test] {title}")
+        } else {
+            title
+        },
         message,
         priority: priority(selection, shown),
         tags: vec![if selection.reminder { "repeat" } else { "bell" }],

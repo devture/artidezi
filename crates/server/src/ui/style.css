@@ -713,6 +713,10 @@ p.coverage-why { padding-left: 0; }
 .subscription-status { margin: 10px 0 0; color: var(--muted); }
 .subscription-error { display: flex; align-items: center; gap: 6px; margin: 8px 0 0; color: #8e382a; overflow-wrap: anywhere; }
 .subscription-error .icon { width: 18px; height: 18px; flex-shrink: 0; }
+.subscription-test { display: flex; align-items: flex-start; gap: 6px; margin: 8px 0 0; padding: 8px 12px; border-radius: 8px; overflow-wrap: anywhere; }
+.subscription-test .icon { width: 18px; height: 18px; flex-shrink: 0; margin-top: 3px; }
+.subscription-test.sent { color: #1d5a49; background: #e7f2ee; border: 1px solid #a9cbbd; }
+.subscription-test.failed { color: #8e382a; background: #fbeae6; border: 1px solid #e0b3a9; }
 .subscription-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; flex-shrink: 0; }
 .subscription-actions form { display: flex; }
 .subscription-form { margin-top: 20px; padding: 20px; border: 1px solid #bbd0c5; border-radius: 10px; background: #fbfdfc; }

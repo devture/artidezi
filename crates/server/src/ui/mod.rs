@@ -40,19 +40,35 @@ const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 #[derive(Clone)]
 pub struct UiConfig {
     secure_cookie: bool,
+    /// Sends test digests; the same transport as scheduled ones, absent when neither email nor
+    /// ntfy is configured.
+    transport: Option<Arc<dyn artidezi_orchestrator::digests::Transport>>,
 }
 
 impl std::fmt::Debug for UiConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UiConfig")
             .field("secure_cookie", &self.secure_cookie)
+            .field("transport", &self.transport.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl UiConfig {
     pub fn new(secure_cookie: bool) -> Self {
-        Self { secure_cookie }
+        Self {
+            secure_cookie,
+            transport: None,
+        }
+    }
+
+    /// Lets users send a test of their digests through `transport`.
+    pub fn with_transport(
+        mut self,
+        transport: Option<Arc<dyn artidezi_orchestrator::digests::Transport>>,
+    ) -> Self {
+        self.transport = transport;
+        self
     }
 
     pub fn hash_password(password: &str) -> Result<String, &'static str> {
@@ -86,6 +102,8 @@ struct BrowserState {
     login_attempts: VecDeque<Instant>,
     /// Keeps guessing at one account from locking out the others.
     account_attempts: HashMap<String, VecDeque<Instant>>,
+    /// The last test digest of each subscription, for its rate limit.
+    test_digests: HashMap<String, Instant>,
 }
 
 #[derive(Clone)]
@@ -112,6 +130,10 @@ pub(super) fn router(api: SharedState, config: UiConfig) -> Router {
         .route(
             "/account/notifications/state",
             post(subscriptions::change_state),
+        )
+        .route(
+            "/account/notifications/test",
+            post(subscriptions::send_test),
         )
         .route("/tasks", get(tasks).post(create_task))
         .route("/tasks/new", get(new_task))

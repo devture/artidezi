@@ -115,6 +115,17 @@ pub struct DigestSnapshot {
     pub delivered: Vec<DeliveredItem>,
 }
 
+/// Everything a test of a subscription is built from, read in one transaction.
+#[derive(Clone, Debug)]
+pub struct SubscriptionSnapshot {
+    pub subscription: AttentionSubscription,
+    pub user: Option<UiUser>,
+    /// Unresolved items, oldest first.
+    pub items: Vec<AttentionItem>,
+    pub snoozes: Vec<AttentionSnooze>,
+    pub delivered: Vec<DeliveredItem>,
+}
+
 /// What a claimed batch was built for and contains.
 #[derive(Clone, Copy, Debug)]
 pub struct DigestClaim<'a> {
@@ -458,6 +469,44 @@ impl ConnectionDb {
         };
         tx.commit()?;
         Ok(Some(snapshot))
+    }
+
+    /// Reads a subscription with everything a message for it is built from, in one transaction.
+    pub fn attention_subscription_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<Option<SubscriptionSnapshot>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(subscription) = self.get_attention_subscription(id)? else {
+            return Ok(None);
+        };
+        let snapshot = SubscriptionSnapshot {
+            user: self.get_ui_user(&subscription.user_id)?,
+            items: self.list_attention_items()?,
+            snoozes: self.list_attention_snoozes(&subscription.user_id)?,
+            delivered: self.attention_deliveries(id)?,
+            subscription,
+        };
+        tx.commit()?;
+        Ok(Some(snapshot))
+    }
+
+    /// Whether a subscription still has `version` and belongs to `user_id`, and the account is
+    /// enabled at `user_revision`: what a message was built from has not changed.
+    pub fn attention_subscription_current(
+        &self,
+        id: &str,
+        version: i64,
+        user_id: &str,
+        user_revision: i64,
+    ) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM attention_subscriptions s JOIN ui_users u
+             ON u.id = s.user_id WHERE s.id = ?1 AND s.version = ?2 AND s.user_id = ?3
+             AND NOT u.disabled AND u.revision = ?4)",
+            params![id, version, user_id, user_revision],
+            |row| row.get(0),
+        )?)
     }
 
     /// Releases a pending batch for sending if what it was built from is still current: the

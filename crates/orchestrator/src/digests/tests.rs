@@ -2603,3 +2603,240 @@ fn only_new_push_messages_count_the_new_items_and_point_to_the_rest() {
         push.message
     );
 }
+
+#[test]
+fn a_test_digest_shows_the_next_digest_and_changes_nothing() {
+    let f = Fixture::with(&only_new(settings(&[AttentionKind::Decision])));
+    // Nothing open: the test says so.
+    let test = test_digest(&f.db, &f.config, "ann", &f.subscription, at(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(test.destination, "ann@example.com");
+    let DigestMessage::Email(email) = &test.message else {
+        panic!("expected an email");
+    };
+    assert!(
+        email.subject.starts_with("[Test] nothing open · ArtiDezi"),
+        "{}",
+        email.subject
+    );
+    assert!(
+        email
+            .text
+            .contains("Nothing is open in this subscription’s scope now")
+    );
+
+    f.db.apply_attention(&[decision("source:a", 0), decision("source:b", 0)], at(10))
+        .unwrap();
+    assert_eq!(f.run(at(DAY)).len(), 1);
+    let state = |f: &Fixture| {
+        let sub = f.subscription();
+        (
+            f.db.attention_deliveries(&f.subscription).unwrap().len(),
+            f.batches().len(),
+            sub.last_sent_at,
+            sub.last_error_at,
+            sub.next_run_at,
+            sub.version,
+        )
+    };
+    let before = state(&f);
+
+    // Nothing new: the test lists what is open, unmarked.
+    let test = test_digest(&f.db, &f.config, "ann", &f.subscription, at(DAY + 10))
+        .unwrap()
+        .unwrap();
+    let DigestMessage::Email(email) = &test.message else {
+        panic!("expected an email");
+    };
+    assert!(
+        email.subject.starts_with("[Test] 2 decisions needed"),
+        "{}",
+        email.subject
+    );
+    assert!(
+        email
+            .text
+            .contains("Nothing is new, so no digest would be sent now")
+    );
+    assert!(email.text.contains("- Review needed: source:a label"));
+    assert!(email.html.contains("Test message."));
+
+    // Something new: exactly what the next digest would list.
+    f.db.apply_attention(
+        &[
+            decision("source:a", 0),
+            decision("source:b", 0),
+            decision("source:c", 0),
+        ],
+        at(DAY + 20),
+    )
+    .unwrap();
+    let test = test_digest(&f.db, &f.config, "ann", &f.subscription, at(DAY + 30))
+        .unwrap()
+        .unwrap();
+    let DigestMessage::Email(email) = &test.message else {
+        panic!("expected an email");
+    };
+    assert!(email.subject.starts_with("[Test] New: 1 decision needed"));
+    assert!(email.text.contains("source:c label") && !email.text.contains("source:a label"));
+    assert!(email.text.contains("…and 2 more open"));
+    assert_eq!(state(&f), before, "a test changes nothing");
+    // The real digest still lists the new item.
+    assert!(f.run(at(2 * DAY))[0].text.contains("source:c label"));
+
+    // Someone else's subscription, or an unusable destination, cannot be tested.
+    assert!(matches!(
+        test_digest(&f.db, &f.config, "root", &f.subscription, at(DAY)).unwrap(),
+        Err(TestRefused::NotFound)
+    ));
+    let mut config = f.config.clone();
+    config.instance.notifications.as_mut().unwrap().email = None;
+    assert!(matches!(
+        test_digest(&f.db, &config, "ann", &f.subscription, at(DAY)).unwrap(),
+        Err(TestRefused::Unavailable(Unavailable::EmailOff))
+    ));
+}
+
+#[test]
+fn a_test_push_is_marked_as_a_test() {
+    let f = ntfy_fixture(&pushed(&[AttentionKind::Decision]), 10);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    let test = test_digest(&f.db, &f.config, "ann", &f.subscription, at(20))
+        .unwrap()
+        .unwrap();
+    assert_eq!(test.destination, "ntfy:artidezi-ann");
+    let DigestMessage::Ntfy(push) = &test.message else {
+        panic!("expected a push");
+    };
+    assert!(
+        push.title.starts_with("[Test] 1 needs attention"),
+        "{}",
+        push.title
+    );
+    assert!(
+        push.message
+            .starts_with("Test message: what the next digest would list now."),
+        "{}",
+        push.message
+    );
+    assert!(
+        f.db.attention_deliveries(&f.subscription)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_test_is_sent_only_while_the_account_and_subscription_are_unchanged() {
+    let f = Fixture::new(&[AttentionKind::Decision]);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    let test = test_digest(&f.db, &f.config, "ann", &f.subscription, at(20))
+        .unwrap()
+        .unwrap();
+    assert!(test_still_current(&f.db, "ann", &f.subscription, &test).unwrap());
+    // A grant revoked while the test was prepared: it must be built again, without the item.
+    f.set_user(&user("ann", false, &[]));
+    assert!(!test_still_current(&f.db, "ann", &f.subscription, &test).unwrap());
+    let rebuilt = test_digest(&f.db, &f.config, "ann", &f.subscription, at(30))
+        .unwrap()
+        .unwrap();
+    let DigestMessage::Email(email) = &rebuilt.message else {
+        panic!("expected an email");
+    };
+    assert!(!email.text.contains("source:a label"), "{}", email.text);
+    assert!(test_still_current(&f.db, "ann", &f.subscription, &rebuilt).unwrap());
+    // So must a changed subscription, and a disabled account cannot send one.
+    f.edit(|s| s.name = "Renamed".into(), at(40));
+    assert!(!test_still_current(&f.db, "ann", &f.subscription, &rebuilt).unwrap());
+    f.set_user(&UiUser {
+        disabled: true,
+        ..user("ann", false, &["app"])
+    });
+    assert!(matches!(
+        test_digest(&f.db, &f.config, "ann", &f.subscription, at(50)).unwrap(),
+        Err(TestRefused::AccountDisabled)
+    ));
+}
+
+#[test]
+fn a_test_says_when_a_reminder_is_due() {
+    let f = Fixture::with(&reminding(settings(&[AttentionKind::Decision]), 1));
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    assert_eq!(f.run(at(DAY)).len(), 1);
+    let note = |now| {
+        let test = test_digest(&f.db, &f.config, "ann", &f.subscription, now)
+            .unwrap()
+            .unwrap();
+        let DigestMessage::Email(email) = test.message else {
+            panic!("expected an email");
+        };
+        email
+    };
+    let email = note(at(DAY + 10));
+    assert!(
+        email
+            .text
+            .contains("Nothing is new, so no digest would be sent now")
+    );
+    let email = note(at(2 * DAY));
+    assert!(
+        email
+            .subject
+            .starts_with("[Test] Reminder: 1 decision needed"),
+        "{}",
+        email.subject
+    );
+    assert!(email.text.contains("but a reminder is due"));
+    assert!(email.text.contains("- Review needed: source:a label"));
+}
+
+#[test]
+fn a_test_whose_access_is_revoked_just_before_sending_is_not_sent() {
+    let f = Fixture::new(&[AttentionKind::Decision]);
+    f.db.apply_attention(&[decision("source:a", 0)], at(10))
+        .unwrap();
+    let test = test_digest(&f.db, &f.config, "ann", &f.subscription, at(20))
+        .unwrap()
+        .unwrap();
+    assert!(test_still_current(&f.db, "ann", &f.subscription, &test).unwrap());
+    // Built and checked; the grant is revoked while the send waits.
+    let sent = send_test_with(&f.db, "ann", &f.subscription, &test, &f.mailer, &mut || {
+        f.set_user(&user("ann", false, &[]))
+    })
+    .unwrap();
+    assert!(sent.is_none(), "stale tests are not sent");
+    assert!(f.mailer.take().is_empty());
+    // Built again, it no longer lists the item.
+    let rebuilt = test_digest(&f.db, &f.config, "ann", &f.subscription, at(30))
+        .unwrap()
+        .unwrap();
+    assert!(
+        send_test(&f.db, "ann", &f.subscription, &rebuilt, &f.mailer)
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+    let sent = f.mailer.take();
+    assert!(!sent[0].text.contains("source:a label"), "{}", sent[0].text);
+    // A subscription deleted while the send waits sends nothing either.
+    let sub = f.subscription();
+    let sent = send_test_with(
+        &f.db,
+        "ann",
+        &f.subscription,
+        &rebuilt,
+        &f.mailer,
+        &mut || {
+            assert!(
+                f.db.delete_attention_subscription("ann", &sub.id, sub.version)
+                    .unwrap()
+            );
+        },
+    )
+    .unwrap();
+    assert!(sent.is_none() && f.mailer.take().is_empty());
+}

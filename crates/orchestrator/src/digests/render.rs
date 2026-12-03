@@ -161,6 +161,27 @@ fn pill_colors(kind: AttentionKind) -> (&'static str, &'static str) {
     }
 }
 
+/// What a test message says about itself, in trusted text; none for a real digest.
+pub fn test_note(selection: &Selection<'_>) -> Option<&'static str> {
+    if !selection.test {
+        None
+    } else if selection.listed.is_empty() && selection.more == 0 {
+        Some(
+            "Test message. Nothing is open in this subscription’s scope now, so no digest would be sent.",
+        )
+    } else if selection.reminder {
+        Some(
+            "Test message. Nothing is new, but a reminder is due: the next digest would list what is open. Nothing counts as sent.",
+        )
+    } else if selection.new == 0 {
+        Some(
+            "Test message. Nothing is new, so no digest would be sent now; this lists what is open. Nothing counts as sent.",
+        )
+    } else {
+        Some("Test message: what the next digest would list now. Nothing counts as sent.")
+    }
+}
+
 /// Renders the factual message of one subscription for one user.
 pub fn render(
     config: &Config,
@@ -178,12 +199,22 @@ pub fn render(
         .trim_end_matches('/');
     let instance: String = plain(&config.instance.name).chars().take(80).collect();
     let summary = summary(selection);
+    let summary = if summary.is_empty() {
+        "nothing open".to_owned()
+    } else {
+        summary
+    };
     let subject = if selection.reminder {
         format!("Reminder: {summary} · ArtiDezi {instance}")
-    } else if selection.only_new {
+    } else if selection.only_new && selection.new > 0 {
         format!("New: {summary} · ArtiDezi {instance}")
     } else {
         format!("{summary} · ArtiDezi {instance}")
+    };
+    let subject = if selection.test {
+        format!("[Test] {subject}")
+    } else {
+        subject
     };
     let name = plain(&subscription.name);
     let zone = time_zone(&user.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
@@ -192,7 +223,10 @@ pub fn render(
         .to_zoned_datetime(zone)
         .strftime("%b %-d, %H:%M %Z")
         .to_string();
-    let new_line = if selection.reminder {
+    let nothing_open = selection.listed.is_empty() && selection.more == 0;
+    let new_line = if nothing_open {
+        format!("{name} · {as_of}")
+    } else if selection.reminder || (selection.test && selection.new == 0) {
         format!("Still open, nothing new since your last digest · {name} · {as_of}")
     } else {
         format!(
@@ -202,11 +236,12 @@ pub fn render(
     };
     let headline = if selection.reminder {
         format!("Reminder: {summary}")
-    } else if selection.only_new {
+    } else if selection.only_new && selection.new > 0 {
         format!("New: {summary}")
     } else {
         summary.clone()
     };
+    let test_note = test_note(selection);
     // Every item of a digest that lists only new ones is new: markers would add nothing.
     let mark = !selection.only_new;
     let attention = format!("{base}/attention");
@@ -222,16 +257,32 @@ pub fn render(
     }
 
     let mut text = format!("{subject}\n{new_line}\n");
+    if let Some(note) = &test_note {
+        write!(text, "\n{note}\n").unwrap();
+    }
     let mut html = String::new();
     write!(
         html,
-        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title></head><body style="margin:0;padding:0;background:#f5f7f8"><div style="max-width:640px;margin:0 auto;padding:24px 16px;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.5;color:#1c2c3a"><p style="margin:0 0 4px;color:#5c6d7b">ArtiDezi · {}</p><h1 style="margin:0 0 4px;font-size:21px;line-height:1.3">{}</h1><p style="margin:0 0 20px;color:#5c6d7b">{}</p><div style="background:#ffffff;border:1px solid #dde4e8;border-radius:12px;overflow:hidden">"#,
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title></head><body style="margin:0;padding:0;background:#f5f7f8"><div style="max-width:640px;margin:0 auto;padding:24px 16px;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.5;color:#1c2c3a"><p style="margin:0 0 4px;color:#5c6d7b">ArtiDezi · {}</p><h1 style="margin:0 0 4px;font-size:21px;line-height:1.3">{}</h1><p style="margin:0 0 20px;color:#5c6d7b">{}</p>"#,
         escape(&subject),
         escape(&instance),
         escape(&headline),
         escape(&new_line)
     )
     .unwrap();
+    if let Some(note) = &test_note {
+        write!(
+            html,
+            r#"<p style="margin:0 0 20px;padding:10px 14px;border:1px solid #d8b57c;border-radius:8px;background:#fff0d6;color:#80500f">{}</p>"#,
+            escape(note)
+        )
+        .unwrap();
+    }
+    if !groups.is_empty() {
+        html.push_str(
+            r#"<div style="background:#ffffff;border:1px solid #dde4e8;border-radius:12px;overflow:hidden">"#,
+        );
+    }
     for (index, ((_, project), items)) in groups.iter().enumerate() {
         let heading = if project.is_empty() {
             "Instance".to_owned()
@@ -289,7 +340,9 @@ pub fn render(
             .unwrap();
         }
     }
-    html.push_str("</div>");
+    if !groups.is_empty() {
+        html.push_str("</div>");
+    }
     if selection.more > 0 {
         let more = if selection.only_new {
             format!("…and {} more open on the Attention page.", selection.more)

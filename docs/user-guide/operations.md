@@ -181,7 +181,8 @@ accepts the message. If the orchestrator stops between that acceptance and recor
 attempt sends the digest again. Temporary failures are retried after 1, 5, 30 and 60 minutes;
 permanent refusals (5xx replies) are not. Failures appear on the user's **Account** and
 **Attention** pages and in the log, never by email. A controller that is down cannot report
-anything: monitor it externally.
+anything: monitor it externally. Users can check their own delivery with
+[**Send test**](attention.md#sending-a-test), which sends at once and changes no digest state.
 
 ### ntfy digests
 

@@ -4260,6 +4260,179 @@ async fn account_notifications_manage_digest_subscriptions_without_javascript() 
     assert!(page.contains("Digests are not sent: email is not set up on this instance."));
 }
 
+/// Records test digests, or refuses them while `refuse` is set.
+#[derive(Default)]
+struct TestTransport {
+    sent: std::sync::Mutex<Vec<artidezi_orchestrator::digests::DigestMessage>>,
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl artidezi_orchestrator::digests::Transport for TestTransport {
+    fn send(
+        &self,
+        message: &artidezi_orchestrator::digests::DigestMessage,
+    ) -> Result<(), artidezi_orchestrator::digests::SendError> {
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(artidezi_orchestrator::digests::SendError {
+                message: "550 <mailbox> unavailable".into(),
+                permanent: true,
+            });
+        }
+        self.sent.lock().unwrap().push(message.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_test_delivers_a_marked_digest_now_and_is_rate_limited() {
+    use artidezi_orchestrator::digests::DigestMessage;
+    use artidezi_store::model::{AttentionKind, SubscriptionScope, SubscriptionSettings};
+    let transport = Arc::new(TestTransport::default());
+    let w = world_configured_with(
+        Some(UiConfig::new(false).with_transport(Some(transport.clone()))),
+        Duration::from_secs(60),
+        notifications_config(true),
+        |_| {},
+    )
+    .await;
+    let settings = SubscriptionSettings {
+        destination: artidezi_store::model::DigestDestination::Email,
+        name: "Daily".into(),
+        cadence: artidezi_store::model::DigestCadence::Daily,
+        time: "09:00".into(),
+        weekday: None,
+        scope: SubscriptionScope::All,
+        projects: vec![],
+        kinds: vec![AttentionKind::Decision],
+        reminder_days: None,
+        only_new: false,
+    };
+    let (reader_sub, owner_sub) = {
+        let o = w.state.orchestrator.lock().unwrap();
+        for user in [
+            test_ui_user("owner", "Owner", true, BTreeMap::new()),
+            test_ui_user(
+                "reader",
+                "Reader",
+                false,
+                BTreeMap::from([("roles".into(), UiGrant::Read)]),
+            ),
+        ] {
+            o.db.create_ui_user(&user).unwrap();
+        }
+        let create = |user: &str| {
+            o.db.create_attention_subscription(
+                user,
+                &settings,
+                (None, None),
+                20,
+                &[],
+                Timestamp::now(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        (create("reader"), create("owner"))
+    };
+    let base = &w.base_url;
+    let reader = login_named_browser(base, "reader", UI_PASSWORD);
+    let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
+    assert!(page.contains(&format!(
+        r#"action="/account/notifications/test#subscription-{reader_sub}""#
+    )));
+    let csrf = page_csrf(&page);
+    let test = |cookie: &str, csrf: &str, id: &str| {
+        browser_request(
+            base,
+            "/account/notifications/test",
+            Some(cookie),
+            Some(base),
+            Some(&[("csrf", csrf), ("id", id)]),
+        )
+    };
+    assert_eq!(test(&reader, "wrong", &reader_sub).0, 403);
+    // Someone else's subscription cannot be tested.
+    let (code, _, page) = test(&reader, &csrf, &owner_sub);
+    assert_eq!(code, 409);
+    assert!(page.contains("changed or was deleted in another window"));
+
+    let (code, _, page) = test(&reader, &csrf, &reader_sub);
+    assert_eq!(code, 200, "{page}");
+    assert!(page.contains(
+        "Test sent to reader@example.com. It changes nothing: the next digest is sent as usual."
+    ));
+    {
+        let sent = transport.sent.lock().unwrap();
+        let DigestMessage::Email(email) = &sent[0] else {
+            panic!("expected an email");
+        };
+        assert_eq!(email.to, "reader@example.com");
+        assert!(
+            email.subject.starts_with("[Test] nothing open"),
+            "{}",
+            email.subject
+        );
+    }
+    // Nothing about the real digests changed.
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        let sub =
+            o.db.get_attention_subscription(&reader_sub)
+                .unwrap()
+                .unwrap();
+        assert_eq!((sub.last_sent_at, sub.last_error.as_deref()), (None, None));
+        assert!(
+            o.db.list_attention_digests("reader", 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // One test a minute per subscription.
+    let (code, _, page) = test(&reader, &csrf, &reader_sub);
+    assert_eq!(code, 429);
+    assert!(
+        page.contains(
+            "A test was tried less than a minute ago. Wait a minute before trying again."
+        )
+    );
+    assert_eq!(transport.sent.lock().unwrap().len(), 1);
+
+    // A refusal is shown with the server's reply, escaped, and is not recorded as a failure.
+    let second = {
+        let o = w.state.orchestrator.lock().unwrap();
+        o.db.create_attention_subscription(
+            "reader",
+            &settings,
+            (None, None),
+            20,
+            &[],
+            Timestamp::now(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    transport
+        .refuse
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (code, _, page) = test(&reader, &csrf, &second);
+    assert_eq!(code, 502);
+    assert!(page.contains("The test could not be sent: 550 &lt;mailbox&gt; unavailable"));
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        let sub = o.db.get_attention_subscription(&second).unwrap().unwrap();
+        assert_eq!(sub.last_error, None);
+    }
+
+    // A destination the account does not have cannot be tested, and the button says so.
+    let owner = login_named_browser(base, "owner", UI_PASSWORD);
+    let (_, _, page) = browser_request(base, "/account", Some(&owner), None, None);
+    assert!(page.contains(r#"disabled title="This subscription cannot be sent now">"#));
+    let (code, _, page) = test(&owner, &page_csrf(&page), &owner_sub);
+    assert_eq!(code, 409);
+    assert!(page.contains("Cannot send a test: your account has no email address."));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_digest_of_only_new_items_has_no_reminders_and_starts_from_what_is_open() {
     use artidezi_store::model::{

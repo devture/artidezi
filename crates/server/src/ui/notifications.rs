@@ -29,6 +29,15 @@ pub(in super::super) struct NotificationsView {
     pub error: Option<String>,
     /// A subscription waiting for the delete confirmation (without JavaScript).
     pub confirm_delete: Option<String>,
+    /// The outcome of a test digest, and the subscription it was for.
+    pub test: Option<(String, TestOutcome)>,
+}
+
+/// What happened to a test digest.
+#[derive(Clone, Debug)]
+pub(in super::super) struct TestOutcome {
+    pub sent: bool,
+    pub message: String,
 }
 
 impl NotificationsView {
@@ -337,6 +346,32 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
             )
         })
         .unwrap_or_default();
+    let test_result = view
+        .test
+        .as_ref()
+        .filter(|(id, _)| *id == subscription.id)
+        .map(|(_, outcome)| {
+            format!(
+                r#"<p class="subscription-test {}" role="status" tabindex="-1" data-focus>{}{}</p>"#,
+                if outcome.sent { "sent" } else { "failed" },
+                icon(if outcome.sent { "check" } else { "alert" }),
+                e(&outcome.message)
+            )
+        })
+        .unwrap_or_default();
+    // A destination that cannot be used cannot be tested either; the card says why.
+    let test = format!(
+        r##"<form method="post" action="/account/notifications/test#subscription-{}">{}<input type="hidden" name="id" value="{}"><button class="button secondary" type="submit"{}>{}Send test</button></form>"##,
+        e(&subscription.id),
+        csrf(token),
+        e(&subscription.id),
+        if unavailable.is_some() {
+            r#" disabled title="This subscription cannot be sent now""#
+        } else {
+            ""
+        },
+        icon("push"),
+    );
     let only_new = if subscription.only_new {
         format!(
             r#"<span class="chip">{}{ONLY_NEW_CHIP}</span>"#,
@@ -351,7 +386,7 @@ fn card(token: &Session, view: &NotificationsView, subscription: &AttentionSubsc
         ("resume", "Resume", "play")
     };
     format!(
-        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span><span class="chip">{}{}</span>{reminder}<span class="chip">{}</span>{only_new}<span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{not_sent}{error}</div><div class="subscription-actions"><a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
+        r##"<article class="subscription-card{}" id="subscription-{}"><div class="subscription-main"><h3>{}{}</h3><div class="chip-list"><span class="chip">{}{}</span><span class="chip">{}{}</span>{reminder}<span class="chip">{}</span>{only_new}<span class="chip">{}{}</span></div><p class="subscription-status">{}</p>{not_sent}{error}{test_result}</div><div class="subscription-actions">{test}<a class="button secondary" href="/account?subscription={}#subscription-form">{}Edit</a><form method="post" action="/account/notifications/state#subscription-form">{hidden}<button class="button secondary" type="submit" name="action" value="{toggle}">{}{toggle_label}</button></form><form method="post" action="/account/notifications/state#delete-subscription" data-confirm="Delete the subscription “{}” and its delivery history?">{hidden}<button class="button ghost danger-text" type="submit" name="action" value="delete">Delete</button></form></div></article>"##,
         if subscription.enabled { "" } else { " paused" },
         e(&subscription.id),
         e(&subscription.name),

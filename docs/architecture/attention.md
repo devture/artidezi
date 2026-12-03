@@ -599,6 +599,20 @@ before the write: an item that appears in between is sent as new, which it is. T
 off needs nothing; the records only decide what is new. A grant added later is not a subscription
 change: its open items count as new once.
 
+**Send test** (`POST /account/notifications/test`, CSRF-protected like the other actions) builds a
+message with [`digests::test_digest`](../../crates/orchestrator/src/digests.rs): the same selection
+and renderers from one read transaction, marked "[Test]", and listing everything open when nothing
+is new (as a reminder when `reminder_due`). Like a batch's claim, `digests::send_test` checks, in
+the same blocking call that then invokes the transport, that the subscription still has the version
+and the account the enabled revision it was built from (grant changes bump the revision); otherwise
+nothing is sent and the test is built again, up to three times. As for batches, no lock is held from
+the check through the send, so a change in that short interval is not caught. It writes nothing: no
+batch, delivery record, `last_sent_at`, `last_error` or next run, so it neither affects nor counts
+toward a real digest's rate limit. It refuses another account's subscription and a destination that
+cannot be used, as a batch would be cancelled. The UI sends it through the same transport as
+scheduled digests and reports the outcome on the card. One test per subscription a minute, sent or
+failed, is enforced in memory, so a restart resets the limit.
+
 The server runs scheduling and delivery every 30 seconds on the blocking pool with the
 [state handle](../../crates/orchestrator/src/state.rs): never inside the serialized controller
 operation, and each database call holds the connection lock only for its own queries, so the SMTP

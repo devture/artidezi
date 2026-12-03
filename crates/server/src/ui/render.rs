@@ -18,7 +18,7 @@ pub(super) use coverage::coverage;
 #[path = "notifications.rs"]
 mod notifications;
 pub(super) use notifications::{
-    KINDS, NotificationsView, SubscriptionForm, attention_note, destination_label,
+    KINDS, NotificationsView, SubscriptionForm, TestOutcome, attention_note, destination_label,
 };
 
 #[path = "diff.rs"]

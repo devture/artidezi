@@ -374,7 +374,10 @@ pub async fn serve(
     config: ServerConfig,
 ) -> std::io::Result<()> {
     let state: SharedState = Arc::new(AppState::new(orchestrator, tokens, config.lease_ttl));
-    let app = router_with_ui(state.clone(), config.ui);
+    let ui = config
+        .ui
+        .map(|ui| ui.with_transport(config.transport.clone()));
+    let app = router_with_ui(state.clone(), ui);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "artidezi orchestrator listening");
 

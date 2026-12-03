@@ -353,6 +353,22 @@ a half, then gives up until the next run; an immediate subscription's retries al
 30-minute limit. A refusal, such as an unknown recipient or an ntfy server that rejects ArtiDezi's
 credentials or does not let it write to your topic, is not retried. Failures are never reported by email.
 
+### Sending a test
+
+**Send test** on a subscription's card sends, right away, what its next digest would contain now,
+to its destination, so you can check delivery without waiting for its schedule. Its subject or
+title starts with "[Test]" and its first lines say it is a test. When nothing is new, it lists what
+is open instead and says whether the next digest would be a [reminder](#reminders) or not be sent
+at all; when nothing is open, it says so. It
+follows the same rules as a real digest: your current grants, the subscription's scope and kinds,
+and your snoozes.
+
+A test changes nothing: the items it lists are not counted as sent, and the schedule, the 30-minute
+limit and the card's last run and error stay as they were. The card shows whether the test was sent
+or, if not, the mail or ntfy server's error. You can send one test per subscription a minute. A
+subscription whose destination cannot be used cannot be tested either; its card says why. If your
+access or the subscription changes while a test is prepared, it is prepared again.
+
 ## What can I stop watching?
 
 Watching a repository on the forge sends you every update, most of them from bots. Once ArtiDezi

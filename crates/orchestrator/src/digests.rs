@@ -276,6 +276,8 @@ pub struct Selection<'a> {
     pub new: usize,
     /// The message reminds about open items: nothing is new.
     pub reminder: bool,
+    /// A test the user asked for: marked as such, and nothing counts as delivered.
+    pub test: bool,
 }
 
 impl Selection<'_> {
@@ -882,16 +884,7 @@ fn build(
         .ok_or("The account is disabled.")?;
     let recipient =
         recipient(config, &user.id, subscription.destination).map_err(Unavailable::note)?;
-    let notifications = config.instance.notifications.as_ref();
-    let cap = match recipient {
-        Recipient::Email(_) => notifications
-            .and_then(|n| n.email.as_ref())
-            .map(|email| email.max_items_per_message),
-        Recipient::Ntfy(_) => notifications
-            .and_then(|n| n.ntfy.as_ref())
-            .map(|ntfy| ntfy.max_items_per_message),
-    }
-    .unwrap_or(1) as usize;
+    let cap = cap(config, recipient);
     let mut selection = select(
         &snapshot.items,
         &snapshot.snoozes,
@@ -936,6 +929,146 @@ fn build(
         new_items: selection.new as u32,
         reminder: selection.reminder,
     })
+}
+
+/// Why a test message cannot be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestRefused {
+    /// The subscription does not exist or belongs to someone else.
+    NotFound,
+    AccountDisabled,
+    Unavailable(Unavailable),
+}
+
+/// A test message for one of a user's subscriptions, and where it goes.
+#[derive(Debug)]
+pub struct TestDigest {
+    pub message: DigestMessage,
+    /// The address, or `ntfy:<topic>`.
+    pub destination: String,
+    /// What it was built from.
+    pub subscription_version: i64,
+    pub user_revision: i64,
+}
+
+/// Builds a test of a subscription's digest: what its next digest would list now, from the same
+/// selection and renderers, marked as a test. When nothing is new, it lists what is open (as a
+/// reminder when one is due), or says that nothing is, so delivery can be checked at any time. It
+/// reads one consistent snapshot and changes nothing: no batch, no delivery record, no schedule,
+/// rate limit or error. Paused subscriptions can be tested too. Send it only while
+/// [`test_still_current`] holds, as a batch is claimed before it is sent.
+pub fn test_digest(
+    db: &Db,
+    config: &Config,
+    user_id: &str,
+    subscription_id: &str,
+    now: Timestamp,
+) -> Result<std::result::Result<TestDigest, TestRefused>> {
+    let Some(snapshot) = db
+        .attention_subscription_snapshot(subscription_id)?
+        .filter(|snapshot| snapshot.subscription.user_id == user_id)
+    else {
+        return Ok(Err(TestRefused::NotFound));
+    };
+    let subscription = &snapshot.subscription;
+    let Some(user) = snapshot.user.as_ref().filter(|user| !user.disabled) else {
+        return Ok(Err(TestRefused::AccountDisabled));
+    };
+    let recipient = match recipient(config, user_id, subscription.destination) {
+        Ok(recipient) => recipient,
+        Err(reason) => return Ok(Err(TestRefused::Unavailable(reason))),
+    };
+    let cap = cap(config, recipient);
+    let (items, snoozes, delivered) = (&snapshot.items, &snapshot.snoozes, &snapshot.delivered);
+    let mut selection = select(items, snoozes, delivered, user, subscription, cap, now);
+    // Nothing new: a real digest would remind or not be sent, so the test lists what is open.
+    if selection.new == 0 {
+        let everything = AttentionSubscription {
+            only_new: false,
+            ..subscription.clone()
+        };
+        selection = select(items, snoozes, delivered, user, &everything, cap, now);
+        selection.reminder = !selection.listed.is_empty() && reminder_due(subscription, now);
+    }
+    selection.test = true;
+    let message = match recipient {
+        Recipient::Email(address) => DigestMessage::Email(Box::new(render(
+            config,
+            user,
+            subscription,
+            address,
+            &selection,
+            now,
+        ))),
+        Recipient::Ntfy(topic) => DigestMessage::Ntfy(Box::new(
+            push::render(config, subscription, topic, &selection, now).0,
+        )),
+    };
+    Ok(Ok(TestDigest {
+        message,
+        destination: recipient.label(),
+        subscription_version: subscription.version,
+        user_revision: user.revision,
+    }))
+}
+
+/// Whether what a test was built from is unchanged: the subscription still has its version and
+/// owner, and the account is enabled at the same revision, so grants are the same.
+pub fn test_still_current(
+    db: &Db,
+    user_id: &str,
+    subscription_id: &str,
+    test: &TestDigest,
+) -> Result<bool> {
+    Ok(db.attention_subscription_current(
+        subscription_id,
+        test.subscription_version,
+        user_id,
+        test.user_revision,
+    )?)
+}
+
+/// Sends a test unless what it was built from changed: the final check runs in the same call,
+/// immediately before the transport, as a batch's claim does in [`deliver`]. `None` means it is
+/// stale and must be built again; nothing was sent.
+pub fn send_test(
+    db: &Db,
+    user_id: &str,
+    subscription_id: &str,
+    test: &TestDigest,
+    transport: &dyn Transport,
+) -> Result<Option<std::result::Result<(), SendError>>> {
+    send_test_with(db, user_id, subscription_id, test, transport, &mut || {})
+}
+
+/// [`send_test`], running `before_check` before the final check, as a wait would.
+fn send_test_with(
+    db: &Db,
+    user_id: &str,
+    subscription_id: &str,
+    test: &TestDigest,
+    transport: &dyn Transport,
+    before_check: &mut dyn FnMut(),
+) -> Result<Option<std::result::Result<(), SendError>>> {
+    before_check();
+    if !test_still_current(db, user_id, subscription_id, test)? {
+        return Ok(None);
+    }
+    Ok(Some(transport.send(&test.message)))
+}
+
+/// How many items one message to this recipient lists at most.
+fn cap(config: &Config, recipient: Recipient<'_>) -> usize {
+    let notifications = config.instance.notifications.as_ref();
+    match recipient {
+        Recipient::Email(_) => notifications
+            .and_then(|n| n.email.as_ref())
+            .map(|email| email.max_items_per_message),
+        Recipient::Ntfy(_) => notifications
+            .and_then(|n| n.ntfy.as_ref())
+            .map(|ntfy| ntfy.max_items_per_message),
+    }
+    .unwrap_or(1) as usize
 }
 
 /// Attempts every due batch. The mail or ntfy server is contacted between short database
