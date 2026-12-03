@@ -623,6 +623,7 @@ textarea.auto-grow { overflow-y: hidden; }
 .untrusted-title { overflow-wrap: anywhere; }
 .status.attention-pill.decision { background: #fbeade; color: #934922; }
 .status.attention-pill.decision.review { background: #fff0d4; color: #83570e; }
+.status.attention-pill.decision.report_only { background: #eaf1f7; color: #47657c; }
 .status.attention-pill.stuck { background: #e9f0fb; color: #345c91; }
 .status.attention-pill.system { background: #fff0d4; color: #83570e; }
 .status.attention-pill.people { background: #efe9fb; color: #5b3f91; }

@@ -150,14 +150,15 @@ fn unsnooze_control(
     )
 }
 
-/// The pill's colour classes: reviews and merges use the review amber of the Tasks page; other
-/// decisions are stopped work that needs intervention.
+/// The pill's colour classes: reviews and merges use the review amber of the Tasks page, report-only
+/// issues the colour of their badge on the Improvements page; other decisions are stopped work that
+/// needs intervention.
 fn pill_class(item: &AttentionItem) -> String {
     match (item.kind, item.reason.as_str()) {
-        (
-            AttentionKind::Decision,
-            "review_needed" | "merge_needed" | "fix_review_needed" | "report_only",
-        ) => "decision review".into(),
+        (AttentionKind::Decision, "review_needed" | "merge_needed" | "fix_review_needed") => {
+            "decision review".into()
+        }
+        (AttentionKind::Decision, "report_only") => "decision report_only".into(),
         (kind, _) => kind.as_str().into(),
     }
 }
