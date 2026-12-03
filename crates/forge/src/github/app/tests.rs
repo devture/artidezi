@@ -1446,19 +1446,52 @@ fn paged_issue_listings_start_over_when_an_earlier_page_changes() {
     let before = listing_requests(&fixture.state.lock().unwrap());
     let listed: Vec<u64> = list().unwrap().iter().map(|i| i.number).collect();
     assert_eq!(listed, opened[1..]);
-    // Pages 1, 2, page 1 again (changed), then 1, 2 and 1 again (unchanged).
+    // Pages 1, 2, page 1 again (changed), then 1, 2 and both again (unchanged).
     let state = fixture.state.lock().unwrap();
-    assert_eq!(listing_requests(&state) - before, 6);
+    assert_eq!(listing_requests(&state) - before, 7);
     drop(state);
+
+    // The same, but the issue is reopened before page one is read again: page one lists the
+    // same issues as before, yet its version moved with the issue's `updated_at`.
+    {
+        let mut state = fixture.state.lock().unwrap();
+        let next = state.issue_listings;
+        state.set_before_issue_listing =
+            vec![(next + 2, opened[0], false), (next + 3, opened[0], true)];
+    }
+    let listed: Vec<u64> = list().unwrap().iter().map(|i| i.number).collect();
+    assert_eq!(listed, opened);
+
+    // A constant-count swap, reversed before validation: the first issue closes and a closed
+    // tail issue opens before page two, which then omits the 101st issue while its count stays
+    // the same; both changes are undone before the pages are read again.
+    let tail = forge
+        .create_issue("org/app", &new_issue(103))
+        .unwrap()
+        .number;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.issues.get_mut(&tail).unwrap()["state"] = serde_json::json!("closed");
+        state.issues.get_mut(&opened[0]).unwrap()["state"] = serde_json::json!("open");
+        let next = state.issue_listings;
+        state.set_before_issue_listing = vec![
+            (next + 2, opened[0], false),
+            (next + 2, tail, true),
+            (next + 3, opened[0], true),
+            (next + 3, tail, false),
+        ];
+    }
+    let listed: Vec<u64> = list().unwrap().iter().map(|i| i.number).collect();
+    assert_eq!(listed, opened);
 
     // An unchanged earlier page is answered with 304.
     let not_modified = fixture.state.lock().unwrap().not_modified;
-    assert_eq!(list().unwrap().len(), opened.len() - 1);
+    assert_eq!(list().unwrap().len(), opened.len());
     assert!(fixture.state.lock().unwrap().not_modified > not_modified);
 
     // A listing that keeps changing is a temporary error, never an incomplete listing. Enough
     // issues keep it at two pages throughout.
-    for n in 103..=105 {
+    for n in 104..=106 {
         forge.create_issue("org/app", &new_issue(n)).unwrap();
     }
     fixture.state.lock().unwrap().close_before_issue_page =

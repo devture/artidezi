@@ -468,22 +468,29 @@ impl ForgejoForge {
     }
 
     /// Like `get_all`, but also notices movements that keep the reported size, such as one entry
-    /// leaving an earlier page while another joins a later one: pages are fetched by offset, so
-    /// that would hide an entry. A listing longer than one page requests its earlier pages again
-    /// after the last one and starts over when one of them changed, at most
-    /// `STABLE_LISTING_READS` times, then fails as temporary. A single page costs nothing extra.
-    fn get_all_stable<T: serde::de::DeserializeOwned, K: PartialEq>(
+    /// leaving an earlier page while another joins a later one, even when they are undone before
+    /// the read ends: pages are fetched by offset, so that would hide an entry. A listing longer
+    /// than one page requests every page again after the last one, the last included, and starts
+    /// over when one of them changed, at most `STABLE_LISTING_READS` times, then fails as
+    /// temporary. Pages are compared by `version`, which must change with any change to an entry
+    /// (an issue's number and `updated_at`, which a close and a reopen both move), not only by
+    /// the entries they list. A single page costs nothing extra.
+    fn get_all_stable<T: serde::de::DeserializeOwned, V: PartialEq>(
         &self,
         path: &str,
-        key: impl Fn(&T) -> K,
+        version: impl Fn(&T) -> V,
     ) -> Result<Vec<T>> {
-        let keys = |entries: &[T]| entries.iter().map(&key).collect::<Vec<K>>();
+        let versions = |entries: &[T]| entries.iter().map(&version).collect::<Vec<V>>();
         'read: for _ in 0..STABLE_LISTING_READS {
             let items: Vec<T> = self.get_all(path)?;
-            for page in 1..items.len().div_ceil(50) {
-                let (again, _) = self.get_page::<T>(path, page as u32)?;
-                if keys(&again) != keys(&items[(page - 1) * 50..page * 50]) {
-                    continue 'read;
+            let pages = items.len().div_ceil(50);
+            if pages > 1 {
+                for page in 1..=pages {
+                    let (again, _) = self.get_page::<T>(path, page as u32)?;
+                    let read = &items[(page - 1) * 50..(page * 50).min(items.len())];
+                    if versions(&again) != versions(read) {
+                        continue 'read;
+                    }
                 }
             }
             return Ok(items);
@@ -1176,7 +1183,7 @@ impl ForgeAdapter for ForgejoForge {
                 "/repos/{owner}/{repo}/issues?state=open&type=issues&labels={}",
                 crate::encode_component(label)
             ),
-            |record: &IssueRecord| record.number,
+            |record: &IssueRecord| (record.number, record.updated_at),
         )?;
         let mut seen = BTreeSet::new();
         let mut issues = Vec::new();
@@ -1254,7 +1261,7 @@ impl ForgeAdapter for ForgejoForge {
                 crate::encode_component(&self.bot_login),
                 crate::query_time(since)
             ),
-            |record: &IssueRecord| record.number,
+            |record: &IssueRecord| (record.number, record.updated_at),
         )?;
         let mut seen = BTreeSet::new();
         let mut issues = Vec::new();
@@ -1934,7 +1941,7 @@ mod tests {
             .map(|issue| issue.number)
             .collect();
         assert_eq!(listed, (2..=51).chain([99]).collect::<Vec<_>>());
-        // Pages 1, 2, page 1 again (changed), then 1, 2 and 1 again (unchanged).
+        // Pages 1, 2, page 1 again (changed), then 1, 2 and both again (unchanged).
         let pages: Vec<String> = requested
             .lock()
             .unwrap()
@@ -1942,7 +1949,44 @@ mod tests {
             .filter(|path| path.contains("/issues?"))
             .cloned()
             .collect();
-        assert_eq!(pages, [1, 2, 1, 1, 2, 1].map(page));
+        assert_eq!(pages, [1, 2, 1, 1, 2, 1, 2].map(page));
+
+        // The same swap, undone before page one is read again: page one lists the same issues,
+        // but #1's `updated_at` moved with its close and reopen, and page two lists #51 again.
+        let reopened = {
+            let mut page = issues(&mut (1..=50));
+            page[0]["updated_at"] = json!("2026-01-03T00:00:00Z");
+            page
+        };
+        let (url, requested) = serve_sequences(vec![
+            (
+                "/api/v1/repos/o/r/labels?limit=50&page=1".into(),
+                vec![(1, json!([{"id": 1, "name": label}]))],
+            ),
+            (page(1), vec![(51, issues(&mut (1..=50))), (51, reopened)]),
+            (
+                page(2),
+                vec![
+                    (51, issues(&mut [99].into_iter())),
+                    (51, issues(&mut [51].into_iter())),
+                ],
+            ),
+        ]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        let listed: Vec<u64> = forge
+            .list_open_issues_with_label("o/r", label)
+            .unwrap()
+            .iter()
+            .map(|issue| issue.number)
+            .collect();
+        assert_eq!(listed, (1..=51).collect::<Vec<_>>());
+        let pages = requested
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.contains("/issues?"))
+            .count();
+        assert_eq!(pages, 7);
 
         // A listing that keeps changing is a temporary error; a single page needs no second read.
         let (url, _) = serve_sequences(vec![

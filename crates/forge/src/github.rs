@@ -275,6 +275,12 @@ impl GithubReader {
         self.http.get(path, self.token.as_deref(), self.conditional)
     }
 
+    /// A GET with the version of the page it returned; see `Http::get_versioned`.
+    fn get_versioned<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<(T, String)> {
+        self.http
+            .get_versioned(path, self.token.as_deref(), self.conditional)
+    }
+
     /// Reads every commit status and latest check run on `head`. `excluded_suites` names check
     /// suites that do not verify the pull request (see `workflow_events`); their runs are dropped
     /// before the summary, whether they passed or failed.

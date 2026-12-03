@@ -95,10 +95,12 @@ The snapshot is bounded: at most 100 issues per repository, each with number, ti
 ArtiDezi opened it, and the first 2 KiB of its body; at most 64 KiB in total, newest first, with the
 omitted count stated. It comes from one labelled-issue listing per repository during task
 preparation. Forges page these listings by offset, so an issue that closes on an earlier page while
-later ones are read would hide another: a listing of more than one page requests its earlier pages
-again after the last one (conditionally on GitHub, where an unchanged page costs no rate limit) and
-starts over when one changed, at most three times, then fails as temporary rather than return an
-incomplete listing. The same applies to every issue and issue-comment listing of this feature. If a listing fails, the job is prepared without the `improvements` section, the agent
+later ones are read would hide another, even if it reopens before the read ends: a listing of more
+than one page requests every page again after the last one, the last included (conditionally on
+GitHub, where an unchanged page costs no rate limit), and starts over when one changed, at most
+three times, then fails as temporary rather than return an incomplete listing. A page counts as
+changed when any of its issues did, not only when it lists different ones: on GitHub its ETag
+differs, on Forgejo an issue's number or update time, which a close and a reopen both move. The same applies to every issue and issue-comment listing of this feature. If a listing fails, the job is prepared without the `improvements` section, the agent
 is not offered findings, and the task page says why ("Not offered: the issue listing failed"). The
 assessment itself is never delayed for it.
 

@@ -176,6 +176,19 @@ impl Http {
         token: Option<&str>,
         conditional: bool,
     ) -> Result<T> {
+        self.get_versioned(path, token, conditional)
+            .map(|(value, _)| value)
+    }
+
+    /// A GET with the version of the representation it returned: its ETag (kept on a 304), or
+    /// the body itself when GitHub sent none. A version changes whenever the representation
+    /// does, so comparing versions detects any change, not only a different set of entries.
+    pub fn get_versioned<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        conditional: bool,
+    ) -> Result<(T, String)> {
         self.ready()?;
         let cached = conditional
             .then(|| self.cache.lock().unwrap().get(path).cloned())
@@ -200,7 +213,7 @@ impl Http {
             let cached = cached.ok_or_else(|| {
                 ForgeError::Other("GitHub returned 304 without a cached representation".into())
             })?;
-            return parse(&cached.body);
+            return Ok((parse(&cached.body)?, cached.etag));
         }
         let etag = response
             .headers()
@@ -209,6 +222,7 @@ impl Http {
             .map(str::to_owned);
         let text = self.body(response, 200)?;
         let parsed = parse(&text)?;
+        let version = etag.clone().unwrap_or_else(|| text.clone());
         if conditional
             && let Some(etag) = etag
             && text.len() <= 1024 * 1024
@@ -223,7 +237,7 @@ impl Http {
             }
             cache.insert(path.into(), Cached { etag, body: text });
         }
-        Ok(parsed)
+        Ok((parsed, version))
     }
 
     pub fn installation_token<T: DeserializeOwned>(

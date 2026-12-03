@@ -86,6 +86,11 @@ pub struct State {
     /// Issues closed just before an issue listing page is served, as (page, issue number), in
     /// order; each closes once.
     pub close_before_issue_page: Vec<(usize, u64)>,
+    /// Issue listing requests served so far.
+    pub issue_listings: usize,
+    /// Issues opened (true) or closed (false) just before the issue listing request with the
+    /// given 1-based number (see `issue_listings`) is served, as (request, issue number, open).
+    pub set_before_issue_listing: Vec<(usize, u64, bool)>,
     /// The permissions of every token issued, by token.
     pub token_permissions: BTreeMap<String, Value>,
 }
@@ -140,6 +145,8 @@ impl Fixture {
             issue_comments: vec![],
             drop_issue_labels: false,
             close_before_issue_page: Vec::new(),
+            issue_listings: 0,
+            set_before_issue_listing: Vec::new(),
             token_permissions: BTreeMap::new(),
         }));
         let server = state.clone();
@@ -440,8 +447,25 @@ fn reply(r: &Request, state: &mut State) -> Reply {
             {
                 let (_, number) = state.close_before_issue_page.remove(index);
                 let issue = state.issues.get_mut(&number).unwrap();
+                let now = json!(Timestamp::now().to_rfc3339());
                 issue["state"] = json!("closed");
-                issue["closed_at"] = json!(Timestamp::now().to_rfc3339());
+                issue["closed_at"] = now.clone();
+                issue["updated_at"] = now;
+            }
+            state.issue_listings += 1;
+            let request = state.issue_listings;
+            let changes: Vec<(u64, bool)> = state
+                .set_before_issue_listing
+                .iter()
+                .filter(|(before, ..)| *before == request)
+                .map(|(_, number, open)| (*number, *open))
+                .collect();
+            for (number, open) in changes {
+                let issue = state.issues.get_mut(&number).unwrap();
+                let now = json!(Timestamp::now().to_rfc3339());
+                issue["state"] = json!(if open { "open" } else { "closed" });
+                issue["closed_at"] = if open { Value::Null } else { now.clone() };
+                issue["updated_at"] = now;
             }
             let open_only = query(path, "state") == "open";
             let issues: Vec<Value> = state

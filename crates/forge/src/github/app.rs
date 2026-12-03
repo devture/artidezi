@@ -598,7 +598,6 @@ impl GithubForge {
         let records: Vec<IssueRecord> = stable_pages(
             reader,
             |page| format!("{path}&per_page=100&page={page}"),
-            |record: &IssueRecord| record.number,
             "issue",
         )?;
         let mut seen = BTreeSet::new();
@@ -1398,7 +1397,6 @@ impl ForgeAdapter for GithubForge {
                         "/repos/{remote}/issues/{number}/comments?{query}per_page=100&page={page}"
                     )
                 },
-                |comment: &IssueCommentRecord| comment.id,
                 "comment",
             )?;
             let mut seen = BTreeSet::new();
@@ -1603,24 +1601,25 @@ fn read_only() -> ForgeError {
     invalid("GitHub operation is disabled by the adapter or repository publication scope")
 }
 
-/// How often a paged listing is read again after an earlier page changed during the read.
+/// How often a paged listing is read again after a page changed during the read.
 const STABLE_LISTING_READS: usize = 3;
 
 /// Every entry of a paged listing (100 per page), or an error; never a silently incomplete one.
 /// GitHub pages by offset, so an entry that leaves an earlier page while later pages are read
-/// shifts the rest and hides one of them. A listing longer than one page therefore requests its
-/// earlier pages again after its last one, conditionally so that an unchanged page is answered
-/// with 304 and costs no rate limit, and starts over when one changed: at most
+/// shifts the rest and hides one of them, even when it returns before the read ends (a closed
+/// issue that is reopened). A listing longer than one page therefore requests every page again
+/// after its last one, the last included, conditionally so that an unchanged page is answered
+/// with 304 and costs no rate limit. It compares each page's version (its ETag), not only the
+/// entries it lists: any change to an entry, such as its `updated_at` moving on a close and a
+/// reopen, changes the version. The read starts over when a page changed: at most
 /// `STABLE_LISTING_READS` times, then a temporary error.
-fn stable_pages<T: serde::de::DeserializeOwned, K: PartialEq>(
+fn stable_pages<T: serde::de::DeserializeOwned>(
     reader: &GithubReader,
     page_path: impl Fn(usize) -> String,
-    key: impl Fn(&T) -> K,
     what: &str,
 ) -> Result<Vec<T>> {
-    let keys = |page: &[T]| page.iter().map(&key).collect::<Vec<K>>();
     'read: for _ in 0..STABLE_LISTING_READS {
-        let mut pages: Vec<Vec<T>> = Vec::new();
+        let mut pages: Vec<(Vec<T>, String)> = Vec::new();
         loop {
             if pages.len() == super::MAX_OBSERVATION_PAGES {
                 return Err(ForgeError::TooLarge(format!(
@@ -1628,20 +1627,23 @@ fn stable_pages<T: serde::de::DeserializeOwned, K: PartialEq>(
                     super::MAX_OBSERVATION_PAGES * 100
                 )));
             }
-            let page: Vec<T> = reader.get(&page_path(pages.len() + 1))?;
+            let (page, version): (Vec<T>, String) =
+                reader.get_versioned(&page_path(pages.len() + 1))?;
             let last = page.len() < 100;
-            pages.push(page);
+            pages.push((page, version));
             if last {
                 break;
             }
         }
-        for (index, page) in pages[..pages.len() - 1].iter().enumerate() {
-            let again: Vec<T> = reader.get(&page_path(index + 1))?;
-            if keys(&again) != keys(page) {
-                continue 'read;
+        if pages.len() > 1 {
+            for (index, (_, version)) in pages.iter().enumerate() {
+                let (_, again): (Vec<T>, String) = reader.get_versioned(&page_path(index + 1))?;
+                if &again != version {
+                    continue 'read;
+                }
             }
         }
-        return Ok(pages.into_iter().flatten().collect());
+        return Ok(pages.into_iter().flat_map(|(page, _)| page).collect());
     }
     Err(ForgeError::Temporary(format!(
         "GitHub {what} listing kept changing while it was read; retry"
