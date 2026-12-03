@@ -11,8 +11,9 @@ transport and their processing into rows, the forge adapters' issue operations w
 issue-write authority, the issue snapshot frozen into assessment jobs (a failed listing records
 `improvement.not_offered`), the prompt (template version 17), and the reporting step that opens
 issues and comments on covered ones
-([`improvement_issues.rs`](../../crates/orchestrator/src/improvement_issues.rs)). Not yet: the
-settled-delivery gate, reconciliation of issue state, fix tasks, attention items and the UI.
+([`improvement_issues.rs`](../../crates/orchestrator/src/improvement_issues.rs)), and the
+settled-delivery gate ([`improvement_fixes.rs`](../../crates/orchestrator/src/improvement_fixes.rs)).
+Not yet: reconciliation of issue state, fix tasks, attention items and the UI.
 
 ## Goal
 
@@ -287,9 +288,11 @@ This gate reads its own observations rather than the assessing task's state, sin
 assessments when their source closes and ordinary reconciliation skips terminal tasks. While any row
 of an assessment waits for it, the reporting step refreshes that task's recorded proposals and
 publication plans (including plans without a receipt, looked up by branch) and the source's state
-on each discovery scan, with read-only requests. A failed or incomplete read leaves the gate
-unsettled; a plan whose proposal cannot be found counts as open until a read shows its branch has
-no open proposal.
+once per discovery interval of the project (`poll_interval_seconds`), with read-only requests on
+its lane. A failed or incomplete read leaves the gate unsettled; a plan whose proposal cannot be
+found counts as open until a read shows its branch has no open proposal. Settling records
+`improvement.delivery_settled` (landed or not) on all of the assessment's waiting rows at once, and
+they join the admission queue together.
 
 ### Admission and batches
 

@@ -12,6 +12,7 @@ pub mod digests;
 pub mod discovery;
 pub mod forges;
 mod holds;
+mod improvement_fixes;
 mod improvement_issues;
 pub mod improvements;
 pub use improvement_issues::ImprovementReporter;
@@ -112,6 +113,8 @@ pub struct Orchestrator {
     last_snapshot: Option<Timestamp>,
     /// Keeps improvement reporting to one pass at a time; see [`ImprovementReporter`].
     improvement_reporting: Arc<std::sync::Mutex<()>>,
+    /// When the reporter last checked each project's improvement rows against the forge.
+    improvement_checks: Arc<std::sync::Mutex<BTreeMap<String, Timestamp>>>,
     /// The deadline of each improvement reporting pass; see [`ImprovementReporter::deadline`].
     pub improvement_reporting_deadline: std::time::Duration,
 }
@@ -173,6 +176,7 @@ impl Orchestrator {
             snapshot_path: data_dir.join(SNAPSHOT_PATH),
             last_snapshot: None,
             improvement_reporting: Arc::default(),
+            improvement_checks: Arc::default(),
             improvement_reporting_deadline: improvement_issues::REPORTING_DEADLINE,
         };
         orchestrator.adopt_untyped_holds()?;

@@ -11,7 +11,7 @@ use artidezi_config::model::{
 use artidezi_contract::improvements::ImprovementLevel;
 use artidezi_forge::{Actor, ForgeAdapter, Issue, IssueState, NewMergeRequest};
 
-fn enable(w: &mut World, mode: PullRequestMode) {
+pub(crate) fn enable(w: &mut World, mode: PullRequestMode) {
     let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
     project.pull_requests = Some(PullRequestDiscovery {
         poll_interval_seconds: 60,
@@ -52,12 +52,12 @@ fn enable(w: &mut World, mode: PullRequestMode) {
 }
 
 /// Opens an update and returns its assessment task.
-fn assess(w: &mut World) -> Task {
+pub(crate) fn assess(w: &mut World) -> Task {
     assess_branch(w, "renovate/update")
 }
 
 /// Opens an update from `branch` and returns its assessment task.
-fn assess_branch(w: &mut World, branch: &str) -> Task {
+pub(crate) fn assess_branch(w: &mut World, branch: &str) -> Task {
     let repo = w.forge.ensure_repository("org/role").unwrap();
     let main = repo.refname_to_id("refs/heads/main").unwrap();
     let update = seed(
@@ -93,7 +93,13 @@ fn assess_branch(w: &mut World, branch: &str) -> Task {
 }
 
 /// An issue as it stands on the forge.
-fn forge_issue(number: u64, title: &str, author: &str, label: &str, body: &str) -> Issue {
+pub(crate) fn forge_issue(
+    number: u64,
+    title: &str,
+    author: &str,
+    label: &str,
+    body: &str,
+) -> Issue {
     Issue {
         number,
         url: format!("fake://org/role/issues/{number}"),
@@ -110,7 +116,7 @@ fn forge_issue(number: u64, title: &str, author: &str, label: &str, body: &str) 
     }
 }
 
-const FINDINGS: &str = r#"{"schema_version": 1, "improvements": [
+pub(crate) const FINDINGS: &str = r#"{"schema_version": 1, "improvements": [
  {"kind": "new", "repository": "role", "title": "Drop the ignored legacy option",
   "what": "The option has no effect since 2.0.", "why": "It misleads readers.",
   "where": [{"path": "defaults.yml", "anchor": "legacy_option", "line": 3}],
@@ -119,7 +125,7 @@ const FINDINGS: &str = r#"{"schema_version": 1, "improvements": [
   "what": "The playbook sets it.", "why": "It has no effect.",
   "where": [{"path": "README.md", "anchor": "Configuration"}], "suggested_fix": "Remove it."}]}"#;
 
-fn agent(w: &World, outcome: &str, findings: Option<&str>) -> PathBuf {
+pub(crate) fn agent(w: &World, outcome: &str, findings: Option<&str>) -> PathBuf {
     let questions = if outcome == "needs_human" {
         r#","questions_for_human":["Which version?"]"#
     } else {
@@ -148,7 +154,7 @@ fn findings_of(w: &World, task: &Task) -> ImprovementFindings {
         .expect("findings row")
 }
 
-fn event_kinds(w: &World, task: &Task) -> Vec<String> {
+pub(crate) fn event_kinds(w: &World, task: &Task) -> Vec<String> {
     w.orchestrator
         .db
         .list_events(&task.id)
@@ -526,7 +532,7 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
 }
 
 /// Grants issue writes in both repositories, as configuration does for real adapters.
-fn grant(w: &World) {
+pub(crate) fn grant(w: &World) {
     w.forge.clone().with_issue_writes(
         ["org/role", "org/playbook"]
             .map(String::from)
@@ -535,15 +541,15 @@ fn grant(w: &World) {
     );
 }
 
-fn rows(w: &World, task: &Task) -> Vec<ImprovementIssue> {
+pub(crate) fn rows(w: &World, task: &Task) -> Vec<ImprovementIssue> {
     w.orchestrator.db.list_improvement_issues(&task.id).unwrap()
 }
 
-fn states(w: &World, task: &Task) -> Vec<ImprovementIssueState> {
+pub(crate) fn states(w: &World, task: &Task) -> Vec<ImprovementIssueState> {
     rows(w, task).into_iter().map(|row| row.state).collect()
 }
 
-fn events_of(w: &World, task: &Task, kind: &str) -> Vec<Event> {
+pub(crate) fn events_of(w: &World, task: &Task, kind: &str) -> Vec<Event> {
     w.orchestrator
         .db
         .list_events(&task.id)
@@ -554,7 +560,7 @@ fn events_of(w: &World, task: &Task, kind: &str) -> Vec<Event> {
 }
 
 /// Labelled issues of a repository with this title.
-fn issues_titled(w: &World, remote: &str, title: &str) -> Vec<Issue> {
+pub(crate) fn issues_titled(w: &World, remote: &str, title: &str) -> Vec<Issue> {
     w.forge
         .list_open_issues_with_label(remote, "artidezi-improvement")
         .unwrap()
@@ -564,7 +570,10 @@ fn issues_titled(w: &World, remote: &str, title: &str) -> Vec<Issue> {
 }
 
 /// A maintenance pass, then a reporting pass, as the server runs them; with both passes' problems.
-fn pass(o: &mut Orchestrator, at: Timestamp) -> artidezi_orchestrator::maintenance::TickReport {
+pub(crate) fn pass(
+    o: &mut Orchestrator,
+    at: Timestamp,
+) -> artidezi_orchestrator::maintenance::TickReport {
     let mut report = o.tick_at(at).unwrap();
     report
         .errors
@@ -572,7 +581,7 @@ fn pass(o: &mut Orchestrator, at: Timestamp) -> artidezi_orchestrator::maintenan
     report
 }
 
-fn later(minutes: i64) -> Timestamp {
+pub(crate) fn later(minutes: i64) -> Timestamp {
     Timestamp::now() + SignedDuration::from_mins(minutes)
 }
 

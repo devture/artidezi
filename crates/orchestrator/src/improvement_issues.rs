@@ -195,10 +195,13 @@ fn invalid(message: impl Into<String>) -> OrchestratorError {
 /// documentation. Clones share one pass at a time.
 #[derive(Clone)]
 pub struct ImprovementReporter {
-    state: StateAccess,
+    pub(crate) state: StateAccess,
     forges: BTreeMap<String, Arc<dyn ForgeAdapter>>,
     /// Held for a whole pass, so passes never overlap, whoever starts them.
     running: Arc<Mutex<()>>,
+    /// When each project's rows were last checked against the forge; see
+    /// [`crate::improvement_fixes`].
+    pub(crate) checked: Arc<Mutex<BTreeMap<String, Timestamp>>>,
     /// How long one pass may take: no request starts after it and every request ends by it.
     pub deadline: std::time::Duration,
 }
@@ -211,6 +214,7 @@ impl Orchestrator {
             state: self.state_access(),
             forges: self.forges.clone(),
             running: self.improvement_reporting.clone(),
+            checked: self.improvement_checks.clone(),
             deadline: self.improvement_reporting_deadline,
         }
     }
@@ -253,9 +257,9 @@ impl ImprovementReporter {
 }
 
 /// One reporting pass, with its deadline.
-struct Pass<'a> {
+pub(crate) struct Pass<'a> {
     reporter: &'a ImprovementReporter,
-    deadline: Deadline,
+    pub(crate) deadline: Deadline,
 }
 
 impl std::ops::Deref for Pass<'_> {
@@ -267,7 +271,8 @@ impl std::ops::Deref for Pass<'_> {
 }
 
 /// Why a pass stopped early.
-const OUT_OF_TIME: &str = "the reporting pass reached its deadline; the rest waits for the next";
+pub(crate) const OUT_OF_TIME: &str =
+    "the reporting pass reached its deadline; the rest waits for the next";
 
 impl Pass<'_> {
     fn run(&self, now: Timestamp) -> Result<Vec<String>> {
@@ -363,6 +368,9 @@ impl Pass<'_> {
                     Err(error) => errors.push(format!("improvement {}: {error}", row.finding_id)),
                 }
             }
+        }
+        if !self.deadline.passed() {
+            self.check_fixes(now, &mut errors)?;
         }
         Ok(errors)
     }
