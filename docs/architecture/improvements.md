@@ -352,7 +352,9 @@ While the forge is configured with another instance:
   cleanup of a fix's branch stays queued, untried, and moves five minutes back in the queue each
   time, so that waiting cleanups never take up the batch of other ones.
 - **Try again**, **Retry publication** (also with a workflow-file authorization) and revision
-  requests of a fix are refused, before anything changes.
+  requests of a fix are refused, before anything changes. A revision is refused also while the
+  forge of any other repository its policy froze, read-only context included, is another
+  instance: it would read its inputs there.
 - Attention does not count a person's reply on the row's issue number as one on an improvement
   issue: on the other instance the number names another issue.
 

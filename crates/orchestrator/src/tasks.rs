@@ -213,17 +213,24 @@ impl Orchestrator {
         let policy: ResolvedProjectPolicy = serde_json::from_str(&task.policy_snapshot)
             .map_err(|e| OrchestratorError::Invalid(e.to_string()))?;
         if task.kind == TaskKind::Improvement {
-            // Its PR and issue are on the instance its policy froze.
-            if let Some(reason) = self.fix_instance_changed(&task)? {
+            // Its PR and issue are on the instance its policy froze, and so are the inputs of
+            // its revision, read-only context included.
+            if let Some(reason) =
+                crate::instance_guard::fix_inputs_instance_changed(&self.config, &task)?
+            {
                 return Err(OrchestratorError::Invalid(format!(
                     "{reason}; revise once it points at the fix's instance again"
                 )));
             }
             self.require_fix_authority(&task)?;
-        } else if policy.effects.publish_adaptation_merge_requests {
-            self.require_policy_writes(&policy)?;
+            task.repositories =
+                self.resolve_bases_with(&policy, |id| self.fix_forge(&task, id)?.required())?;
+        } else {
+            if policy.effects.publish_adaptation_merge_requests {
+                self.require_policy_writes(&policy)?;
+            }
+            task.repositories = self.resolve_bases(&policy)?;
         }
-        task.repositories = self.resolve_bases(&policy)?;
         let number = self.db.list_attempts(task_id)?.len() as u32 + 1;
         let attempt = self.queue_attempt(&task, &policy, number, Some((feedback, actor)), event)?;
         if task.state != TaskState::Working {
@@ -236,9 +243,18 @@ impl Orchestrator {
         &self,
         policy: &ResolvedProjectPolicy,
     ) -> Result<Vec<TaskRepository>> {
+        self.resolve_bases_with(policy, |id| self.forge(&policy.repositories[id].forge))
+    }
+
+    /// [`Self::resolve_bases`], reaching each repository's forge through `forge`.
+    pub(crate) fn resolve_bases_with<'s>(
+        &'s self,
+        policy: &ResolvedProjectPolicy,
+        forge: impl Fn(&str) -> Result<&'s dyn artidezi_forge::ForgeAdapter>,
+    ) -> Result<Vec<TaskRepository>> {
         let mut bases = vec![];
         for (id, repo) in &policy.repositories {
-            let forge = self.forge(&repo.forge)?;
+            let forge = forge(id)?;
             let head = forge.branch_head(&repo.remote, &repo.branch)?;
             let cache = self.cache(&repo.forge, &repo.remote)?;
             let credentials = forge.git_credentials(&repo.remote)?;

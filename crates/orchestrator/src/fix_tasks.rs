@@ -492,7 +492,8 @@ impl Orchestrator {
             state: TaskState::Working,
             repositories: vec![],
         };
-        task.repositories = self.resolve_bases(&policy)?;
+        task.repositories =
+            self.resolve_bases_with(&policy, |id| self.fix_forge(&task, id)?.required())?;
         let (attempt, _) = self.build_attempt(&task, &policy, 1, None)?;
         Ok(Prepared::Task(Box::new((task, attempt)), read_at))
     }

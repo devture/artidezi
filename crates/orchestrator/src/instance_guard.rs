@@ -135,6 +135,22 @@ pub(crate) fn fix_instance_changed(
     ))
 }
 
+/// Why the forge of any repository of a fix task's policy, read-only context included, is no
+/// longer the instance the policy froze, if one is not: a revision would read its inputs there.
+pub(crate) fn fix_inputs_instance_changed(
+    config: &artidezi_config::Config,
+    task: &Task,
+) -> Result<Option<String>> {
+    if let Some(reason) = fix_instance_changed(config, task)? {
+        return Ok(Some(reason));
+    }
+    let policy = frozen_policy(task)?;
+    Ok(policy
+        .repositories
+        .iter()
+        .find_map(|(id, repository)| instance_changed(config, &policy, id, &repository.forge)))
+}
+
 impl Orchestrator {
     /// [`row_instance_changed`] with the current configuration.
     pub(crate) fn row_instance_changed(&self, row: &ImprovementIssue) -> Result<Option<String>> {
@@ -185,6 +201,7 @@ mod tests {
                 "forge_adapter(",
                 "self.forges",
                 "listing_client(",
+                "resolve_bases(",
             ] {
                 assert!(
                     !source.contains(unguarded),

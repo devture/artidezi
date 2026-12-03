@@ -2306,3 +2306,60 @@ fn a_retry_long_after_an_escalation_gets_a_fresh_confirmation_interval() {
     assert_eq!(state(&w), TaskState::WaitingToRetry);
     assert_eq!(events_of(&w, &fix, "fix.confirmation_escalated").len(), 1);
 }
+
+#[test]
+fn a_fix_revision_waits_for_its_context_repositorys_instance() {
+    let mut w = World::new();
+    // The read-only playbook is on a forge of its own.
+    let mut config = w.orchestrator.config.clone();
+    config
+        .forges
+        .insert("context".into(), config.forges["fake"].clone());
+    config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .repositories
+        .get_mut("playbook")
+        .unwrap()
+        .forge = "context".into();
+    let mut forges: BTreeMap<String, Box<dyn ForgeAdapter>> = BTreeMap::new();
+    forges.insert("fake".into(), Box::new(w.forge()));
+    forges.insert("context".into(), Box::new(w.forge()));
+    w.orchestrator = Orchestrator::open(config, &w.root.join("data"), forges).unwrap();
+    let (_, fix, _, _) = published_fix(&mut w);
+    let attempts = w.orchestrator.db.list_attempts(&fix.id).unwrap().len();
+    let set_context = |w: &mut World, url: &str| {
+        w.orchestrator
+            .config
+            .forges
+            .get_mut("context")
+            .unwrap()
+            .api_base_url = url.into();
+    };
+    let original = w.orchestrator.config.forges["context"].api_base_url.clone();
+    set_context(&mut w, OTHER_INSTANCE);
+    // Only the context repository moved; a read of it would fail.
+    w.forge.fail_next_branch_head("org/playbook");
+    let error = w
+        .orchestrator
+        .request_revision(&fix.id, "Please revise.", "operator")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("another forge instance"),
+        "{error}"
+    );
+    let after = w.orchestrator.db.get_task(&fix.id).unwrap();
+    assert_eq!(after.state, fix.state);
+    assert_eq!(
+        w.orchestrator.db.list_attempts(&fix.id).unwrap().len(),
+        attempts
+    );
+    // The armed failure was never reached: it is the next read once the forge points back.
+    set_context(&mut w, &original);
+    let error = w
+        .orchestrator
+        .request_revision(&fix.id, "Please revise.", "operator")
+        .unwrap_err();
+    assert!(error.to_string().contains("simulated"), "{error}");
+}
