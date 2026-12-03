@@ -1072,4 +1072,36 @@ impl Project {
         }
         outcomes
     }
+
+    /// Repository IDs that may receive improvement issues, whatever the handlers' modes: the
+    /// `read_write` repositories and the `report_repositories`. Empty without improvements.
+    pub fn improvement_issue_repositories(&self) -> std::collections::BTreeSet<&str> {
+        let Some(improvements) = &self.improvements else {
+            return Default::default();
+        };
+        self.repositories
+            .iter()
+            .filter(|(_, r)| r.agent_access == RepositoryAccess::ReadWrite)
+            .map(|(id, _)| id.as_str())
+            .chain(improvements.report_repositories.iter().map(String::as_str))
+            .filter(|id| self.repositories.contains_key(*id))
+            .collect()
+    }
+
+    /// Repository IDs where current configuration grants writing improvement issues: those that
+    /// may receive them, while at least one assessing handler publishes. This is the only source
+    /// of issue-write authority; frozen task policy never adds to it.
+    pub fn improvement_issue_write_repositories(&self) -> std::collections::BTreeSet<&str> {
+        let publishes = self.pull_requests.as_ref().is_some_and(|discovery| {
+            discovery.handlers.iter().any(|handler| {
+                handler.mode == PullRequestMode::Publish
+                    && handler.action == PullRequestAction::Assess
+            })
+        });
+        if publishes {
+            self.improvement_issue_repositories()
+        } else {
+            Default::default()
+        }
+    }
 }

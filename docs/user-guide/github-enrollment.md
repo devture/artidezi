@@ -45,7 +45,7 @@ artidezi github-check --config artidezi.yaml --secrets-dir /etc/artidezi/secrets
 
 `github-check` verifies App identity, the installation account, configured permissions and
 access to every repository using that binding, including write-token scope for publication-enabled
-repositories. It prints repository names and the preflight result, never keys,
+repositories and Issues write for repositories that receive improvement issues. It prints repository names and the preflight result, never keys,
 JWTs or tokens. It does not open SQLite, start a worker or schedule evaluations. Its only POST
 issues a short-lived installation credential; it performs no repository mutation. A successful
 preflight does not prove worker provisioning or application compatibility.
@@ -104,7 +104,7 @@ supplies the controller's private-key file. Registration alone does not activate
 | Actions | Recommended read | Recommended read | Ignoring manually started or scheduled runs on a source head; selected failed-job log excerpts when enabled |
 | Checks | Read | Read | GitHub Actions and other check runs |
 | Commit statuses | Read | Read | Traditional CI status contexts |
-| Issues | Recommended read | Recommended read | [Attention observation](attention.md#from-people) of issues, comments and the Renovate dashboard |
+| Issues | Recommended read | Recommended read; write when a project publishes improvements | [Attention observation](attention.md#from-people) of issues, comments and the Renovate dashboard; [improvement issues](../architecture/improvements.md) |
 
 Prefer **Only select repositories** when installing. **All repositories** is also supported: ArtiDezi
 still issues tokens for one explicitly configured repository at a time and verifies their returned

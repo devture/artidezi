@@ -15,7 +15,10 @@ use artidezi_config::model::{
 use artidezi_forge::fake::FakeForge;
 use artidezi_forge::forgejo::ForgejoForge;
 use artidezi_forge::github::{GithubAppIdentity, GithubForge};
-use artidezi_forge::{ForgeAdapter, MergeAuthor, SourceActionsWithoutChecks, SourceMergeAuthors};
+use artidezi_forge::{
+    ForgeAdapter, IssueWriteRepositories, MergeAuthor, SourceActionsWithoutChecks,
+    SourceMergeAuthors,
+};
 
 use crate::secrets::SecretsDir;
 use crate::{OrchestratorError, Result};
@@ -40,10 +43,14 @@ pub fn build_forges(
                         )
                         .with_source_actions_without_checks(source_actions_without_checks(
                             config, name,
-                        )),
+                        ))
+                        .with_issue_writes(issue_write_repositories(config, name)),
                 )
             }
-            ForgeProvider::Fake => Box::new(FakeForge::new(&fake_root.join(name))),
+            ForgeProvider::Fake => Box::new(
+                FakeForge::new(&fake_root.join(name))
+                    .with_issue_writes(issue_write_repositories(config, name)),
+            ),
             ForgeProvider::Github => Box::new(github_binding(config, secrets, name)?),
         };
         forges.insert(name.clone(), adapter);
@@ -106,6 +113,22 @@ fn handler_authors<'a>(
         }
     }
     authors
+}
+
+/// Remotes on forge `name` where current configuration grants writing improvement issues.
+fn issue_write_repositories(config: &Config, name: &str) -> IssueWriteRepositories {
+    config
+        .projects
+        .values()
+        .flat_map(|project| {
+            project
+                .improvement_issue_write_repositories()
+                .into_iter()
+                .filter_map(|id| project.repositories.get(id))
+        })
+        .filter(|repository| repository.forge == name)
+        .map(|repository| repository.remote.clone())
+        .collect()
 }
 
 /// Publish handlers paired with each watched remote on forge `name`.
@@ -186,7 +209,8 @@ fn github_binding(config: &Config, secrets: &SecretsDir, name: &str) -> Result<G
         source_merge_authors(config, name),
     )?
     .with_source_actions_without_checks(source_actions_without_checks(config, name))?
-    .with_adaptation_merges(adaptation_merge_repositories(config, name))?)
+    .with_adaptation_merges(adaptation_merge_repositories(config, name))?
+    .with_issue_writes(issue_write_repositories(config, name))?)
 }
 
 /// Writable remotes on forge `name` in projects whose handlers may merge their own adaptations.
@@ -230,8 +254,19 @@ mod tests {
             "      merge_source_merge_request_on_safe_verdict: false",
             "      merge_source_merge_request_on_safe_verdict: true",
         );
+        parse_with_handlers(&yaml, handlers, "")
+    }
+
+    /// The fixture project, without the merge effect, with these handlers followed by more
+    /// project settings.
+    fn with_handlers_and(handlers: &str, more: &str) -> Config {
+        let yaml = include_str!("../../config/tests/fixtures/valid.yaml");
+        parse_with_handlers(yaml, handlers, more)
+    }
+
+    fn parse_with_handlers(yaml: &str, handlers: &str, more: &str) -> Config {
         let config = artidezi_config::parse(&format!(
-            "{yaml}    pull_requests:\n      poll_interval_seconds: 60\n      settle_seconds: 0\n      max_runs_per_pull_request: 1\n      max_active_tasks: 1\n      repositories: [ansible-role-notes]\n      handlers:\n{handlers}"
+            "{yaml}    pull_requests:\n      poll_interval_seconds: 60\n      settle_seconds: 0\n      max_runs_per_pull_request: 1\n      max_active_tasks: 1\n      repositories: [ansible-role-notes]\n      handlers:\n{handlers}{more}"
         ))
         .unwrap();
         assert!(
@@ -298,5 +333,36 @@ mod tests {
         assert!(!without.approvals.permits(remote, "other-bot"));
         assert!(!without.merges.permits(remote, "other-bot"));
         assert!(source_merge_authors(&config, "forge-acme").permits(remote, "other-bot"));
+    }
+
+    #[test]
+    fn issue_writes_follow_improvements_and_a_publishing_assessment() {
+        let improvements = "    improvements:\n      level: important\n      max_open_fix_prs: 2\n      report_repositories: [acme-playbook]\n";
+        let with = |handlers: &str, improvements: &str| {
+            issue_write_repositories(&with_handlers_and(handlers, improvements), "forge-acme")
+        };
+        let publishing = handler("bots", "authors: [renovate-bot]", "comment");
+        let granted = with(&publishing, improvements);
+        assert!(granted.permits("acme/ansible-role-notes"));
+        // A read-only repository receives issues only as a report repository.
+        assert!(granted.permits("acme/acme-playbook"));
+        let granted = with(
+            &publishing,
+            &improvements.replace("      report_repositories: [acme-playbook]\n", ""),
+        );
+        assert!(granted.permits("acme/ansible-role-notes"));
+        assert!(!granted.permits("acme/acme-playbook"));
+        // Dry runs record proposed issues only, and without the block there is nothing to report.
+        let dry_run = publishing
+            .replace("mode: publish", "mode: dry_run")
+            .replace("          safe_verdict_action: comment\n", "");
+        assert_eq!(with(&dry_run, improvements).remotes().count(), 0);
+        assert_eq!(with(&publishing, "").remotes().count(), 0);
+        assert_eq!(
+            issue_write_repositories(&with_handlers_and(&publishing, improvements), "other")
+                .remotes()
+                .count(),
+            0
+        );
     }
 }

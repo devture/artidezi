@@ -7,8 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 # Improvement issues and fix PRs
 
 Status: in progress. Implemented: configuration, the job and findings contract, the findings
-transport and their processing into rows. Not yet: the issue snapshot, the prompt, forge issue
-writes, fix tasks and the UI.
+transport and their processing into rows, and the forge adapters' issue operations with their
+issue-write authority. Not yet: the issue snapshot, the prompt, opening issues, fix tasks and the
+UI.
 
 ## Goal
 
@@ -61,7 +62,7 @@ The block is the opt-in for both new kinds of forge write, and grants nothing be
 
 - **Issue writes** (create, comment, close, and creating the label) form a capability of their own,
   derived from current configuration only: per forge, the set of repositories that a project with
-  improvements and at least one `publish` handler may write issues to (its `read_write` repositories
+  improvements and at least one `publish` assessing handler may write issues to (its `read_write` repositories
   plus its `report_repositories`). Adapters refuse issue writes outside that set, like the existing
   approval and merge sets. On GitHub they use a separate single-repository token with Issues write
   and Metadata read only; ordinary publication tokens stay unchanged and never reach `read_only`

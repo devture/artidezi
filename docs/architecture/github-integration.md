@@ -84,6 +84,15 @@ That token adds Workflows write for one configured repository only; ordinary pub
 include it. The App installation must independently grant Workflows write. No project or handler
 setting grants workflow publication to future tasks.
 
+[Improvement issues](improvements.md#authority) use a fourth token cache with only Issues write and
+Metadata read for one repository. Its repository set is derived only from projects with an
+`improvements` block and a `publish` assessing handler: their `read_write` repositories plus their
+`report_repositories`, so it can include a `read_only` repository that publication tokens never
+reach. The adapter refuses issue writes outside that set, comments on and closes only issues the
+App opened, and checks that a created issue carries its label, because GitHub drops labels a token
+may not set without an error; GitHub creates a missing label with the issue. Issue reads use the
+observation token. A deleted or transferred issue reads as gone, a refused read as inaccessible.
+
 [`source_publish.rs`](../../crates/orchestrator/src/source_publish.rs) verifies frozen and current
 repository identity (provider/API URL/bot/remote/branch), allowed paths, access, handler ownership,
 source eligibility/head and target/context bases before effects. Workflow modifications in any
@@ -142,6 +151,7 @@ does not promote agent prose into verified controller evidence.
 
 Local fixtures prove these contracts, not a particular live App's registration or worker tooling.
 Run `github-check`, verify the real installation and review pilot outcomes before widening access.
+It also issues an issue-write token for each repository in the improvement issue set.
 
 ## Safe source actions
 
