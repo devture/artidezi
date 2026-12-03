@@ -449,8 +449,10 @@ stored, and the result keeps waiting. Every attempt is recorded on the row with 
 time (`fix_confirmation_attempt`); a failed read also records the error, since when reads have
 failed in a row and how many, and backs off (one minute, doubled per further failure, at most 30),
 so issues whose reads keep failing, such as ones the forge no longer lets the bot read, never
-occupy every pass and hold up other fixes, in this project or another. A successful read ends the
-run of failures. When reads have failed for three hours while the accepted result waits,
+occupy every pass and hold up other fixes, in this project or another. A confirmation that runs out
+of the pass's deadline counts as a failed read too, so a forge too slow for every pass backs off and
+escalates like one that fails; one stopped by a pause of automatic work does not count. A successful
+read ends the run of failures. When reads have failed for three hours while the accepted result waits,
 maintenance hands the task to a person (`fix.confirmation_escalated` with the reason, then
 `needs_human`; **Fix needs attention**); a person who retries its publication gives it another three
 hours. The effect goes ahead

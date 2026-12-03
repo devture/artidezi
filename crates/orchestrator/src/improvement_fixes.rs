@@ -754,34 +754,42 @@ impl Pass<'_> {
                 attempt_id: due.attempt_id.clone(),
                 foreign: None,
             };
-            match self.confirm_fix_issue(&due.forge, row, confirmation, now) {
-                Ok(()) => {}
+            let error = match self.confirm_fix_issue(&due.forge, row, confirmation, now) {
+                Ok(()) => continue,
                 Err(error @ OrchestratorError::Store(_)) => return Err(error),
-                Err(error) if self.stopped() => {
-                    errors.push(format!("issue of {}: {error}", row.finding_id));
-                    errors.push(self.stop_reason().into());
-                    return Ok(());
-                }
-                Err(error) => {
-                    errors.push(format!("issue of {}: {error}", row.finding_id));
-                    let previous = due.previous.filter(|previous| previous.failures > 0);
-                    let failures = previous.as_ref().map_or(0, |previous| previous.failures) + 1;
-                    db.record_fix_confirmation_failure(
-                        &row.finding_id,
-                        &FixConfirmationAttempt {
-                            task_id: due.task_id,
-                            at: now,
-                            failing_since: Some(
-                                previous
-                                    .and_then(|previous| previous.failing_since)
-                                    .unwrap_or(now),
-                            ),
-                            failures,
-                            error: Some(error.to_string()),
-                            next_at: Some(now + confirmation_backoff(failures)),
-                        },
-                    )?;
-                }
+                Err(error) => error,
+            };
+            errors.push(format!("issue of {}: {error}", row.finding_id));
+            // A pause says nothing about the issue. Running out of the pass's deadline during the
+            // confirmation, which started in time, does: a forge too slow for every pass backs off
+            // and escalates like one that fails, and does not stay first in line.
+            let stopped = self.stopped();
+            let timed_out = matches!(
+                error,
+                OrchestratorError::Forge(artidezi_forge::ForgeError::DeadlineExceeded)
+            ) && !self.seen_paused();
+            if !stopped || timed_out {
+                let previous = due.previous.filter(|previous| previous.failures > 0);
+                let failures = previous.as_ref().map_or(0, |previous| previous.failures) + 1;
+                db.record_fix_confirmation_failure(
+                    &row.finding_id,
+                    &FixConfirmationAttempt {
+                        task_id: due.task_id,
+                        at: now,
+                        failing_since: Some(
+                            previous
+                                .and_then(|previous| previous.failing_since)
+                                .unwrap_or(now),
+                        ),
+                        failures,
+                        error: Some(error.to_string()),
+                        next_at: Some(now + confirmation_backoff(failures)),
+                    },
+                )?;
+            }
+            if stopped {
+                errors.push(self.stop_reason().into());
+                return Ok(());
             }
         }
         Ok(())

@@ -2237,3 +2237,40 @@ fn a_fix_branch_cleanup_retry_waits_for_its_instance() {
     w.orchestrator.tick_at(later(6)).unwrap();
     assert_eq!(events_of(&w, &fix, "merge_request.branch_deleted").len(), 1);
 }
+
+#[test]
+fn confirmation_reads_that_time_out_back_off_and_escalate() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &task)[0].clone().unwrap();
+    let script = unchanged_agent(&w, "approve_untouched");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let row = rows(&w, &task)[0].clone();
+    w.orchestrator.improvement_reporting_deadline = std::time::Duration::from_millis(20);
+    w.forge
+        .delay_issue_requests(std::time::Duration::from_millis(200));
+    let start = Timestamp::now();
+    for minutes in [0, 90, 181] {
+        let at = start + SignedDuration::from_mins(minutes);
+        let errors = confirm_with_errors(&w, at);
+        assert!(
+            errors.iter().any(|error| error.contains("deadline")),
+            "{errors:?}"
+        );
+        w.orchestrator.tick_at(at).unwrap();
+    }
+    let failed = w
+        .orchestrator
+        .db
+        .fix_confirmation_attempt(&row.finding_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.failures, 3);
+    assert!(failed.next_at.unwrap() > failed.at);
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::NeedsHuman,
+        "three hours of request timeouts must escalate"
+    );
+}

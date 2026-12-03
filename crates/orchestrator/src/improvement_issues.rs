@@ -391,7 +391,7 @@ impl<'a> Pass<'a> {
     }
 
     /// Whether automatic work was seen paused during this pass.
-    fn seen_paused(&self) -> bool {
+    pub(crate) fn seen_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
 }
