@@ -412,6 +412,7 @@ impl Pass<'_> {
             },
             now,
         )?;
+        db.request_improvement_issue_snapshot_refresh(&row.forge, &row.remote)?;
         Ok(())
     }
 

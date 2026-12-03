@@ -232,9 +232,9 @@ impl Orchestrator {
             .ok_or_else(|| OrchestratorError::Invalid(format!("unknown forge {name}")))
     }
 
-    /// The forge's client for improvement issue requests of the controller, such as the issue
-    /// snapshot of task preparation: on the improvement lane, like
-    /// [`ImprovementReporter`]'s. They wait for the forge's backoff and for their own, which only
+    /// The forge's client for improvement issue requests of the controller, such as fix tasks'
+    /// issue rereads: on the improvement lane, like [`ImprovementReporter`]'s. Task preparation
+    /// sends none; it uses the reporting job's cached issue listings. They wait for the forge's backoff and for their own, which only
     /// improvement requests set (see [`issue_backoff_key`]), so that they never hold up pull
     /// request work.
     pub(crate) fn improvement_forge(

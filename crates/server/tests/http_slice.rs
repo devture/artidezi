@@ -5113,6 +5113,16 @@ fn enable_improvements(o: &mut Orchestrator) {
     });
 }
 
+/// The reporting job's issue listings, which task preparation freezes into assessment jobs.
+fn list_improvement_issues(o: &Orchestrator) {
+    let errors = o
+        .improvement_reporter()
+        .refresh_issue_snapshots_at(Timestamp::now())
+        .unwrap()
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 fn open_update(w: &World) {
     let repo = w.forge.ensure_repository("org/role").unwrap();
     let main = repo.refname_to_id("refs/heads/main").unwrap();
@@ -5158,14 +5168,11 @@ async fn improvement_findings_are_offered_separately_and_stored_by_hash() {
     use sha2::Digest;
     let w = world_with_setup(None, enable_improvements).await;
     open_update(&w);
-    let queued = w
-        .state
-        .orchestrator
-        .lock()
-        .unwrap()
-        .scan_pull_requests(Some("roles"), true)
-        .unwrap()
-        .queued;
+    let queued = {
+        let mut o = w.state.orchestrator.lock().unwrap();
+        list_improvement_issues(&o);
+        o.scan_pull_requests(Some("roles"), true).unwrap().queued
+    };
     assert_eq!(queued.len(), 1);
 
     let d = daemon_running(&w, "worker-secret", &assessing_script(Some(FINDINGS)));
@@ -5254,6 +5261,7 @@ async fn concurrent_improvement_offers_store_only_the_kept_document() {
     open_update(&w);
     let attempt = {
         let mut o = w.state.orchestrator.lock().unwrap();
+        list_improvement_issues(&o);
         o.scan_pull_requests(Some("roles"), true).unwrap();
         o.db.lease_next_attempt(
             "personal",

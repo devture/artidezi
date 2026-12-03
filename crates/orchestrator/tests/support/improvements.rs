@@ -56,8 +56,35 @@ pub(crate) fn assess(w: &mut World) -> Task {
     assess_branch(w, "renovate/update")
 }
 
-/// Opens an update from `branch` and returns its assessment task.
+/// Lists the label's issues again for task preparation, as the reporting job does, whatever the
+/// age of the last listing.
+pub(crate) fn list_issues(w: &World, at: Timestamp) {
+    for remote in ["org/role", "org/playbook"] {
+        for forge in w.orchestrator.config.forges.keys() {
+            w.orchestrator
+                .db
+                .request_improvement_issue_snapshot_refresh(forge, remote)
+                .unwrap();
+        }
+    }
+    let errors = w
+        .orchestrator
+        .improvement_reporter()
+        .refresh_issue_snapshots_at(at)
+        .unwrap()
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Opens an update from `branch` and returns its assessment task, with current issue listings.
 pub(crate) fn assess_branch(w: &mut World, branch: &str) -> Task {
+    list_issues(w, Timestamp::now());
+    scan_update(w, branch)
+}
+
+/// Opens an update from `branch` and returns its assessment task, with the issue listings as they
+/// are.
+pub(crate) fn scan_update(w: &mut World, branch: &str) -> Task {
     let repo = w.forge.ensure_repository("org/role").unwrap();
     let main = repo.refname_to_id("refs/heads/main").unwrap();
     let update = seed(
@@ -402,7 +429,19 @@ fn assessments_freeze_the_labels_open_issues_and_go_on_without_them() {
     let mut w = World::new();
     enable(&mut w, PullRequestMode::Publish);
     w.forge.fail_next_observation("org/playbook");
-    let task = assess(&mut w);
+    let errors = w
+        .orchestrator
+        .improvement_reporter()
+        .refresh_issue_snapshots_at(Timestamp::now())
+        .unwrap()
+        .unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("issue listing of org/playbook")),
+        "{errors:?}"
+    );
+    let task = scan_update(&mut w, "renovate/update");
     assert_eq!(task.state, TaskState::Working);
     let attempt = w.orchestrator.db.latest_attempt(&task.id).unwrap().unwrap();
     assert!(
@@ -449,6 +488,90 @@ fn assessments_freeze_the_labels_open_issues_and_go_on_without_them() {
             .unwrap()
             .is_none()
     );
+}
+
+fn offered_numbers(w: &World, task: &Task) -> Option<Vec<u64>> {
+    let attempt = w.orchestrator.db.latest_attempt(&task.id).unwrap().unwrap();
+    let section = w.orchestrator.load_job(&attempt).unwrap().improvements?;
+    Some(
+        section
+            .snapshot
+            .unwrap()
+            .repositories
+            .iter()
+            .flat_map(|r| r.issues.iter().map(|i| i.number))
+            .collect(),
+    )
+}
+
+fn not_offered_reason(w: &World, task: &Task) -> String {
+    events_of(w, task, "improvement.not_offered")[0].payload["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn preparation_freezes_the_reporting_jobs_listing_without_an_issue_request() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    let person = |number| forge_issue(number, "Debt", "ann", "artidezi-improvement", "x");
+    w.forge.put_issue("org/role", person(40));
+    list_issues(&w, Timestamp::now());
+    // Issues opened since, and an issue forge that would fail, do not reach the preparation.
+    w.forge.put_issue("org/role", person(41));
+    w.forge.fail_next_observation("org/playbook");
+    let requests = w.forge.issue_requests();
+    let task = scan_update(&mut w, "renovate/update");
+    assert_eq!(w.forge.issue_requests(), requests);
+    assert_eq!(offered_numbers(&w, &task), Some(vec![40]));
+
+    // The reporting job lists again at most every five minutes, unless asked to.
+    let reporter = w.orchestrator.improvement_reporter();
+    let listed = |w: &World| {
+        w.orchestrator
+            .db
+            .improvement_issue_snapshot("fake", "org/role", "artidezi-improvement")
+            .unwrap()
+            .unwrap()
+            .issues
+            .unwrap()
+            .len()
+    };
+    reporter.refresh_issue_snapshots_at(later(1)).unwrap();
+    assert_eq!(listed(&w), 1);
+    // The playbook's failed listing keeps its last one and says why.
+    let errors = reporter
+        .refresh_issue_snapshots_at(later(6))
+        .unwrap()
+        .unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(listed(&w), 2);
+    let playbook = w
+        .orchestrator
+        .db
+        .improvement_issue_snapshot("fake", "org/playbook", "artidezi-improvement")
+        .unwrap()
+        .unwrap();
+    assert!(playbook.failure.is_some() && playbook.issues.is_some());
+
+    // A listing older than an hour is not used: the job goes on without the offer.
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    list_issues(&w, later(-61));
+    let task = scan_update(&mut w, "renovate/update");
+    assert_eq!(offered_numbers(&w, &task), None);
+    assert!(
+        not_offered_reason(&w, &task).contains("is out of date"),
+        "{}",
+        not_offered_reason(&w, &task)
+    );
+    // Neither is one that was never taken.
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    let task = scan_update(&mut w, "renovate/update");
+    assert_eq!(offered_numbers(&w, &task), None);
+    assert!(not_offered_reason(&w, &task).contains("was not taken yet"));
 }
 
 fn prompt_of(w: &World, task: &Task) -> String {
@@ -521,11 +644,10 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
     assert!(!prompt.contains("Project guidance for improvements"));
     assert!(prompt.contains("No open issues carry the improvement label"));
 
-    // Without the offer, the prompt says nothing about improvements.
+    // Without the offer (no listing was taken yet), the prompt says nothing about improvements.
     let mut w = World::new();
     enable(&mut w, PullRequestMode::Publish);
-    w.forge.fail_next_observation("org/role");
-    let task = assess(&mut w);
+    let task = scan_update(&mut w, "renovate/update");
     let prompt = prompt_of(&w, &task);
     assert!(!prompt.contains("Improvements"));
     assert!(!prompt.contains("ARTIDEZI_IMPROVEMENTS_PATH"));
@@ -658,6 +780,20 @@ fn issues_open_once_the_verdict_was_delivered() {
     );
     assert!(planned[0].payload["body_sha256"].is_string());
     assert_eq!(events_of(&w, &task, "improvement.issue_opened").len(), 2);
+    // The same pass listed the repositories again, so later assessments see the new issues.
+    let cached = w
+        .orchestrator
+        .db
+        .improvement_issue_snapshot("fake", "org/role", "artidezi-improvement")
+        .unwrap()
+        .unwrap();
+    assert!(
+        cached
+            .issues
+            .unwrap()
+            .iter()
+            .any(|i| i.number == issue.number && i.opened_by_artidezi)
+    );
 
     // Nothing is written twice.
     pass(&mut w.orchestrator, later(120));

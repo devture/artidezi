@@ -8,8 +8,8 @@ SPDX-License-Identifier: Apache-2.0
 
 Status: in progress. Implemented: configuration, the job and findings contract, the findings
 transport and their processing into rows, the forge adapters' issue operations with their
-issue-write authority, the issue snapshot frozen into assessment jobs (a failed listing records
-`improvement.not_offered`), the prompt (template version 17), and the reporting step that opens
+issue-write authority, the issue snapshot frozen into assessment jobs from the reporting job's
+cached listings (a missing, failed or outdated listing records `improvement.not_offered`), the prompt (template version 17), and the reporting step that opens
 issues and comments on covered ones
 ([`improvement_issues.rs`](../../crates/orchestrator/src/improvement_issues.rs)), and the
 settled-delivery gate ([`improvement_fixes.rs`](../../crates/orchestrator/src/improvement_fixes.rs)),
@@ -98,16 +98,27 @@ template adds the level's section and renders the snapshot as untrusted forge da
 
 The snapshot is bounded: at most 100 issues per repository, each with number, title, author, whether
 ArtiDezi opened it, and the first 2 KiB of its body; at most 64 KiB in total, newest first, with the
-omitted count stated. It comes from one labelled-issue listing per repository during task
-preparation. Forges page these listings by offset, so an issue that closes on an earlier page while
+omitted count stated.
+
+Task preparation sends no forge request for it: preparation runs inside the serialized controller
+operation, and a slow issue forge must not keep a verdict waiting there. The
+[reporting job](#reporting-is-its-own-delivery) instead keeps a cached labelled-issue listing per
+repository that may receive issues, for every project with improvements, stored in SQLite with the
+time it was taken (`improvement_issue_snapshots`) and already bounded per repository as above. Each
+pass lists a repository again, last in the pass, when the job opened or closed an issue there since,
+and otherwise at most every five minutes; a listing waiting for a known backoff is skipped. A failed
+listing keeps the last complete one and records why. Preparation freezes the cached listings into
+the job when every one exists, was complete and is at most an hour old. Forges page these listings by offset, so an issue that closes on an earlier page while
 later ones are read would hide another, even if it reopens before the read ends: a listing of more
 than one page requests every page again after the last one, the last included (conditionally on
 GitHub, where an unchanged page costs no rate limit), and starts over when one changed, at most
 three times, then fails as temporary rather than return an incomplete listing. A page counts as
 changed when any of its issues did, not only when it lists different ones: on GitHub its ETag
-differs, on Forgejo an issue's number or update time, which a close and a reopen both move. The same applies to every issue and issue-comment listing of this feature. If a listing fails, the job is prepared without the `improvements` section, the agent
-is not offered findings, and the task page says why ("Not offered: the issue listing failed"). The
-assessment itself is never delayed for it.
+differs, on Forgejo an issue's number or update time, which a close and a reopen both move. The same applies to every issue and issue-comment listing of this feature. If a repository's
+listing is missing, has never completed or is older than an hour, the job is prepared without the
+`improvements` section, the agent is not offered findings, and the task page says why ("Not offered:
+the issue listing of app is out of date", with the last failure when there is one). The assessment
+itself is never delayed for it.
 
 The prompt asks the agent to:
 
@@ -218,7 +229,7 @@ adapter hands the step a client on a separate HTTP lane with its own token cache
 renewals go through it: a rate limit or refusal there sets only that lane's backoff, stored beside
 the forge's own (as `<forge>#issues`), and the requests for pull requests and verdicts never wait
 for it. The lane does wait for the forge's own backoff, so it never spends a rate limit that a
-delivery waits for. The issue snapshot of task preparation uses the same lane. Forgejo and Gitea
+delivery waits for. The cached issue listings for task preparation use the same lane. Forgejo and Gitea
 keep no backoff.
 
 A pending row becomes due once its assessment delivered its verdict: `assessment.published`,
@@ -472,7 +483,9 @@ Migration `0025_improvements.sql` adds `improvement_findings` (attempt, document
 reason) and `improvement_issues`: finding ID, task, attempt, entry index,
 repository and frozen forge identity, kind (fix or report-only), entry (`new`, or `covered` with
 the issue it names), title, state, issue number and URL, retry count and next retry time, declined
-flag, current fix task, last observation and its result. Events remain the
+flag, current fix task, last observation and its result. Migration
+`0027_improvement_issue_snapshots.sql` adds the reporting job's cached issue listings
+(`improvement_issue_snapshots`, per forge, repository and label). Events remain the
 audit trail; the table is the index the reporting step, scheduler, page and attention projection
 read. Every state change and its event are written in one transaction.
 

@@ -275,6 +275,25 @@ impl ImprovementReporter {
     }
 }
 
+impl ImprovementReporter {
+    /// Only the refresh of task preparation's cached issue listings, as a pass does it last; see [`Pass::refresh_issue_snapshots`]. `None` when another pass is running.
+    pub fn refresh_issue_snapshots_at(&self, now: Timestamp) -> Result<Option<Vec<String>>> {
+        let Ok(_running) = self.running.try_lock() else {
+            return Ok(None);
+        };
+        if self.state.db.discovery_paused()? {
+            return Ok(Some(Vec::new()));
+        }
+        let pass = Pass {
+            reporter: self,
+            deadline: Deadline::at(std::time::Instant::now() + self.deadline),
+        };
+        let mut errors = Vec::new();
+        pass.refresh_issue_snapshots(now, &mut errors)?;
+        Ok(Some(errors))
+    }
+}
+
 /// One reporting pass, with its deadline.
 pub(crate) struct Pass<'a> {
     reporter: &'a ImprovementReporter,
@@ -391,6 +410,10 @@ impl Pass<'_> {
         if !self.deadline.passed() {
             self.check_fixes(now, &mut errors)?;
         }
+        // Last, so that a listing includes the issues this pass opened or closed.
+        if !self.deadline.passed() {
+            self.refresh_issue_snapshots(now, &mut errors)?;
+        }
         Ok(errors)
     }
 
@@ -464,6 +487,12 @@ impl Pass<'_> {
             &change,
             now,
         )?;
+        // Task preparation's cached listing of the repository no longer holds every open issue.
+        if change.state == ImprovementIssueState::Open {
+            self.state
+                .db
+                .request_improvement_issue_snapshot_refresh(&row.forge, &row.remote)?;
+        }
         Ok(())
     }
 

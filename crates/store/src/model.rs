@@ -1329,6 +1329,30 @@ impl FindingsState {
     }
 }
 
+/// The improvement reporter's cached listing of a label's open issues in one repository; see
+/// migration `0027_improvement_issue_snapshots.sql`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImprovementIssueSnapshot {
+    pub forge: String,
+    /// Lowercased.
+    pub remote: String,
+    pub label: String,
+    /// The login `opened_by_artidezi` was judged for.
+    pub bot_login: String,
+    /// Newest first, bounded per repository. `None` until a listing succeeded.
+    pub issues: Option<Vec<artidezi_contract::improvements::SnapshotIssue>>,
+    /// Open labelled issues left out of `issues`.
+    pub omitted: u32,
+    /// When the last complete listing started.
+    pub listed_at: Option<Timestamp>,
+    /// When the last listing started, successful or not.
+    pub attempted_at: Timestamp,
+    /// Why the last listing failed; cleared by a success.
+    pub failure: Option<String>,
+    /// The next reporting pass lists again, whatever the age.
+    pub refresh_due: bool,
+}
+
 /// The findings document of one attempt whose job offered improvements.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImprovementFindings {

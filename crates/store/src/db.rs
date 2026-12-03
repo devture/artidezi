@@ -122,6 +122,39 @@ impl Db {
             .receive_improvement_document(attempt_id, task_id, document, worker_id, now)
     }
 
+    pub fn improvement_issue_snapshot(
+        &self,
+        forge: &str,
+        remote: &str,
+        label: &str,
+    ) -> Result<Option<ImprovementIssueSnapshot>> {
+        self.connection()
+            .improvement_issue_snapshot(forge, remote, label)
+    }
+
+    pub fn store_improvement_issue_snapshot(
+        &self,
+        snapshot: &ImprovementIssueSnapshot,
+    ) -> Result<()> {
+        self.connection().store_improvement_issue_snapshot(snapshot)
+    }
+
+    pub fn request_improvement_issue_snapshot_refresh(
+        &self,
+        forge: &str,
+        remote: &str,
+    ) -> Result<()> {
+        self.connection()
+            .request_improvement_issue_snapshot_refresh(forge, remote)
+    }
+
+    pub fn retain_improvement_issue_snapshots(
+        &self,
+        keep: &[(String, String, String)],
+    ) -> Result<()> {
+        self.connection().retain_improvement_issue_snapshots(keep)
+    }
+
     pub fn improvement_findings(&self, attempt_id: &str) -> Result<Option<ImprovementFindings>> {
         self.connection().improvement_findings(attempt_id)
     }

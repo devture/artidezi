@@ -16,9 +16,11 @@ use artidezi_contract::improvements::{
     SNAPSHOT_MAX_ISSUES_PER_REPOSITORY, SNAPSHOT_MAX_TOTAL_BYTES, SNAPSHOT_TITLE_MAX_BYTES,
     SnapshotIssue, SnapshotRepository, decode_improvements, validate_improvements,
 };
-use artidezi_contract::time::Timestamp;
+use artidezi_contract::time::{SignedDuration, Timestamp};
+use artidezi_forge::{ForgeError, RetryCause};
 use artidezi_store::model::*;
 
+use crate::improvement_issues::{OUT_OF_TIME, Pass};
 use crate::{Orchestrator, OrchestratorError, Result};
 
 /// Documents settled per maintenance pass.
@@ -82,23 +84,86 @@ fn serialized_len<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
+/// A repository's listed issues, newest first, and how many open labelled issues the listing
+/// already left out.
+pub(crate) struct Listing {
+    pub(crate) issues: Vec<SnapshotIssue>,
+    pub(crate) omitted: u32,
+}
+
+/// A cached listing that task preparation may use: complete, by the same bot and no older than
+/// [`SNAPSHOT_MAX_AGE`].
+fn current_listing(
+    id: &RepositoryId,
+    cached: Option<ImprovementIssueSnapshot>,
+    bot_login: &str,
+    now: Timestamp,
+) -> std::result::Result<Listing, String> {
+    let Some(cached) = cached else {
+        return Err(format!("the issue listing of {id} was not taken yet"));
+    };
+    let failure = cached
+        .failure
+        .as_deref()
+        .map(|failure| format!(" (the last listing failed: {failure})"))
+        .unwrap_or_default();
+    let (Some(issues), Some(listed_at)) = (cached.issues, cached.listed_at) else {
+        return Err(format!("the issue listing of {id} failed{failure}"));
+    };
+    if listed_at > now || now.duration_since(listed_at) > SNAPSHOT_MAX_AGE {
+        return Err(format!(
+            "the issue listing of {id} is out of date (listed at {listed_at}){failure}"
+        ));
+    }
+    if !cached.bot_login.eq_ignore_ascii_case(bot_login) {
+        return Err(format!(
+            "the issue listing of {id} was taken for another bot login"
+        ));
+    }
+    Ok(Listing {
+        issues,
+        omitted: cached.omitted,
+    })
+}
+
+/// A complete listing of a label's open issues, as the reporting job caches it: newest first, at
+/// most [`SNAPSHOT_MAX_ISSUES_PER_REPOSITORY`] issues, each cut to the snapshot limits.
+pub(crate) fn cached_listing(mut issues: Vec<artidezi_forge::Issue>, bot_login: &str) -> Listing {
+    issues.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then(b.number.cmp(&a.number))
+    });
+    let omitted = issues
+        .len()
+        .saturating_sub(SNAPSHOT_MAX_ISSUES_PER_REPOSITORY) as u32;
+    Listing {
+        issues: issues
+            .into_iter()
+            .take(SNAPSHOT_MAX_ISSUES_PER_REPOSITORY)
+            .map(|issue| snapshot_issue(issue, bot_login))
+            .collect(),
+        omitted,
+    }
+}
+
 /// Bounds listed issues (newest first per repository) to the snapshot limits. Repositories take
 /// turns, so one with many issues cannot crowd out the others; each keeps its newest issues and
-/// counts the rest as omitted.
-pub(crate) fn bound_snapshot(listed: Vec<(RepositoryId, Vec<SnapshotIssue>)>) -> IssueSnapshot {
+/// counts the rest as omitted, with those its listing already left out.
+pub(crate) fn bound_snapshot(listed: Vec<(RepositoryId, Listing)>) -> IssueSnapshot {
     let mut snapshot = IssueSnapshot {
         repositories: listed
             .iter()
-            .map(|(id, issues)| SnapshotRepository {
+            .map(|(id, listing)| SnapshotRepository {
                 id: id.clone(),
                 issues: Vec::new(),
-                omitted: issues.len() as u32,
+                omitted: listing.issues.len() as u32 + listing.omitted,
             })
             .collect(),
     };
     let mut queues: Vec<VecDeque<SnapshotIssue>> = listed
         .into_iter()
-        .map(|(_, issues)| {
+        .map(|(_, Listing { issues, .. })| {
             issues
                 .into_iter()
                 .take(SNAPSHOT_MAX_ISSUES_PER_REPOSITORY)
@@ -142,13 +207,22 @@ pub(crate) fn bound_snapshot(listed: Vec<(RepositoryId, Vec<SnapshotIssue>)>) ->
     snapshot
 }
 
+/// How old a cached issue listing may be for task preparation to freeze it into a job. An older
+/// one leaves the job without improvements, as a failed listing would.
+pub(crate) const SNAPSHOT_MAX_AGE: SignedDuration = SignedDuration::from_secs(60 * 60);
+/// How often the reporting job lists a repository's labelled issues again at most, unless it
+/// opened or closed one there since.
+pub(crate) const SNAPSHOT_REFRESH: SignedDuration = SignedDuration::from_secs(5 * 60);
+
 impl Orchestrator {
-    /// Lists the label's open issues in each repository that may receive issues, one listing per
-    /// repository, and bounds them. Any failed listing fails the snapshot with a reason.
+    /// The label's open issues in each repository that may receive issues, from the reporting
+    /// job's cached listings, bounded. Makes no forge request: a missing, failed or too old listing
+    /// fails the snapshot with a reason, and the job goes without improvements.
     pub(crate) fn issue_snapshot(
         &self,
         policy: &ResolvedProjectPolicy,
         repositories: &[RepositoryId],
+        now: Timestamp,
     ) -> std::result::Result<IssueSnapshot, String> {
         let improvements = policy
             .improvements
@@ -170,25 +244,15 @@ impl Orchestrator {
                         .map(|forge| forge.bot_login.clone())
                 })
                 .unwrap_or_default();
-            let mut issues = self
-                .improvement_forge(&repository.forge)
-                .and_then(|forge| {
-                    Ok(forge
-                        .list_open_issues_with_label(&repository.remote, &improvements.label)?)
-                })
-                .map_err(|error| format!("the issue listing of {id} failed: {error}"))?;
-            issues.sort_by(|a, b| {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then(b.number.cmp(&a.number))
-            });
-            listed.push((
-                id.clone(),
-                issues
-                    .into_iter()
-                    .map(|issue| snapshot_issue(issue, &bot_login))
-                    .collect(),
-            ));
+            let cached = self
+                .db
+                .improvement_issue_snapshot(
+                    &repository.forge,
+                    &repository.remote,
+                    &improvements.label,
+                )
+                .map_err(|error| format!("the issue listing of {id} cannot be read: {error}"))?;
+            listed.push((id.clone(), current_listing(id, cached, &bot_login, now)?));
         }
         Ok(bound_snapshot(listed))
     }
@@ -334,6 +398,112 @@ impl Orchestrator {
     }
 }
 
+impl Pass<'_> {
+    /// Lists the label's open issues again in each repository that may receive issues, for task
+    /// preparation to freeze into jobs: when a refresh was requested (after this job opened or
+    /// closed an issue there), and otherwise at most every [`SNAPSHOT_REFRESH`]. A failed listing
+    /// keeps the last complete one and records why. Listings that configuration no longer asks
+    /// for are dropped.
+    pub(crate) fn refresh_issue_snapshots(
+        &self,
+        now: Timestamp,
+        errors: &mut Vec<String>,
+    ) -> Result<()> {
+        let db = &self.state.db;
+        let config = &self.state.config;
+        let mut wanted: Vec<(String, String, String)> = Vec::new();
+        let mut remotes = std::collections::BTreeMap::new();
+        for project in config.projects.values() {
+            let Some(improvements) = &project.improvements else {
+                continue;
+            };
+            for id in project.improvement_issue_repositories() {
+                let repository = &project.repositories[id];
+                let key = (
+                    repository.forge.clone(),
+                    repository.remote.to_lowercase(),
+                    improvements.label.clone(),
+                );
+                if !wanted.contains(&key) {
+                    remotes.insert(key.clone(), repository.remote.clone());
+                    wanted.push(key);
+                }
+            }
+        }
+        db.retain_improvement_issue_snapshots(&wanted)?;
+        let mut due = Vec::new();
+        for key in wanted {
+            let cached = db.improvement_issue_snapshot(&key.0, &key.1, &key.2)?;
+            let attempted = cached.as_ref().map(|cached| cached.attempted_at);
+            if cached.as_ref().is_none_or(|cached| {
+                cached.refresh_due
+                    || cached.attempted_at > now
+                    || now.duration_since(cached.attempted_at) >= SNAPSHOT_REFRESH
+            }) {
+                due.push((attempted, key));
+            }
+        }
+        // The least recently listed first, so a short pass never starves a repository.
+        due.sort();
+        for (_, (forge, remote, label)) in due {
+            if self.deadline.passed() {
+                errors.push(OUT_OF_TIME.into());
+                return Ok(());
+            }
+            let remote = remotes
+                .remove(&(forge.clone(), remote.clone(), label.clone()))
+                .unwrap_or(remote);
+            let bot_login = config
+                .forges
+                .get(&forge)
+                .map(|forge| forge.bot_login.clone())
+                .unwrap_or_default();
+            let started = now;
+            let listed = self
+                .client(&forge)
+                .and_then(|client| Ok(client.list_open_issues_with_label(&remote, &label)?));
+            let mut snapshot = ImprovementIssueSnapshot {
+                forge,
+                remote: remote.clone(),
+                label,
+                bot_login,
+                issues: None,
+                omitted: 0,
+                listed_at: None,
+                attempted_at: started,
+                failure: None,
+                refresh_due: false,
+            };
+            match listed {
+                Ok(issues) => {
+                    let listing = cached_listing(issues, &snapshot.bot_login);
+                    snapshot.issues = Some(listing.issues);
+                    snapshot.omitted = listing.omitted;
+                    snapshot.listed_at = Some(started);
+                }
+                Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                // Waiting for a known backoff sent nothing: listed once it ends.
+                Err(OrchestratorError::Forge(ForgeError::RetryAfter {
+                    cause: RetryCause::Backoff,
+                    ..
+                })) => continue,
+                // Cut short by the pass, which tells nothing about the forge: listed next time.
+                Err(error) if self.deadline.passed() => {
+                    errors.push(format!("issue listing of {remote}: {error}"));
+                    errors.push(OUT_OF_TIME.into());
+                    return Ok(());
+                }
+                Err(error) => {
+                    errors.push(format!("issue listing of {remote}: {error}"));
+                    snapshot.failure = Some(error.to_string());
+                }
+            }
+            db.store_improvement_issue_snapshot(&snapshot)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,7 +522,13 @@ mod tests {
     #[test]
     fn snapshots_keep_the_newest_issues_within_their_bounds() {
         let many: Vec<_> = (0..150).rev().map(|n| issue(n, 10)).collect();
-        let snapshot = bound_snapshot(vec![("app".into(), many)]);
+        let snapshot = bound_snapshot(vec![(
+            "app".into(),
+            Listing {
+                issues: many,
+                omitted: 0,
+            },
+        )]);
         let app = &snapshot.repositories[0];
         assert_eq!(app.issues.len(), SNAPSHOT_MAX_ISSUES_PER_REPOSITORY);
         assert_eq!(app.issues[0].number, 149);
@@ -364,7 +540,11 @@ mod tests {
                 .map(|n| issue(base + n, SNAPSHOT_MAX_BODY_BYTES))
                 .collect()
         };
-        let snapshot = bound_snapshot(vec![("app".into(), large(0)), ("lib".into(), large(100))]);
+        let listing = |issues| Listing { issues, omitted: 0 };
+        let snapshot = bound_snapshot(vec![
+            ("app".into(), listing(large(0))),
+            ("lib".into(), listing(large(100))),
+        ]);
         assert!(serialized_len(&snapshot) <= SNAPSHOT_MAX_TOTAL_BYTES);
         for (repository, first) in snapshot.repositories.iter().zip([0, 100]) {
             assert_eq!(repository.issues[0].number, first);

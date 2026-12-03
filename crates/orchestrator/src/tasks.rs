@@ -370,8 +370,9 @@ impl Orchestrator {
         };
         let mut improvements_not_offered = None;
         if let Some(mut section) = job_improvements(task, policy) {
-            // The assessment never waits for the listing: without it, no findings are offered.
-            match self.issue_snapshot(policy, &section.repositories) {
+            // The assessment never waits for a listing: it uses the reporting job's cached ones,
+            // and without a current one, no findings are offered.
+            match self.issue_snapshot(policy, &section.repositories, Timestamp::now()) {
                 Ok(snapshot) => {
                     section.snapshot = Some(snapshot);
                     job.improvements = Some(section);

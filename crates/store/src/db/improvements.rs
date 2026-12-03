@@ -646,4 +646,143 @@ impl ConnectionDb {
             )
             .optional()?)
     }
+
+    /// The cached issue listing of a label in one repository, if any.
+    pub fn improvement_issue_snapshot(
+        &self,
+        forge: &str,
+        remote: &str,
+        label: &str,
+    ) -> Result<Option<ImprovementIssueSnapshot>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT forge, remote, label, bot_login, issues, omitted, listed_at, attempted_at,
+                     failure, refresh_due
+                 FROM improvement_issue_snapshots
+                 WHERE forge = ?1 AND remote = ?2 AND label = ?3",
+                params![forge, remote.to_lowercase(), label],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, u32>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, bool>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            forge,
+            remote,
+            label,
+            bot_login,
+            issues,
+            omitted,
+            listed_at,
+            attempted_at,
+            failure,
+            refresh_due,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ImprovementIssueSnapshot {
+            forge,
+            remote,
+            label,
+            bot_login,
+            issues: issues
+                .map(|issues| serde_json::from_str(&issues))
+                .transpose()?,
+            omitted,
+            listed_at: listed_at.as_deref().map(parse_ts).transpose()?,
+            attempted_at: parse_ts(&attempted_at)?,
+            failure,
+            refresh_due,
+        }))
+    }
+
+    /// Stores a complete listing, or records a failed one while keeping the last complete
+    /// listing. Either way the requested refresh is done.
+    pub fn store_improvement_issue_snapshot(
+        &self,
+        snapshot: &ImprovementIssueSnapshot,
+    ) -> Result<()> {
+        let issues = snapshot
+            .issues
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        self.conn.execute(
+            "INSERT INTO improvement_issue_snapshots
+                 (forge, remote, label, bot_login, issues, omitted, listed_at, attempted_at, failure,
+                  refresh_due)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
+             ON CONFLICT (forge, remote, label) DO UPDATE SET
+                 bot_login = CASE WHEN excluded.issues IS NULL THEN bot_login ELSE excluded.bot_login END,
+                 issues = COALESCE(excluded.issues, issues),
+                 omitted = CASE WHEN excluded.issues IS NULL THEN omitted ELSE excluded.omitted END,
+                 listed_at = COALESCE(excluded.listed_at, listed_at),
+                 attempted_at = excluded.attempted_at,
+                 failure = excluded.failure,
+                 refresh_due = 0",
+            params![
+                snapshot.forge,
+                snapshot.remote.to_lowercase(),
+                snapshot.label,
+                snapshot.bot_login,
+                issues,
+                snapshot.omitted,
+                snapshot.listed_at.map(ts),
+                ts(snapshot.attempted_at),
+                snapshot.failure,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Asks the next reporting pass to list the repository's issues again, for every label.
+    pub fn request_improvement_issue_snapshot_refresh(
+        &self,
+        forge: &str,
+        remote: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE improvement_issue_snapshots SET refresh_due = 1
+             WHERE forge = ?1 AND remote = ?2",
+            params![forge, remote.to_lowercase()],
+        )?;
+        Ok(())
+    }
+
+    /// Drops cached listings that configuration no longer asks for: every row not in `keep`
+    /// (forge, lowercased remote, label).
+    pub fn retain_improvement_issue_snapshots(
+        &self,
+        keep: &[(String, String, String)],
+    ) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT forge, remote, label FROM improvement_issue_snapshots")?;
+        let stored: Vec<(String, String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        for key in stored {
+            if !keep.contains(&key) {
+                self.conn.execute(
+                    "DELETE FROM improvement_issue_snapshots
+                     WHERE forge = ?1 AND remote = ?2 AND label = ?3",
+                    params![key.0, key.1, key.2],
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
