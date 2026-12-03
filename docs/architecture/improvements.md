@@ -628,6 +628,9 @@ all of kind Decision:
 - **Fix ready for review**: an open fix PR, from the `awaiting_review` classification of the fix
   task, labelled for fixes.
 - **Report only**: an open report-only issue, subject `improvement:<row id>`, until it is closed.
+
+Items are named by the issue, such as `org/role #12` with the issue's title, and link to the fix
+task, or to the issue's row on the Improvements page when no fix task works on it.
 - **Fix needs attention**: a fix task needing a person, a declined fix, a conflicting or failed
   write, or rejected findings. Problems that leave nothing to act on (a write that never opened an
   issue, findings rejected or missing) resolve after 14 days.

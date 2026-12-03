@@ -605,22 +605,20 @@ pub fn row_items(
             }
             _ => continue,
         };
-        let forge = config.forges.get(&row.forge);
         let label = match (row.issue_number, row.covered_issue) {
             (Some(number), _) | (None, Some(number)) => format!("{} #{number}", row.remote),
             (None, None) => format!("{} · improvement", row.remote),
         };
-        // A report-only issue is read on the forge; problems are resolved in ArtiDezi.
-        let forge_url = (reason == "report_only")
-            .then(|| row.issue_number.zip(forge))
-            .flatten()
-            .map(|(number, forge)| forge.thread_web_url(&row.remote, number, false));
-        let task_number = view
-            .fix_task
-            .as_ref()
-            .filter(|_| forge_url.is_none())
-            .map(|task| task.number)
-            .or(view.task_number);
+        // Like an incoming change, an issue links to the task that works on it, otherwise to its
+        // row on the Improvements page, which links the issue on the forge.
+        let task_number = view.fix_task.as_ref().map(|task| task.number);
+        let finding_id = (task_number.is_none()
+            && row.issue_number.is_some()
+            && row.state == ImprovementIssueState::Open)
+            .then(|| row.finding_id.clone());
+        let task_number = task_number
+            .or(view.task_number)
+            .filter(|_| finding_id.is_none());
         items.push((
             format!("improvement:{}", row.finding_id),
             row.project.clone(),
@@ -632,9 +630,8 @@ pub fn row_items(
             AttentionDetails {
                 label,
                 task_number,
+                finding_id,
                 untrusted_title: row.title.clone().unwrap_or_default(),
-                forge_issue: forge_url.is_some(),
-                forge_url,
                 ..AttentionDetails::default()
             },
         ));

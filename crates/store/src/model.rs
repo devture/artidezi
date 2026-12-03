@@ -611,6 +611,9 @@ pub struct AttentionDetails {
     pub source_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_pool: Option<String>,
+    /// The improvement row of an issue ArtiDezi opened, shown on the Improvements page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_id: Option<String>,
     /// Untrusted text: the source PR's forge title, or the first line of a manual task's instructions.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub untrusted_title: String,
@@ -714,7 +717,7 @@ impl AttentionItem {
     }
 
     /// Where the subject is shown: its forge page for observed subjects, otherwise the web UI
-    /// path of its task, its incoming change or the workers, under `base`. Built from trusted
+    /// path of its task, its incoming change, its improvement issue or the workers, under `base`. Built from trusted
     /// identifiers only.
     pub fn link(&self, base: &str) -> String {
         match &self.details.forge_url {
@@ -728,8 +731,8 @@ impl AttentionItem {
         self.details.forge_url.is_some()
     }
 
-    /// The web UI path that shows the subject: its task, its incoming change or the workers.
-    /// Built from trusted identifiers only.
+    /// The web UI path that shows the subject: its task, its incoming change, its improvement
+    /// issue or the workers. Built from trusted identifiers only.
     pub fn page_path(&self) -> String {
         let details = &self.details;
         if let Some(number) = details.task_number {
@@ -741,6 +744,14 @@ impl AttentionItem {
                 percent_encode(project),
                 percent_encode(&details.label),
                 percent_encode(source)
+            );
+        }
+        if let (Some(finding), Some(project)) = (&details.finding_id, &self.project) {
+            return format!(
+                "/improvements?project={}&filter=&q={}&page=1#finding-{}",
+                percent_encode(project),
+                percent_encode(&details.label),
+                percent_encode(finding)
             );
         }
         "/workers".to_owned()

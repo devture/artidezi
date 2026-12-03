@@ -352,13 +352,19 @@ impl Orchestrator {
             )
             .ok()
             .and_then(|policy| policy.improvement_fix);
+            // Named by the issue it fixes, as improvement rows and incoming changes are.
+            let row = match &fix {
+                Some(fix) => self.db.get_improvement_issue(&fix.finding_id)?,
+                None => None,
+            };
             let details = AttentionDetails {
-                label: format!("Task #{}", task.number),
+                label: match (&row, &fix) {
+                    (Some(row), Some(fix)) => format!("{} #{}", row.remote, fix.issue_number),
+                    _ => format!("Task #{}", task.number),
+                },
                 task_number: Some(task.number),
-                untrusted_title: fix.map_or_else(
-                    || first_line(&task.instructions),
-                    |fix| format!("Fix #{}: {}", fix.issue_number, fix.issue_title),
-                ),
+                untrusted_title: fix
+                    .map_or_else(|| first_line(&task.instructions), |fix| fix.issue_title),
                 ..AttentionDetails::default()
             };
             observe(

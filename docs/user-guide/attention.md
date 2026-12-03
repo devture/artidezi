@@ -31,11 +31,11 @@ Items are grouped by project, oldest first, under these tabs:
 | **System** | Instance problems, for administrators only: a worker pool with waiting work that no worker can take, because its workers are offline, quarantined, cooling down or never connected, or the online ones lack the harness, version or tags the work requires |
 | **Snoozed** | Items you snoozed, with when each snooze ends |
 
-Each row links to the task, or to the incoming change when no task exists yet. Rows from
-observation link to the issue or pull request on the forge, marked with ↗, in a new tab. A pill
-says what is needed, for example **Review needed**, **Merge needed** or **Resume or close**. The
-quoted text in italics is the PR title from the forge, or the first line of a manual task; it is
-untrusted and shown only as a reminder. The age counts from when the problem began, not from when
+Each row links to the task, or to the incoming change or [improvement issue](../architecture/improvements.md#visibility)
+when no task exists yet; both are named by their repository and number. Rows from observation link
+to the issue or pull request on the forge, marked with ↗, in a new tab. A pill says what is needed,
+for example **Review needed**, **Merge needed** or **Resume or close**. The quoted text in italics
+is the PR or issue title from the forge, or the first line of a manual task; it is untrusted and shown only as a reminder. The age counts from when the problem began, not from when
 it became visible.
 
 An item continues while its subject stays unresolved: retries, rebases and new tasks for the same

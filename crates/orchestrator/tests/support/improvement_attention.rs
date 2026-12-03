@@ -69,11 +69,14 @@ fn report_only_issues_are_decisions_and_new_fix_issues_notify_nobody() {
         item.details.untrusted_title,
         "Stop passing the legacy option"
     );
-    // It is read on the forge.
-    assert!(item.details.forge_issue);
-    assert!(
-        item.link("https://artidezi.example")
-            .ends_with(&format!("org/playbook/issues/{number}"))
+    // Like an incoming change, it links to its row in ArtiDezi, which links the issue.
+    assert!(!item.links_to_forge());
+    assert_eq!(
+        item.link("https://artidezi.example"),
+        format!(
+            "https://artidezi.example/improvements?project=roles&filter=&q=org%2Fplaybook%20%23{number}&page=1#finding-{}",
+            artidezi_store::model::percent_encode(&report_only.finding_id)
+        )
     );
 }
 
@@ -90,10 +93,12 @@ fn fix_prs_wait_for_review_and_a_declined_fix_needs_attention() {
             "Fix ready for review"
         )]
     );
+    // Named by its issue, linked to the fix task.
     assert_eq!(found[0].details.task_number, Some(fix.number));
+    assert_eq!(found[0].details.label, format!("org/role #{number}"));
     assert_eq!(
         found[0].details.untrusted_title,
-        format!("Fix #{number}: Drop the ignored legacy option")
+        "Drop the ignored legacy option"
     );
 
     // A person closes the fix PR: the review item resolves and the row needs a person.
