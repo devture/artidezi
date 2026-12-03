@@ -2363,3 +2363,71 @@ fn a_fix_revision_waits_for_its_context_repositorys_instance() {
         .unwrap_err();
     assert!(error.to_string().contains("simulated"), "{error}");
 }
+
+#[test]
+fn a_lost_fix_attempt_waits_for_its_instance() {
+    let mut w = World::new();
+    let assessment = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &assessment)[0].clone().unwrap();
+    let work = w
+        .orchestrator
+        .lease("personal", "lost-worker", SignedDuration::from_secs(120))
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.attempt.task_id, fix.id);
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, OTHER_INSTANCE);
+    let expired = Timestamp::now() + SignedDuration::from_secs(121);
+    let observed = |w: &World| {
+        (
+            w.orchestrator.db.get_task(&fix.id).unwrap().state,
+            w.orchestrator.db.list_attempts(&fix.id).unwrap().len(),
+            w.orchestrator.db.list_events(&fix.id).unwrap().len(),
+        )
+    };
+    let before = observed(&w);
+    for _ in 0..2 {
+        w.orchestrator
+            .state_access()
+            .recover_expired_at(expired)
+            .unwrap();
+        let after = observed(&w);
+        assert_eq!(
+            (after.0, after.1),
+            (before.0, before.1),
+            "a lost fix on another instance is neither retried nor escalated"
+        );
+    }
+    // Its recovery goes on once the forge points back.
+    repoint(&mut w, &original);
+    w.orchestrator
+        .state_access()
+        .recover_expired_at(expired)
+        .unwrap();
+    let after = observed(&w);
+    assert_ne!((after.0, after.1), (before.0, before.1));
+}
+
+#[test]
+fn a_restart_holds_an_undelivered_fix_for_its_instance() {
+    let mut w = World::new();
+    let (_, fix, _, _) = published_fix(&mut w);
+    // A crash after a result was accepted, before the task's state was saved.
+    w.orchestrator
+        .db
+        .set_task_state(&fix.id, TaskState::Working, "test")
+        .unwrap();
+    repoint(&mut w, OTHER_INSTANCE);
+    let mut forges: BTreeMap<String, Box<dyn ForgeAdapter>> = BTreeMap::new();
+    forges.insert("fake".into(), Box::new(w.forge()));
+    w.orchestrator =
+        Orchestrator::open(w.orchestrator.config.clone(), &w.root.join("data"), forges).unwrap();
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::WaitingToRetry
+    );
+    assert_eq!(events_of(&w, &fix, "fix.confirmation_awaited").len(), 1);
+    assert!(events_of(&w, &fix, "delivery.retry_scheduled").is_empty());
+    assert!(events_of(&w, &fix, "task.needs_human").is_empty());
+}

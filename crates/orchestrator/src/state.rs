@@ -46,6 +46,9 @@ impl StateAccess {
     pub fn recover_expired_at(&mut self, now: Timestamp) -> Result<Vec<String>> {
         let lost = self.db.expire_leases(now)?;
         for attempt in self.db.pending_lost_attempts()? {
+            if self.left_for_instance(&attempt)? {
+                continue;
+            }
             let max_retries = self
                 .config
                 .worker_pools
@@ -69,6 +72,9 @@ impl StateAccess {
             }
         }
         for attempt in self.db.pending_transient_failures()? {
+            if self.left_for_instance(&attempt)? {
+                continue;
+            }
             let max_retries = self
                 .config
                 .worker_pools
@@ -79,6 +85,14 @@ impl StateAccess {
                 .recover_transient_attempt(&attempt.id, &next, max_retries, now)?;
         }
         Ok(lost)
+    }
+
+    /// Whether the attempt's task is a fix whose forge is another instance: its recovery waits,
+    /// neither replacing the attempt, nor using a retry, nor handing the task to a person, until
+    /// the forge points at its instance again. The lease itself has ended either way.
+    fn left_for_instance(&self, attempt: &Attempt) -> Result<bool> {
+        let task = self.db.get_task(&attempt.task_id)?;
+        Ok(crate::instance_guard::task_instance_changed(&self.config, &task)?.is_some())
     }
 
     fn replacement_attempt(&self, attempt: &Attempt, now: Timestamp) -> Result<Attempt> {

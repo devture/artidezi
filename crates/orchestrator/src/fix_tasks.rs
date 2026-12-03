@@ -677,13 +677,9 @@ impl Orchestrator {
         if matches!(
             result.outcome,
             Outcome::Proposal | Outcome::ApproveUntouched
-        ) && self.fix_instance_changed(task)?.is_some()
+        ) && self.hold_fix_for_instance(task, attempt)?
         {
-            let row = self
-                .db
-                .fix_row_of(&task.id)?
-                .ok_or_else(|| invalid("the fix task's row is gone"))?;
-            return self.await_fix_confirmation(task, attempt, &row);
+            return Ok(());
         }
         match result.outcome {
             Outcome::Proposal => {
@@ -718,6 +714,22 @@ impl Orchestrator {
                 "agent reported failure",
             ),
         }
+    }
+
+    /// Lets a fix task's accepted result wait like for its issue's confirmation while the fix's
+    /// forge is another instance, and says whether it does; `false` for other tasks. Startup
+    /// recovery holds an interrupted delivery so too, instead of scheduling a retry or asking a
+    /// person: either would use up or end what the task may do once the forge points back.
+    pub(crate) fn hold_fix_for_instance(&mut self, task: &Task, attempt: &Attempt) -> Result<bool> {
+        if self.fix_instance_changed(task)?.is_none() {
+            return Ok(false);
+        }
+        let row = self
+            .db
+            .fix_row_of(&task.id)?
+            .ok_or_else(|| invalid("the fix task's row is gone"))?;
+        self.await_fix_confirmation(task, attempt, &row)?;
+        Ok(true)
     }
 
     /// Whether an effect on the fix's issue's behalf may go ahead, without a forge request: the

@@ -135,6 +135,18 @@ pub(crate) fn fix_instance_changed(
     ))
 }
 
+/// [`fix_instance_changed`] for any task: `None` for tasks other than fixes. Local recovery, which
+/// has no forge, asks it too before it moves a task on.
+pub(crate) fn task_instance_changed(
+    config: &artidezi_config::Config,
+    task: &Task,
+) -> Result<Option<String>> {
+    if crate::fix_tasks::fix_of(task)?.is_none() {
+        return Ok(None);
+    }
+    fix_instance_changed(config, task)
+}
+
 /// Why the forge of any repository of a fix task's policy, read-only context included, is no
 /// longer the instance the policy froze, if one is not: a revision would read its inputs there.
 pub(crate) fn fix_inputs_instance_changed(
@@ -159,10 +171,7 @@ impl Orchestrator {
 
     /// [`fix_instance_changed`] with the current configuration; `None` for other tasks.
     pub(crate) fn fix_instance_changed(&self, task: &Task) -> Result<Option<String>> {
-        if crate::fix_tasks::fix_of(task)?.is_none() {
-            return Ok(None);
-        }
-        fix_instance_changed(&self.config, task)
+        task_instance_changed(&self.config, task)
     }
 
     /// The forge of a repository of a fix task, only while it is the instance the task's policy

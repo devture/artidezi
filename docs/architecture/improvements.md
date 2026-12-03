@@ -348,7 +348,11 @@ While the forge is configured with another instance:
   is not superseded there either, also when it reports on a read-only repository of another forge.
 - Admission leaves the row out. An arriving fix result waits like for a confirmation of its issue
   (`fix.confirmation_awaited`), which the reporter gives only on the fix's instance, and
-  maintenance neither resumes nor escalates it there.
+  maintenance neither resumes nor escalates it there. So does a result whose delivery a restart
+  interrupted: startup neither schedules a delivery retry nor asks a person.
+- Local recovery leaves a fix's lost or transiently failed attempt as it is: its lease ends, but
+  no replacement is queued, no retry is used and the task is not handed to a person until the
+  forge points back. A held fix is not taken back from its person for a transient failure either.
 - Maintenance neither reconciles a fix PR nor observes the PR of an ended fix task, and does not
   retire the fix of an ended row or look up its lost publication: the row notes why. A queued
   cleanup of a fix's branch stays queued, untried, and moves five minutes back in the queue each

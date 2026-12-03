@@ -66,6 +66,10 @@ impl Orchestrator {
     }
 
     fn recover_held_task(&mut self, task: &Task) -> Result<()> {
+        // A fix whose forge is another instance stays with its person until it points back.
+        if self.fix_instance_changed(task)?.is_some() {
+            return Ok(());
+        }
         let Some(attempt) = self.db.latest_attempt(&task.id)? else {
             return Ok(());
         };
