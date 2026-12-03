@@ -1925,3 +1925,66 @@ fn a_revisions_findings_link_the_commits_it_assessed() {
     );
     assert!(issue.body.contains(&format!("/{advanced}/README.md")));
 }
+
+#[test]
+fn a_retired_report_only_row_waits_for_its_own_instance() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    // The read-only playbook reports to a forge of its own.
+    let mut config = w.orchestrator.config.clone();
+    config
+        .forges
+        .insert("reports".into(), config.forges["fake"].clone());
+    config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .repositories
+        .get_mut("playbook")
+        .unwrap()
+        .forge = "reports".into();
+    let mut forges: BTreeMap<String, Box<dyn ForgeAdapter>> = BTreeMap::new();
+    forges.insert("fake".into(), Box::new(w.forge()));
+    forges.insert("reports".into(), Box::new(w.forge()));
+    w.orchestrator = Orchestrator::open(config, &w.root.join("data"), forges).unwrap();
+    grant(&w);
+    let task = undelivered(&mut w, FINDINGS);
+    w.orchestrator.close_task(&task.id, "operator").unwrap();
+    let original = w.orchestrator.config.forges["reports"].api_base_url.clone();
+    let set_reports = |w: &mut World, url: &str| {
+        w.orchestrator
+            .config
+            .forges
+            .get_mut("reports")
+            .unwrap()
+            .api_base_url = url.into();
+    };
+    set_reports(&mut w, "https://other.example.org/api/v1");
+    let playbook = |w: &World| {
+        rows(w, &task)
+            .into_iter()
+            .find(|row| row.repository_id == "playbook")
+            .unwrap()
+    };
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(later(60))
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let row = playbook(&w);
+    assert_eq!(row.state, ImprovementIssueState::Pending, "{row:?}");
+    assert!(
+        row.observation
+            .as_deref()
+            .is_some_and(|note| note.contains("another forge instance")),
+        "{row:?}"
+    );
+    // Once the forge points back, the row settles like the others.
+    set_reports(&mut w, &original);
+    let errors = w
+        .orchestrator
+        .report_improvement_issues_at(later(120))
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(playbook(&w).state, ImprovementIssueState::Superseded);
+}

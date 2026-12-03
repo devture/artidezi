@@ -343,7 +343,9 @@ While the forge is configured with another instance:
   minutes later; reconciliation, issue reads for admission and confirmations skip the row on each
   pass. The delivery gate stays unsettled, noted on the assessment's waiting fix rows. The
   read-only checks of a retired assessment's unreceipted delivery wait likewise while the forge of
-  its source or of a repository it may publish to is another instance.
+  its source or of a repository it may publish to is another instance. A row is checked on its own
+  forge before every settlement, so a retired assessment's row, or one whose delivery check failed,
+  is not superseded there either, also when it reports on a read-only repository of another forge.
 - Admission leaves the row out. An arriving fix result waits like for a confirmation of its issue
   (`fix.confirmation_awaited`), which the reporter gives only on the fix's instance, and
   maintenance neither resumes nor escalates it there.

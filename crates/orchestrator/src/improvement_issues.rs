@@ -518,6 +518,11 @@ impl Pass<'_> {
                         for row in
                             db.reportable_improvement_issues_of(&attempt_id, now, u32::MAX)?
                         {
+                            // A row of another instance waits for it, also here.
+                            if let Guarded::Other(reason) = self.row_forge(&row)? {
+                                self.leave_for_instance(&row, &reason, true, now)?;
+                                continue;
+                            }
                             let change = self.delivery_check_failed(&task, &row, &error, now);
                             db.change_improvement_issue(
                                 &row.finding_id,
@@ -694,6 +699,16 @@ impl Pass<'_> {
         row: &ImprovementIssue,
         now: Timestamp,
     ) -> Result<()> {
+        if matches!(verdict, Verdict::Undelivered) {
+            return Ok(());
+        }
+        // On another instance the issue would be opened or commented on where the assessment's
+        // findings do not apply, and the row is not this instance's to settle either: it waits for
+        // its instance, whatever the verdict.
+        let forge = match self.row_forge(row)? {
+            Guarded::Same(forge) => forge,
+            Guarded::Other(reason) => return self.leave_for_instance(row, &reason, true, now),
+        };
         let change = match verdict {
             Verdict::Undelivered => return Ok(()),
             Verdict::Retired => settle(
@@ -701,19 +716,14 @@ impl Pass<'_> {
                 "improvement.superseded",
                 serde_json::json!({"task_state": task.state.as_str()}),
             ),
-            // On another instance the issue would be opened or commented on where the
-            // assessment's findings do not apply: the row waits for its instance.
-            Verdict::Delivered => match self.row_forge(row)? {
-                Guarded::Same(forge) => match self.deliver_improvement(&forge, task, row) {
-                    Ok(change) => change,
-                    // ArtiDezi's own storage failed, not the write: try again on the next pass.
-                    Err(error @ OrchestratorError::Store(_)) => return Err(error),
-                    // The pass's deadline cut it short, which tells nothing about the forge: the row
-                    // stays as it was, and a write that went through is found by its marker.
-                    Err(error) if self.stopped() => return Err(error),
-                    Err(error) => self.improvement_write_failed(task, row, &error, now),
-                },
-                Guarded::Other(reason) => return self.leave_for_instance(row, &reason, true, now),
+            Verdict::Delivered => match self.deliver_improvement(&forge, task, row) {
+                Ok(change) => change,
+                // ArtiDezi's own storage failed, not the write: try again on the next pass.
+                Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                // The pass's deadline cut it short, which tells nothing about the forge: the row
+                // stays as it was, and a write that went through is found by its marker.
+                Err(error) if self.stopped() => return Err(error),
+                Err(error) => self.improvement_write_failed(task, row, &error, now),
             },
         };
         self.state.db.change_improvement_issue(
