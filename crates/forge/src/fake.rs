@@ -48,6 +48,7 @@ struct State {
     review_reads: u64,
     fail_next_observation: BTreeSet<String>,
     fail_next_reviews: BTreeSet<String>,
+    lose_next_review_response: BTreeSet<String>,
     /// Target branches of pull requests only put where observation lists them; `main` otherwise.
     observed_targets: BTreeMap<(String, u64), String>,
     /// Threads whose comments, reviews and target cannot be read.
@@ -308,6 +309,25 @@ impl FakeForge {
             return Err(ForgeError::Temporary("fake observation outage".into()));
         }
         Ok(state)
+    }
+
+    /// Applies the next comment review on `remote` but loses its response.
+    pub fn lose_next_review_response(&self, remote: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .lose_next_review_response
+            .insert(remote.to_owned());
+    }
+
+    /// Closes a merge request without merging it, as a person can.
+    pub fn close_as_person(&self, remote: &str, number: u64) {
+        let mut state = self.state.lock().unwrap();
+        let stored = state
+            .merge_requests
+            .get_mut(&(remote.to_owned(), number))
+            .expect("merge request");
+        stored.info.state = MergeRequestState::Closed;
     }
 
     /// Grants issue writes in these repositories, as configuration does for real adapters.
@@ -783,6 +803,11 @@ impl ForgeAdapter for FakeForge {
             author_bot: true,
         };
         reviews.push(review.clone());
+        if state.lose_next_review_response.remove(remote) {
+            return Err(ForgeError::Temporary(
+                "simulated lost review response".into(),
+            ));
+        }
         Ok(review)
     }
 

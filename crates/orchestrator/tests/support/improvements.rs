@@ -1182,3 +1182,83 @@ fn a_finding_cannot_forge_another_findings_marker() {
         1
     );
 }
+
+#[test]
+fn a_verdict_delivered_just_before_a_crash_still_reports_its_findings() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = assess(&mut w);
+    let number = serde_json::from_str::<serde_json::Value>(&task.policy_snapshot).unwrap()
+        ["source_pull_request"]["number"]
+        .as_u64()
+        .unwrap();
+    // The review is posted, but the controller never learns it: as if it crashed after the POST.
+    w.forge.lose_next_review_response("org/role");
+    let script = agent(&w, "approve_untouched", Some(FINDINGS));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    assert!(events_of(&w, &task, "assessment.published").is_empty());
+    assert_eq!(events_of(&w, &task, "assessment.comment_planned").len(), 1);
+    // Then the source closes, and the delivery retry retires the task without a receipt.
+    w.forge.close_as_person("org/role", number);
+    w.orchestrator.tick_at(later(60)).unwrap();
+    assert!(
+        w.orchestrator
+            .db
+            .get_task(&task.id)
+            .unwrap()
+            .state
+            .is_terminal()
+    );
+    assert!(events_of(&w, &task, "assessment.published").is_empty());
+    // The forge shows the planned review, so the findings are reported, not superseded.
+    let observed = events_of(&w, &task, "improvement.delivery_observed");
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].payload["kind"], "review");
+    assert_eq!(
+        states(&w, &task),
+        vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
+    );
+    assert!(events_of(&w, &task, "improvement.superseded").is_empty());
+}
+
+#[test]
+fn an_unreadable_forge_leaves_a_retired_tasks_findings_pending() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    grant(&w);
+    let task = assess(&mut w);
+    let number = serde_json::from_str::<serde_json::Value>(&task.policy_snapshot).unwrap()
+        ["source_pull_request"]["number"]
+        .as_u64()
+        .unwrap();
+    w.forge.lose_next_review_response("org/role");
+    let script = agent(&w, "approve_untouched", Some(FINDINGS));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    w.orchestrator.close_task(&task.id, "operator").unwrap();
+    w.forge.close_as_person("org/role", number);
+    // The review listing fails, so nothing tells whether the verdict was delivered.
+    w.forge.fail_next_reviews("org/role");
+    let report = w.orchestrator.tick().unwrap();
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("improvement delivery")),
+        "{:?}",
+        report.errors
+    );
+    assert_eq!(
+        states(&w, &task),
+        vec![
+            ImprovementIssueState::Pending,
+            ImprovementIssueState::Pending
+        ]
+    );
+    // The next read finds the review.
+    w.orchestrator.tick().unwrap();
+    assert_eq!(
+        states(&w, &task),
+        vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
+    );
+}

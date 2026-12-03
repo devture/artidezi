@@ -1184,6 +1184,115 @@ impl Orchestrator {
             && (info.draft == policy.draft_merge_requests || (ready_allowed && !info.draft))
     }
 
+    /// Read-only: what the forge shows of a verdict that `attempt_id` planned to deliver but has
+    /// no receipt for, such as a review posted just before a crash. A review counts only with the
+    /// plan's exact body at the assessed head, a merge only of the assessed head, and adaptations
+    /// only when every planned one exists as planned, in any state. `None` when nothing was
+    /// planned or the forge shows no such delivery; a failed read is an error.
+    pub(crate) fn observe_unreceipted_delivery(
+        &self,
+        task: &Task,
+        attempt_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let policy: ResolvedProjectPolicy =
+            serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(&e.to_string()))?;
+        let Some(source) = policy.source_pull_request.as_ref() else {
+            return Ok(None);
+        };
+        let repo = &policy.repositories[&source.repository_id];
+        let events: Vec<Event> = self
+            .db
+            .list_events(&task.id)?
+            .into_iter()
+            .filter(|event| event.attempt_id.as_deref() == Some(attempt_id))
+            .collect();
+        let head = serde_json::json!(source.input.commit);
+        let planned_review = events.iter().find_map(|event| {
+            if event.payload["head"] != head {
+                return None;
+            }
+            match event.kind.as_str() {
+                "assessment.comment_planned" => {
+                    event.payload["body_sha256"].as_str().map(str::to_owned)
+                }
+                "assessment.approval_planned" => event.payload["body"].as_str().map(digest),
+                _ => None,
+            }
+        });
+        if let Some(planned) = planned_review {
+            let marker = format!("<!-- artidezi:assessment:{} -->", task.id);
+            if let Some(review) = self
+                .forge(&repo.forge)?
+                .list_reviews(&repo.remote, source.number)?
+                .into_iter()
+                .find(|review| {
+                    Some(&review.author_login) == source.publisher_login.as_ref()
+                        && review.head_commit == source.input.commit
+                        && review.body.contains(&marker)
+                        && digest(&review.body) == planned
+                })
+            {
+                return Ok(Some(
+                    serde_json::json!({"kind": "review", "review_id": review.id}),
+                ));
+            }
+        }
+        if events
+            .iter()
+            .any(|event| event.kind == "source.merge_planned" && event.payload["head"] == head)
+        {
+            let current = self
+                .forge(&repo.forge)?
+                .get_merge_request(&repo.remote, source.number)?;
+            if current.state == RemoteState::Merged && current.head_commit == source.input.commit {
+                return Ok(Some(
+                    serde_json::json!({"kind": "merge", "number": source.number}),
+                ));
+            }
+        }
+        let plans = events
+            .iter()
+            .filter(|event| event.kind == "publication.planned")
+            .map(|event| serde_json::from_value::<ProposalPlan>(event.payload.clone()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| invalid(&e.to_string()))?;
+        if plans.is_empty() {
+            return Ok(None);
+        }
+        let receipted: BTreeSet<&str> = events
+            .iter()
+            .filter(|event| event.kind == "merge_request.published")
+            .filter_map(|event| event.payload["repository"].as_str())
+            .collect();
+        let mut found = Vec::new();
+        for plan in &plans {
+            if receipted.contains(plan.repository.as_str()) {
+                continue;
+            }
+            let repo = policy
+                .repositories
+                .get(&plan.repository)
+                .ok_or_else(|| invalid("planned repository is absent from frozen policy"))?;
+            // A proposal closed or merged since was still delivered.
+            let matching = self
+                .forge(&repo.forge)?
+                .proposals_for_branch(&repo.remote, &plan.branch)?
+                .into_iter()
+                .find(|info| {
+                    let mut open = info.clone();
+                    open.state = RemoteState::Open;
+                    self.proposal_matches_plan(&policy, repo, plan, &open, true)
+                });
+            let Some(info) = matching else {
+                return Ok(None);
+            };
+            found.push(serde_json::json!({"repository": plan.repository, "number": info.number}));
+        }
+        Ok(Some(
+            serde_json::json!({"kind": "proposals", "proposals": found}),
+        ))
+    }
+
     /// Record receipts for proposals whose creation response was lost, when the forge shows exactly
     /// the planned proposal. Anything else stays unresolved.
     pub(crate) fn recover_source_proposal_receipts(

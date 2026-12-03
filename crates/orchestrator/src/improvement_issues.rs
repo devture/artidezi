@@ -35,7 +35,10 @@ const DELIVERY_EVENTS: &[&str] = &[
     "assessment.published",
     "source.merge_accepted",
     "source.merge_observed",
+    DELIVERY_OBSERVED,
 ];
+/// A delivery the forge shows although no receipt was recorded, for a task that retired since.
+const DELIVERY_OBSERVED: &str = "improvement.delivery_observed";
 const ISSUE_PLANNED: &str = "improvement.issue_planned";
 const COMMENT_PLANNED: &str = "improvement.comment_planned";
 
@@ -193,19 +196,50 @@ impl Orchestrator {
             }
             let attempt = self.db.get_attempt(&attempt_id)?;
             let task = self.db.get_task(&attempt.task_id)?;
-            let verdict = self.assessment_verdict(&task, &attempt_id)?;
+            let mut verdict = self.assessment_verdict(&task, &attempt_id)?;
             if matches!(verdict, Verdict::Undelivered) {
                 continue;
             }
+            if matches!(verdict, Verdict::Retired) {
+                // A delivery may have reached the forge just before a crash lost its receipt.
+                // Its read-only checks take a row's place.
+                remaining -= 1;
+                match self.observe_unreceipted_delivery(&task, &attempt_id) {
+                    Ok(Some(observed)) => {
+                        self.db.record_event(
+                            Some(&task.id),
+                            Some(&attempt_id),
+                            "orchestrator",
+                            DELIVERY_OBSERVED,
+                            observed,
+                        )?;
+                        verdict = Verdict::Delivered;
+                    }
+                    Ok(None) => {}
+                    Err(error @ OrchestratorError::Store(_)) => return Err(error),
+                    // The rows stay pending until a read tells.
+                    Err(error) => {
+                        errors.push(format!("improvement delivery of {attempt_id}: {error}"));
+                        continue;
+                    }
+                }
+            }
+            // Superseding rows writes nothing, so it takes none of the pass's rows.
+            let limit = match verdict {
+                Verdict::Retired => u32::MAX,
+                _ => remaining,
+            };
             for row in self
                 .db
-                .reportable_improvement_issues_of(&attempt_id, now, remaining)?
+                .reportable_improvement_issues_of(&attempt_id, now, limit)?
             {
                 // The rest waits for the next pass, oldest first.
                 if spent() {
                     break 'attempts;
                 }
-                remaining -= 1;
+                if matches!(verdict, Verdict::Delivered) {
+                    remaining -= 1;
+                }
                 if let Err(error) = self.report_improvement_issue(&task, &verdict, &row, now) {
                     errors.push(format!("improvement {}: {error}", row.finding_id));
                 }

@@ -198,7 +198,14 @@ A pending row becomes due once its assessment delivered its verdict: `assessment
 every adaptation proposal that attempt planned. It needs neither an open source nor an unchanged head after that point: the debt was
 found in what the assessment saw. A task retired before any delivery (superseded, closed, or held
 until a person closes it) drops its pending rows as `superseded`; the next assessment reports them
-again, and the snapshot deduplicates. Dry-run tasks record their rows as `would_open` and are never
+again, and the snapshot deduplicates. A retired task may still have delivered without a receipt,
+for example when a review was posted just before a crash and the source closed before the delivery
+retry. So when its attempt planned a delivery, the step first checks the forge with read-only
+requests, as delivery recovery does: a review by the publisher at the assessed head with the planned
+body and the task's marker, a merge of the assessed head, or every planned adaptation found by its
+branch as planned, in any state. What it finds is recorded as `improvement.delivery_observed`,
+which counts as delivery; a failed read leaves the rows pending for the next pass. These reads are
+pull request reads, so unlike the issue requests they share the forge's backoff. Dry-run tasks record their rows as `would_open` and are never
 due.
 
 Each pass goes through the attempts with pending rows by their oldest row and decides once per
