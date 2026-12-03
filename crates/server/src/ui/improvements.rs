@@ -232,11 +232,9 @@ pub(in super::super) fn fix_line(view: &RowView) -> String {
             parts.push(task);
             parts
         }
+        // The badge says where the fix stands.
         (Badge::FixReady | Badge::FixInProgress, _) => {
             let mut parts: Vec<String> = pr.map(pr_link).into_iter().collect();
-            if pr.is_none() {
-                parts.push("Fix in progress".into());
-            }
             parts.push(task);
             parts
         }
