@@ -678,6 +678,14 @@ impl Db {
         self.connection().begin_branch_cleanup(mr, now)
     }
 
+    pub fn postpone_branch_cleanup(
+        &self,
+        mr: &PublishedMergeRequest,
+        until: Timestamp,
+    ) -> Result<()> {
+        self.connection().postpone_branch_cleanup(mr, until)
+    }
+
     pub fn finish_branch_cleanup(&self, mr: &PublishedMergeRequest) -> Result<()> {
         self.connection().finish_branch_cleanup(mr)
     }

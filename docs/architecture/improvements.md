@@ -349,7 +349,8 @@ While the forge is configured with another instance:
   maintenance neither resumes nor escalates it there.
 - Maintenance neither reconciles a fix PR nor observes the PR of an ended fix task, and does not
   retire the fix of an ended row or look up its lost publication: the row notes why. A queued
-  cleanup of a fix's branch stays queued, untried.
+  cleanup of a fix's branch stays queued, untried, and moves five minutes back in the queue each
+  time, so that waiting cleanups never take up the batch of other ones.
 - **Try again**, **Retry publication** (also with a workflow-file authorization) and revision
   requests of a fix are refused, before anything changes.
 - Attention does not count a person's reply on the row's issue number as one on an improvement

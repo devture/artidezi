@@ -2220,21 +2220,17 @@ fn a_fix_branch_cleanup_retry_waits_for_its_instance() {
         1
     );
     std::fs::remove_file(&lock).unwrap();
-    // On another instance the retry is not tried, and stays queued.
+    // On another instance the retry is not tried, and stays queued behind other cleanups: it
+    // never takes up a pass's batch while it waits.
     let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
     repoint(&mut w, OTHER_INSTANCE);
     w.orchestrator.tick_at(later(3)).unwrap();
     assert_eq!(cleanup_events(&w), before);
-    assert_eq!(
-        w.orchestrator
-            .db
-            .due_branch_cleanups(later(3), 16)
-            .unwrap()
-            .len(),
-        1
-    );
+    let due = |w: &World, at| w.orchestrator.db.due_branch_cleanups(at, 16).unwrap().len();
+    assert_eq!(due(&w, later(3)), 0);
+    assert_eq!(due(&w, later(9)), 1);
     repoint(&mut w, &original);
-    w.orchestrator.tick_at(later(6)).unwrap();
+    w.orchestrator.tick_at(later(9)).unwrap();
     assert_eq!(events_of(&w, &fix, "merge_request.branch_deleted").len(), 1);
 }
 

@@ -14,6 +14,9 @@ use serde_json::json;
 
 use crate::{Orchestrator, OrchestratorError, Result};
 
+/// How long a fix branch's queued cleanup waits before it checks its forge instance again.
+const INSTANCE_WAIT: SignedDuration = SignedDuration::from_mins(5);
+
 impl Orchestrator {
     pub(crate) fn cleanup_proposal_branch(
         &self,
@@ -24,11 +27,15 @@ impl Orchestrator {
         now: Timestamp,
     ) {
         // A fix's branch is on the instance its policy froze: its cleanup stays queued, untried,
-        // while the forge is another one.
+        // while the forge is another one. It moves behind the queue's other cleanups, so that
+        // many of them waiting never take up every pass.
         match self.fix_instance_changed(task) {
             Ok(None) => {}
             Ok(Some(reason)) => {
                 tracing::info!(task = %task.id, %reason, "fix branch cleanup waits for its instance");
+                if let Err(error) = self.db.postpone_branch_cleanup(mr, now + INSTANCE_WAIT) {
+                    tracing::warn!(task = %task.id, %error, "could not postpone branch cleanup");
+                }
                 return;
             }
             Err(error) => {

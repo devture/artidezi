@@ -1355,6 +1355,21 @@ impl ConnectionDb {
             .transpose()
     }
 
+    /// Moves a queued cleanup that is due behind later ones until `until`, without using a try.
+    pub fn postpone_branch_cleanup(
+        &self,
+        mr: &PublishedMergeRequest,
+        until: Timestamp,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE proposal_branch_cleanups SET next_attempt_at = ?4
+             WHERE task_id = ?1 AND repository_id = ?2 AND number = ?3
+               AND next_attempt_at IS NOT NULL AND next_attempt_at < ?4",
+            params![mr.task_id, mr.repository_id, mr.number as i64, ts(until)],
+        )?;
+        Ok(())
+    }
+
     pub fn finish_branch_cleanup(&self, mr: &PublishedMergeRequest) -> Result<()> {
         self.conn.execute(
             "UPDATE proposal_branch_cleanups SET next_attempt_at = NULL
