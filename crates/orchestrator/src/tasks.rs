@@ -109,7 +109,7 @@ impl Orchestrator {
         }
         task.repositories = self.resolve_bases(&policy)?;
         let number = self.db.list_attempts(task_id)?.len() as u32 + 1;
-        let attempt = self.queue_attempt(&task, &policy, number, Some((feedback, actor)))?;
+        let attempt = self.queue_attempt(&task, &policy, number, Some((feedback, actor)), None)?;
         self.db.set_task_state(task_id, TaskState::Working, actor)?;
         let mut tracked = self.db.get_pull_request_source(&source.tracking_id)?;
         if !tracked.paused {
@@ -162,7 +162,7 @@ impl Orchestrator {
         };
         task.repositories = self.resolve_bases(&policy)?;
         self.db.insert_task(&task)?;
-        self.queue_attempt(&task, &policy, 1, None)?;
+        self.queue_attempt(&task, &policy, 1, None, None)?;
         Ok(self.db.get_task(&task.id)?)
     }
 
@@ -174,8 +174,25 @@ impl Orchestrator {
         feedback: &str,
         actor: &str,
     ) -> Result<Attempt> {
+        self.request_revision_recording(task_id, feedback, actor, None)
+    }
+
+    /// [`Self::request_revision`], recording `event` on the task in the transaction that queues
+    /// the revision's attempt: a revision that fails before it is queued leaves no event.
+    pub(crate) fn request_revision_recording(
+        &mut self,
+        task_id: &str,
+        feedback: &str,
+        actor: &str,
+        event: Option<(&str, serde_json::Value)>,
+    ) -> Result<Attempt> {
         let mut task = self.db.get_task(task_id)?;
         if task.kind == TaskKind::PullRequest {
+            if event.is_some() {
+                return Err(OrchestratorError::Invalid(
+                    "incoming-change revisions record no event of their own".into(),
+                ));
+            }
             return self.revise_pull_request(&task, feedback, actor);
         }
         if task.state.is_terminal() {
@@ -202,7 +219,7 @@ impl Orchestrator {
         }
         task.repositories = self.resolve_bases(&policy)?;
         let number = self.db.list_attempts(task_id)?.len() as u32 + 1;
-        let attempt = self.queue_attempt(&task, &policy, number, Some((feedback, actor)))?;
+        let attempt = self.queue_attempt(&task, &policy, number, Some((feedback, actor)), event)?;
         if task.state != TaskState::Working {
             self.db.set_task_state(task_id, TaskState::Working, actor)?;
         }
@@ -273,9 +290,10 @@ impl Orchestrator {
         policy: &ResolvedProjectPolicy,
         number: u32,
         revision: Option<(&str, &str)>,
+        event: Option<(&str, serde_json::Value)>,
     ) -> Result<Attempt> {
         let (attempt, not_offered) = self.build_attempt(task, policy, number, revision)?;
-        self.db.insert_attempt(&attempt)?;
+        self.db.insert_attempt_recording(&attempt, event)?;
         self.record_improvements_not_offered(task, &attempt, not_offered)?;
         Ok(attempt)
     }

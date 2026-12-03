@@ -434,6 +434,14 @@ impl Db {
         self.connection().insert_attempt(attempt)
     }
 
+    pub fn insert_attempt_recording(
+        &mut self,
+        attempt: &Attempt,
+        event: Option<(&str, serde_json::Value)>,
+    ) -> Result<()> {
+        self.connection().insert_attempt_recording(attempt, event)
+    }
+
     pub fn wait_for_source_ci(&mut self, task_id: &str, next_check_at: Timestamp) -> Result<()> {
         self.connection().wait_for_source_ci(task_id, next_check_at)
     }

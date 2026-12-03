@@ -1052,3 +1052,42 @@ fn fix_branch_cleanup_needs_the_current_fix_authority() {
     );
     assert!(events_of(&w, &fix, "merge_request.branch_deleted").is_empty());
 }
+
+#[test]
+fn a_conflict_revision_that_fails_before_it_is_queued_uses_no_revision() {
+    let mut w = World::new();
+    let (_, fix, _, _) = published_fix(&mut w);
+    move_main_conflicting(&w, "rewritten\n");
+    let effects = |w: &mut World, allowed: bool| {
+        w.orchestrator
+            .config
+            .projects
+            .get_mut("roles")
+            .unwrap()
+            .effects
+            .publish_adaptation_merge_requests = allowed;
+    };
+    // The revision is refused for as long as the fix may not publish; each check tries again.
+    effects(&mut w, false);
+    for _ in 0..3 {
+        assert_eq!(
+            w.orchestrator.reconcile_task(&fix.id).unwrap(),
+            TaskState::AwaitingReview
+        );
+    }
+    assert!(events_of(&w, &fix, "fix.conflict_revision").is_empty());
+    assert_eq!(w.orchestrator.db.list_attempts(&fix.id).unwrap().len(), 1);
+    effects(&mut w, true);
+    assert_eq!(
+        w.orchestrator.reconcile_task(&fix.id).unwrap(),
+        TaskState::Working
+    );
+    let attempts = w.orchestrator.db.list_attempts(&fix.id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    let revisions = events_of(&w, &fix, "fix.conflict_revision");
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(
+        revisions[0].attempt_id.as_deref(),
+        Some(attempts[1].id.as_str())
+    );
+}

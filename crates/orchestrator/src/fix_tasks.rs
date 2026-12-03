@@ -1244,13 +1244,6 @@ impl Orchestrator {
             self.fix_conflict_checks.insert(key, checked);
             return Ok(None);
         }
-        self.db.record_event(
-            Some(&task.id),
-            None,
-            "orchestrator",
-            "fix.conflict_revision",
-            serde_json::json!({"repository": mr.repository_id, "number": mr.number, "head": mr.head_commit, "target": target, "paths": paths}),
-        )?;
         let mut feedback = format!(
             "The fix PR #{} no longer merges cleanly into `{}`, which is now at `{}`. Redo the fix on \
              the current base. Conflicting paths:\n",
@@ -1261,7 +1254,18 @@ impl Orchestrator {
         for path in &paths {
             let _ = writeln!(feedback, "- {path}");
         }
-        self.request_revision(&task.id, &feedback, "orchestrator")?;
+        // Only a queued revision counts against the budget: the event is committed with the
+        // revision's attempt, so a revision that fails before (such as on a refused base or a
+        // withdrawn permission) is tried again on the next check without using a revision.
+        self.request_revision_recording(
+            &task.id,
+            &feedback,
+            "orchestrator",
+            Some((
+                "fix.conflict_revision",
+                serde_json::json!({"repository": mr.repository_id, "number": mr.number, "head": mr.head_commit, "target": target, "paths": paths}),
+            )),
+        )?;
         self.fix_conflict_checks.remove(&key);
         Ok(Some(TaskState::Working))
     }

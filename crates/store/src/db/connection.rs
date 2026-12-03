@@ -795,8 +795,29 @@ impl ConnectionDb {
     }
 
     pub fn insert_attempt(&mut self, attempt: &Attempt) -> Result<()> {
+        self.insert_attempt_recording(attempt, None)
+    }
+
+    /// Inserts an attempt and, in the same transaction, the event `(kind, payload)` that its
+    /// creation stands for, such as the revision that queued it: the event is recorded exactly
+    /// when the attempt exists.
+    pub fn insert_attempt_recording(
+        &mut self,
+        attempt: &Attempt,
+        event: Option<(&str, serde_json::Value)>,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         Self::insert_attempt_in(&tx, attempt)?;
+        if let Some((kind, payload)) = event {
+            Self::insert_event(
+                &tx,
+                Some(&attempt.task_id),
+                Some(&attempt.id),
+                "orchestrator",
+                kind,
+                payload,
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

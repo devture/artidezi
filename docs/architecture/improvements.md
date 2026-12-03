@@ -413,7 +413,9 @@ the branch, the PR waits for a person (**Fix needs attention**).
 The check runs only when the target moved past the fix's recorded base, and once per pair of
 target and PR head (remembered in memory, so a restart repeats it once). A revision records
 `fix.conflict_revision` with the conflicting paths and is queued like a person's revision request,
-with feedback naming the new target and paths. A PR that waits for a person records
+with feedback naming the new target and paths. The event is committed with the revision's attempt,
+so only queued revisions count: one that fails before (for example while current configuration no
+longer permits the fix) uses none and is tried again on the next check. A PR that waits for a person records
 `fix.needs_attention` once per head and target; its task stays `awaiting_review`, so a merge or
 close of the PR is still observed. A failed check is logged and repeated on the next tick.
 
