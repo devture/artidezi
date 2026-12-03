@@ -44,7 +44,10 @@ attempt text. For opted-in incoming-change handlers it also renders the frozen, 
 snapshot and selected, bounded failed-job excerpts as untrusted forge data. Since version 17, a job
 that offers improvements adds the level's fixed section, the project's trusted improvement
 instructions, the rules and format of `improvements.json`, and the frozen issue snapshot as
-untrusted forge data. Project instructions are
+untrusted forge data. Version 18 adds the section of [fix tasks](improvements.md#fix-tasks): one
+focused change, anchors located again on the current base, and `approve_untouched` meaning that the
+issue no longer applies; the finding and the issue's current text come as untrusted task data.
+Project instructions are
 frozen in the resolved policy and cannot
 expand structured repository access or effect permissions.
 Changing a prompt does not silently revise

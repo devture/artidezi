@@ -31,6 +31,13 @@ fn policy_of(task: &Task) -> Result<ResolvedProjectPolicy> {
         .map_err(|e| OrchestratorError::Invalid(e.to_string()))
 }
 
+/// Whether a task may publish to GitHub through this path: manual tasks of projects that allow
+/// it, and fix tasks, whose repositories the GitHub adapter grants publication only for projects
+/// with a publishing assessment.
+fn allows_github(policy: &ResolvedProjectPolicy) -> bool {
+    policy.effects.allow_manual_github_publication || policy.improvement_fix.is_some()
+}
+
 fn source_branch(task_id: &str) -> String {
     format!("artidezi/{task_id}")
 }
@@ -108,7 +115,7 @@ impl Orchestrator {
     /// Re-attempt a publication from a validated manual result without invoking another worker.
     pub(crate) fn retry_manual_publication(&mut self, task_id: &str, actor: &str) -> Result<Task> {
         let mut task = self.db.get_task(task_id)?;
-        if task.kind != TaskKind::Manual
+        if !matches!(task.kind, TaskKind::Manual | TaskKind::Improvement)
             || !matches!(
                 task.state,
                 TaskState::NeedsHuman | TaskState::WaitingToRetry
@@ -203,10 +210,7 @@ impl Orchestrator {
             .values()
             .filter(|r| r.access == RepositoryAccess::ReadWrite)
         {
-            self.require_repository_write_with_github(
-                repository,
-                policy.effects.allow_manual_github_publication,
-            )?;
+            self.require_repository_write_with_github(repository, allows_github(policy))?;
         }
         Ok(())
     }
@@ -219,6 +223,9 @@ impl Orchestrator {
         record: &AttemptRecord,
         result: &AgentResult,
     ) -> Result<()> {
+        if task.kind == TaskKind::Improvement {
+            return self.apply_fix_outcome(task, attempt, job, record, result);
+        }
         if task.kind == TaskKind::PullRequest {
             return if task.delivery_mode == DeliveryMode::Shadow {
                 self.record_shadow_result(task, attempt, result)
@@ -377,7 +384,7 @@ impl Orchestrator {
         Ok(())
     }
 
-    fn publish_proposal(
+    pub(crate) fn publish_proposal(
         &mut self,
         task: &Task,
         attempt: &Attempt,
@@ -599,10 +606,7 @@ impl Orchestrator {
         protected: bool,
     ) -> Result<bool> {
         let resolved = policy.repositories[collection.id.as_str()].clone();
-        self.require_repository_write_with_github(
-            &resolved,
-            policy.effects.allow_manual_github_publication,
-        )?;
+        self.require_repository_write_with_github(&resolved, allows_github(policy))?;
         let branch = source_branch(&task.id);
         let existing = self
             .db
@@ -636,14 +640,22 @@ impl Orchestrator {
                 )));
             }
         }
-        let title = collection
-            .series
-            .as_ref()
-            .and_then(|s| s.commits.first())
-            .and_then(|c| c.message.lines().next())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("ArtiDezi: {}", task.id));
-        let body = render_body(task, attempt, result, collection);
+        let (title, body) = match &policy.improvement_fix {
+            Some(fix) => (
+                crate::fix_tasks::fix_title(fix),
+                crate::fix_tasks::fix_body(fix, task, attempt, result, &resolved),
+            ),
+            None => (
+                collection
+                    .series
+                    .as_ref()
+                    .and_then(|s| s.commits.first())
+                    .and_then(|c| c.message.lines().next())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("ArtiDezi: {}", task.id)),
+                render_body(task, attempt, result, collection),
+            ),
+        };
         // Forges may normalize line ends, and Forgejo marks drafts in the title.
         let unchanged = |info: &MergeRequestInfo| {
             let live = info
@@ -692,7 +704,7 @@ impl Orchestrator {
                 &resolved,
                 &format!("+{publish_ref}:refs/heads/{branch}"),
                 expected_head,
-                policy.effects.allow_manual_github_publication,
+                allows_github(policy),
                 protected,
             )?;
         }
@@ -879,7 +891,8 @@ impl Orchestrator {
         let policy = policy_of(&task)?;
         if task.kind == TaskKind::PullRequest && task.delivery_mode == DeliveryMode::MergeRequest {
             return self.reconcile_source_task(&task, &policy);
-        } else {
+        } else if task.kind != TaskKind::Improvement {
+            // Fix tasks only observe their PR: they neither merge nor tag.
             self.require_policy_writes(&policy)?;
         }
         if task.delivery_mode == DeliveryMode::Shadow {

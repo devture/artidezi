@@ -85,12 +85,12 @@ fn settle(
 }
 
 /// Everything rendering needs to know about the assessment that found a finding.
-struct Found<'a> {
-    source: &'a PullRequestSource,
+pub(crate) struct Found<'a> {
+    pub(crate) source: &'a PullRequestSource,
     /// The remote of the source's repository.
     source_remote: &'a str,
     /// The commit the finding's repository was assessed at.
-    commit: String,
+    pub(crate) commit: String,
 }
 
 impl Found<'_> {
@@ -189,6 +189,25 @@ fn covered_comment(evidence: &str, found: &Found<'_>, finding_id: &str) -> Strin
 
 fn invalid(message: impl Into<String>) -> OrchestratorError {
     OrchestratorError::Invalid(message.into())
+}
+
+/// A row's finding, from its accepted findings document.
+pub(crate) fn stored_finding(
+    db: &artidezi_store::Db,
+    artifacts: &artidezi_store::ArtifactStore,
+    row: &ImprovementIssue,
+) -> Result<Finding> {
+    let artifact = db
+        .improvement_findings(&row.attempt_id)?
+        .and_then(|findings| findings.document)
+        .ok_or_else(|| invalid("the findings document is gone"))?;
+    let document: ImprovementsDocument =
+        decode_improvements(&artifacts.get(&artifact)?).map_err(|problem| invalid(problem.0))?;
+    document
+        .improvements
+        .into_iter()
+        .nth(row.entry_index as usize)
+        .ok_or_else(|| invalid("the finding is missing from its document"))
 }
 
 /// Reports improvement findings outside the serialized controller operation; see the module
@@ -547,20 +566,7 @@ impl Pass<'_> {
             .improvements
             .clone()
             .ok_or_else(|| invalid("the job did not offer improvements"))?;
-        let artifact = self
-            .state
-            .db
-            .improvement_findings(&row.attempt_id)?
-            .and_then(|findings| findings.document)
-            .ok_or_else(|| invalid("the findings document is gone"))?;
-        let document: ImprovementsDocument =
-            decode_improvements(&self.state.artifacts.get(&artifact)?)
-                .map_err(|problem| invalid(problem.0))?;
-        let finding = document
-            .improvements
-            .into_iter()
-            .nth(row.entry_index as usize)
-            .ok_or_else(|| invalid("the finding is missing from its document"))?;
+        let finding = stored_finding(&self.state.db, &self.state.artifacts, row)?;
         let policy =
             serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
         Ok((finding, job, section, policy))
@@ -568,7 +574,7 @@ impl Pass<'_> {
 
     /// The assessment behind a finding. Commits come from the attempt's immutable job, not the
     /// task: a revision resolves fresh bases into its job without changing the task.
-    fn found<'a>(
+    pub(crate) fn found<'a>(
         policy: &'a ResolvedProjectPolicy,
         job: &Job,
         repository_id: &str,

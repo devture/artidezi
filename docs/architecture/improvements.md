@@ -12,8 +12,10 @@ issue-write authority, the issue snapshot frozen into assessment jobs (a failed 
 `improvement.not_offered`), the prompt (template version 17), and the reporting step that opens
 issues and comments on covered ones
 ([`improvement_issues.rs`](../../crates/orchestrator/src/improvement_issues.rs)), and the
-settled-delivery gate ([`improvement_fixes.rs`](../../crates/orchestrator/src/improvement_fixes.rs)).
-Not yet: reconciliation of issue state, fix tasks, attention items and the UI.
+settled-delivery gate ([`improvement_fixes.rs`](../../crates/orchestrator/src/improvement_fixes.rs)),
+admission of fix tasks in batches, their input and prompt (template version 18) and the
+publication of fix PRs ([`fix_tasks.rs`](../../crates/orchestrator/src/fix_tasks.rs)). Not yet:
+closing issues after a fix, reconciliation of issue state, conflicts, attention items and the UI.
 
 ## Goal
 
@@ -308,7 +310,11 @@ open fix PR never gets another fix task. The oldest waiting batch is admitted:
   first; its remaining rows form the next batch of the same assessment.
 
 A later batch never starts before an earlier one. Admission creates all of a batch's tasks in one
-transaction. Fix tasks are queued like other work and run as workers free up; they do not count
+transaction. It runs in the maintenance pass, for projects whose current configuration still grants
+the issue writes (a `publish` assessing handler) and permits `publish_adaptation_merge_requests`,
+which fix PRs need like any other PR ArtiDezi publishes. Each row's issue is read first, with its
+comments; a row whose issue is no longer open, labelled and ArtiDezi's with the marker is left out
+until reconciliation ends it. Fix tasks are queued like other work and run as workers free up; they do not count
 against discovery's `max_active_tasks`. There is no publication barrier: each fix PR is published
 when ready. A batch usually finishes within hours, so its PRs reach the same daily digest and can be
 reviewed in one sitting.

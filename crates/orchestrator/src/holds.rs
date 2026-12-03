@@ -454,6 +454,9 @@ impl Orchestrator {
         if task.kind == TaskKind::Manual {
             self.require_manual_authority(task)?;
         }
+        if task.kind == TaskKind::Improvement {
+            self.require_fix_authority(task)?;
+        }
         // Approvals and merges check this themselves, after looking for what already happened.
         if result.outcome == Outcome::Proposal
             && task.delivery_mode == DeliveryMode::MergeRequest

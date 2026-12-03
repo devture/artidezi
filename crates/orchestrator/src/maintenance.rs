@@ -129,10 +129,14 @@ impl Orchestrator {
                 Err(e) => report.errors.push(format!("{}: {e}", task.id)),
             }
         }
+        // Fix tasks are queued like other work; they do not count against discovery's capacity.
+        let (admitted, errors) = self.admit_fix_tasks_at(now);
+        report.discovered.extend(admitted);
+        report.errors.extend(errors);
         let discovery = self.scan_pull_requests_at(None, false, now)?;
         let follow_up = self.follow_up_pull_requests_at(now)?;
         self.persist_forge_backoffs()?;
-        report.discovered = discovery.queued;
+        report.discovered.extend(discovery.queued);
         report.discovered.extend(follow_up.queued);
         report.errors.extend(discovery.errors);
         report.errors.extend(follow_up.errors);

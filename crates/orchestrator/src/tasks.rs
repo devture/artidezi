@@ -195,7 +195,9 @@ impl Orchestrator {
         }
         let policy: ResolvedProjectPolicy = serde_json::from_str(&task.policy_snapshot)
             .map_err(|e| OrchestratorError::Invalid(e.to_string()))?;
-        if policy.effects.publish_adaptation_merge_requests {
+        if task.kind == TaskKind::Improvement {
+            self.require_fix_authority(&task)?;
+        } else if policy.effects.publish_adaptation_merge_requests {
             self.require_policy_writes(&policy)?;
         }
         task.repositories = self.resolve_bases(&policy)?;

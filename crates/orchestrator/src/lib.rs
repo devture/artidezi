@@ -10,6 +10,7 @@ pub mod attention;
 pub mod coverage;
 pub mod digests;
 pub mod discovery;
+mod fix_tasks;
 pub mod forges;
 mod holds;
 mod improvement_fixes;
