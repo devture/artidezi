@@ -209,7 +209,11 @@ retry. So when its attempt planned a delivery, the step first checks the forge w
 requests, as delivery recovery does: a review by the publisher at the assessed head with the planned
 body and the task's marker, a merge of the assessed head, or every planned adaptation found by its
 branch as planned, in any state. What it finds is recorded as `improvement.delivery_observed`,
-which counts as delivery; a failed read leaves the rows pending for the next pass. These reads are
+which counts as delivery. A failed read, temporary or not (a deleted repository, lost access),
+leaves the rows pending on the [delivery retry](lifecycle.md#delivery-retries) schedule, counted
+per row together with their write retries (`improvement.retry_scheduled`), so the check is not
+repeated on every pass; once the retries are used, the rows are superseded with the reason that the
+delivery could not be confirmed (`improvement.superseded` with `delivery: unconfirmed`). These reads are
 pull request reads, so unlike the issue requests they share the forge's backoff. Dry-run tasks record their rows as `would_open` and are never
 due.
 

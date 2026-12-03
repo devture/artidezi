@@ -48,6 +48,8 @@ struct State {
     review_reads: u64,
     fail_next_observation: BTreeSet<String>,
     fail_next_reviews: BTreeSet<String>,
+    /// Remotes whose review listings fail permanently.
+    denied_reviews: BTreeSet<String>,
     lose_next_review_response: BTreeSet<String>,
     /// Target branches of pull requests only put where observation lists them; `main` otherwise.
     observed_targets: BTreeMap<(String, u64), String>,
@@ -291,6 +293,16 @@ impl FakeForge {
             )));
         }
         Ok(())
+    }
+
+    /// Fails every review listing for `remote` from now on with a permanent error, as when the
+    /// repository was deleted or the bot lost access.
+    pub fn deny_reviews(&self, remote: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .denied_reviews
+            .insert(remote.to_owned());
     }
 
     /// Fails the next review listing for `remote` with a temporary error.
@@ -773,6 +785,9 @@ impl ForgeAdapter for FakeForge {
         state.review_reads += 1;
         if state.fail_next_reviews.remove(remote) {
             return Err(ForgeError::Temporary("fake review outage".into()));
+        }
+        if state.denied_reviews.contains(remote) {
+            return Err(ForgeError::Other("fake review listing denied".into()));
         }
         Self::unreadable(&state, remote, number)?;
         Ok(state

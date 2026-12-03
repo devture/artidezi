@@ -1255,12 +1255,75 @@ fn an_unreadable_forge_leaves_a_retired_tasks_findings_pending() {
             ImprovementIssueState::Pending
         ]
     );
-    // The next read finds the review.
+    // The check waits for its retry rather than repeating on every pass.
+    let rows = rows(&w, &task);
+    assert!(rows.iter().all(|row| row.retry_count == 1));
+    let reads = w.forge.review_reads();
     w.orchestrator.tick().unwrap();
+    assert_eq!(w.forge.review_reads(), reads);
+    // The retry's read finds the review.
+    w.orchestrator.tick_at(later(60)).unwrap();
     assert_eq!(
         states(&w, &task),
         vec![ImprovementIssueState::Open, ImprovementIssueState::Open]
     );
+}
+
+#[test]
+fn a_delivery_that_cannot_be_confirmed_supersedes_the_findings_once_the_retries_are_used() {
+    let mut w = World::new();
+    enable(&mut w, PullRequestMode::Publish);
+    w.orchestrator
+        .config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .pull_requests
+        .as_mut()
+        .unwrap()
+        .retries
+        .delivery
+        .max = 2;
+    grant(&w);
+    let task = assess(&mut w);
+    let number = serde_json::from_str::<serde_json::Value>(&task.policy_snapshot).unwrap()
+        ["source_pull_request"]["number"]
+        .as_u64()
+        .unwrap();
+    w.forge.lose_next_review_response("org/role");
+    let script = agent(&w, "approve_untouched", Some(FINDINGS));
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    w.orchestrator.close_task(&task.id, "operator").unwrap();
+    w.forge.close_as_person("org/role", number);
+    // The bot loses access: every check of the delivery fails, permanently.
+    w.forge.deny_reviews("org/role");
+    let reads = w.forge.review_reads();
+    for minutes in [0, 60, 120] {
+        w.orchestrator.tick_at(later(minutes)).unwrap();
+    }
+    // One check, two retries, and no check while the rows wait.
+    assert_eq!(w.forge.review_reads() - reads, 3);
+    assert_eq!(events_of(&w, &task, "improvement.retry_scheduled").len(), 4);
+    assert_eq!(
+        states(&w, &task),
+        vec![
+            ImprovementIssueState::Superseded,
+            ImprovementIssueState::Superseded
+        ]
+    );
+    let superseded = events_of(&w, &task, "improvement.superseded");
+    assert_eq!(superseded.len(), 2);
+    assert_eq!(superseded[0].payload["delivery"], "unconfirmed");
+    let reason = superseded[0].payload["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("the delivery could not be confirmed")
+            && reason.contains("still failing after 2 retries"),
+        "{reason}"
+    );
+    assert!(events_of(&w, &task, "improvement.delivery_observed").is_empty());
+    // Settled rows are never checked again.
+    w.orchestrator.tick_at(later(600)).unwrap();
+    assert_eq!(w.forge.review_reads() - reads, 3);
 }
 
 /// Commits a change to the role and reports a proposal with these findings.

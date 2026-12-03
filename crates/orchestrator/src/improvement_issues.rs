@@ -218,9 +218,22 @@ impl Orchestrator {
                     }
                     Ok(None) => {}
                     Err(error @ OrchestratorError::Store(_)) => return Err(error),
-                    // The rows stay pending until a read tells.
+                    // The rows wait for another read on the delivery-retry schedule, then are
+                    // superseded: a check that keeps failing must not repeat on every pass.
                     Err(error) => {
                         errors.push(format!("improvement delivery of {attempt_id}: {error}"));
+                        for row in
+                            self.db
+                                .reportable_improvement_issues_of(&attempt_id, now, u32::MAX)?
+                        {
+                            let change = self.delivery_check_failed(&task, &row, &error, now);
+                            self.db.change_improvement_issue(
+                                &row.finding_id,
+                                ImprovementIssueState::Pending,
+                                &change,
+                                now,
+                            )?;
+                        }
                         continue;
                     }
                 }
@@ -681,33 +694,10 @@ impl Orchestrator {
         error: &OrchestratorError,
         now: Timestamp,
     ) -> ImprovementIssueChange {
-        let limits = self.delivery_retries(task);
-        let wait = match error {
-            OrchestratorError::Forge(ForgeError::RetryAfter { retry_at, cause }) => {
-                Some((*retry_at, *cause == RetryCause::Backoff))
-            }
-            _ => None,
-        };
-        // Waiting for a known backoff sent nothing, so it is not a failed try.
-        let counted = u32::from(!wait.is_some_and(|(_, backoff)| backoff));
-        if error.is_temporary() && row.retry_count + counted <= limits.max && limits.max > 0 {
-            let delay = SignedDuration::from_secs(i64::from(limits.delay_seconds(row.retry_count)));
-            let at = wait.map_or(now + delay, |(retry_at, _)| retry_at.max(now + delay));
-            let retry = row.retry_count + counted;
-            return ImprovementIssueChange {
-                state: ImprovementIssueState::Pending,
-                issue: None,
-                retry_count: Some(retry),
-                next_attempt_at: Some(at),
-                event: "improvement.retry_scheduled".into(),
-                payload: serde_json::json!({
-                    "repository": row.repository_id,
-                    "reason": error.to_string(),
-                    "retry": retry,
-                    "max_retries": limits.max,
-                    "at": at,
-                }),
-            };
+        if error.is_temporary()
+            && let Some(retry) = self.improvement_retry(task, row, error.to_string(), error, now)
+        {
+            return retry;
         }
         let mut reason = error.to_string();
         if error.is_temporary() {
@@ -718,6 +708,72 @@ impl Orchestrator {
             "improvement.issue_failed",
             serde_json::json!({"repository": row.repository_id, "entry": row.entry, "reason": reason}),
         )
+    }
+
+    /// A failed read-only check of a retired task's unreceipted delivery. Any failure, such as a
+    /// deleted repository or lost access, retries on the delivery-retry schedule, counted per row
+    /// with its write retries; once the schedule is used, the row is superseded as for a task that
+    /// retired without delivering, with the reason that the delivery could not be confirmed.
+    fn delivery_check_failed(
+        &self,
+        task: &Task,
+        row: &ImprovementIssue,
+        error: &OrchestratorError,
+        now: Timestamp,
+    ) -> ImprovementIssueChange {
+        let reason = format!("the delivery could not be confirmed: {error}");
+        if let Some(retry) = self.improvement_retry(task, row, reason.clone(), error, now) {
+            return retry;
+        }
+        settle(
+            ImprovementIssueState::Superseded,
+            "improvement.superseded",
+            serde_json::json!({
+                "task_state": task.state.as_str(),
+                "delivery": "unconfirmed",
+                "reason": format!("{reason} (still failing after {} retries)", row.retry_count),
+            }),
+        )
+    }
+
+    /// The row's next try on the delivery-retry schedule after `error`, or `None` once the
+    /// schedule is used. Waiting for a known forge backoff sent nothing, so it is not a failed try.
+    fn improvement_retry(
+        &self,
+        task: &Task,
+        row: &ImprovementIssue,
+        reason: String,
+        error: &OrchestratorError,
+        now: Timestamp,
+    ) -> Option<ImprovementIssueChange> {
+        let limits = self.delivery_retries(task);
+        let wait = match error {
+            OrchestratorError::Forge(ForgeError::RetryAfter { retry_at, cause }) => {
+                Some((*retry_at, *cause == RetryCause::Backoff))
+            }
+            _ => None,
+        };
+        let counted = u32::from(!wait.is_some_and(|(_, backoff)| backoff));
+        if limits.max == 0 || row.retry_count + counted > limits.max {
+            return None;
+        }
+        let delay = SignedDuration::from_secs(i64::from(limits.delay_seconds(row.retry_count)));
+        let at = wait.map_or(now + delay, |(retry_at, _)| retry_at.max(now + delay));
+        let retry = row.retry_count + counted;
+        Some(ImprovementIssueChange {
+            state: ImprovementIssueState::Pending,
+            issue: None,
+            retry_count: Some(retry),
+            next_attempt_at: Some(at),
+            event: "improvement.retry_scheduled".into(),
+            payload: serde_json::json!({
+                "repository": row.repository_id,
+                "reason": reason,
+                "retry": retry,
+                "max_retries": limits.max,
+                "at": at,
+            }),
+        })
     }
 }
 
