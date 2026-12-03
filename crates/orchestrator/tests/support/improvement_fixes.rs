@@ -1235,6 +1235,32 @@ fn issue_reads_reconciliation_and_admission_leave_rows_of_another_instance_alone
     assert!(fix_tasks(&w, &task)[0].is_some());
 }
 
+#[test]
+fn an_equivalent_api_base_url_is_the_same_instance() {
+    let mut w = World::new();
+    let task = reported(&mut w, ONE_FINDING);
+    let source = source_pull(&w, &task);
+    merge_as_person(&w, "org/role", source.number);
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    let (scheme, rest) = original.split_once("://").unwrap();
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let port = if scheme == "https" { 443 } else { 80 };
+    repoint(
+        &mut w,
+        &format!(
+            "{}://{}:{port}/{path}/",
+            scheme.to_uppercase(),
+            host.to_uppercase()
+        ),
+    );
+    let report = pass(&mut w.orchestrator, later(5));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let row = rows(&w, &task)[0].clone();
+    assert!(row.observation.is_none(), "{row:?}");
+    w.orchestrator.tick_at(later(10)).unwrap();
+    assert!(fix_tasks(&w, &task)[0].is_some());
+}
+
 /// Points the fake forge at another API base URL, with the same bot login.
 fn repoint(w: &mut World, url: &str) {
     w.orchestrator

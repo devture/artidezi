@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 
 use artidezi_config::ResolvedProjectPolicy;
-use artidezi_config::model::DeliveryMode;
+use artidezi_config::model::{DeliveryMode, canonical_api_base_url, same_api_base_url};
 use artidezi_config::resolve::ResolvedRepository;
 use artidezi_contract::common::{Outcome, RepositoryAccess, RepositoryId};
 use artidezi_contract::improvements::{
@@ -97,7 +97,7 @@ pub(crate) struct Listing {
 #[derive(Clone, Debug)]
 pub(crate) struct ForgeInstance {
     pub(crate) provider: String,
-    /// Without a trailing slash.
+    /// In its [canonical](artidezi_config::model::canonical_api_base_url) form.
     pub(crate) api_base_url: String,
     pub(crate) bot_login: String,
 }
@@ -107,7 +107,7 @@ impl ForgeInstance {
     pub(crate) fn configured(forge: &artidezi_config::model::Forge) -> Self {
         Self {
             provider: forge.provider.as_str().into(),
-            api_base_url: forge.api_base_url.trim_end_matches('/').into(),
+            api_base_url: canonical_api_base_url(&forge.api_base_url),
             bot_login: forge.bot_login.clone(),
         }
     }
@@ -122,7 +122,7 @@ impl ForgeInstance {
         Some(Self {
             provider: repository.forge_provider.as_str().into(),
             api_base_url: match &repository.forge_api_base_url {
-                Some(url) => url.trim_end_matches('/').into(),
+                Some(url) => canonical_api_base_url(url),
                 None => current.as_ref()?.api_base_url.clone(),
             },
             bot_login: match &repository.forge_bot_login {
@@ -136,7 +136,7 @@ impl ForgeInstance {
     fn of_listing(cached: &ImprovementIssueSnapshot) -> Self {
         Self {
             provider: cached.provider.clone(),
-            api_base_url: cached.api_base_url.trim_end_matches('/').into(),
+            api_base_url: canonical_api_base_url(&cached.api_base_url),
             bot_login: cached.bot_login.clone(),
         }
     }
@@ -144,7 +144,7 @@ impl ForgeInstance {
     /// Why reads from `self` do not count for `wanted`, if they do not.
     pub(crate) fn mismatch(&self, wanted: &Self) -> Option<&'static str> {
         if self.provider != wanted.provider
-            || self.api_base_url.trim_end_matches('/') != wanted.api_base_url.trim_end_matches('/')
+            || !same_api_base_url(&self.api_base_url, &wanted.api_base_url)
         {
             Some("another forge instance")
         } else if !self.bot_login.eq_ignore_ascii_case(&wanted.bot_login) {
@@ -612,13 +612,32 @@ mod tests {
         let wanted = |instance: &ForgeInstance| {
             current_listing(&id, Some(cached.clone()), instance, now).map(|l| l.issues.len())
         };
-        // A trailing slash and the login's case do not matter.
-        let same = ForgeInstance {
-            api_base_url: "https://forge.example.org/api/v1/".into(),
-            ..instance.clone()
-        };
-        assert_eq!(wanted(&same), Ok(1));
+        // Equivalent spellings of the URL and the login's case do not matter.
+        for url in [
+            "https://forge.example.org/api/v1/",
+            "HTTPS://Forge.Example.ORG:443/api/v1",
+        ] {
+            let same = ForgeInstance {
+                api_base_url: url.into(),
+                ..instance.clone()
+            };
+            assert_eq!(wanted(&same), Ok(1), "{url}");
+        }
         for (other, reason) in [
+            (
+                ForgeInstance {
+                    api_base_url: "https://forge.example.org:8443/api/v1".into(),
+                    ..instance.clone()
+                },
+                "another forge instance",
+            ),
+            (
+                ForgeInstance {
+                    api_base_url: "https://forge.example.org/API/v1".into(),
+                    ..instance.clone()
+                },
+                "another forge instance",
+            ),
             (
                 ForgeInstance {
                     api_base_url: "https://other.example.org/api/v1".into(),

@@ -9,6 +9,7 @@ use artidezi_config::model::{
     AdaptationAction, DeliveryMode, PullRequestAction, PullRequestMode, SafeVerdictAction,
     SafeVerdictChecks,
 };
+use artidezi_config::model::{canonical_api_base_url, same_api_base_url};
 use artidezi_config::{ResolvedProjectPolicy, ResolvedRepository};
 use artidezi_contract::time::Timestamp;
 use artidezi_contract::{
@@ -618,7 +619,10 @@ impl Orchestrator {
                 || current.remote != repo.remote
                 || current.branch != repo.branch
                 || forge.provider != repo.forge_provider
-                || repo.forge_api_base_url.as_ref() != Some(&forge.api_base_url)
+                || !repo
+                    .forge_api_base_url
+                    .as_deref()
+                    .is_some_and(|url| same_api_base_url(url, &forge.api_base_url))
                 || repo.forge_bot_login.as_ref() != Some(&forge.bot_login)
                 || current.allowed_paths != repo.allowed_paths
                 || (repo.access == RepositoryAccess::ReadWrite
@@ -791,11 +795,11 @@ impl Orchestrator {
                         && source_repo
                             .forge_api_base_url
                             .as_deref()
-                            .map(|url| url.trim_end_matches('/'))
+                            .map(canonical_api_base_url)
                             == resolved
                                 .forge_api_base_url
                                 .as_deref()
-                                .map(|url| url.trim_end_matches('/'))
+                                .map(canonical_api_base_url)
                         && source_repo.remote.eq_ignore_ascii_case(&resolved.remote);
                     let title = adaptation_title(
                         source.number,

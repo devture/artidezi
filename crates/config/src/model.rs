@@ -499,6 +499,54 @@ pub struct Forge {
     pub github_app: Option<GithubApp>,
 }
 
+/// An API base URL in the form that identifies its forge instance: scheme and host lowercased,
+/// the scheme's default port (443 for `https`, 80 for `http`) dropped and no trailing slash. The
+/// path keeps its case, since forges may tell paths apart by it. Equivalent spellings of one URL
+/// give the same form; compare instances with [`same_api_base_url`].
+pub fn canonical_api_base_url(url: &str) -> String {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.trim_end_matches('/').into();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let (authority, path) = rest
+        .find(['/', '?', '#'])
+        .map_or((rest, ""), |end| rest.split_at(end));
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((userinfo, host_port)) => (Some(userinfo), host_port),
+        None => (None, authority),
+    };
+    // A colon inside an IPv6 literal's brackets is not a port separator.
+    let (host, port) = match host_port.rfind(':') {
+        Some(colon) if !host_port[colon..].contains(']') => {
+            (&host_port[..colon], Some(&host_port[colon + 1..]))
+        }
+        _ => (host_port, None),
+    };
+    let default_port = match scheme.as_str() {
+        "https" => Some("443"),
+        "http" => Some("80"),
+        _ => None,
+    };
+    let mut canonical = format!("{scheme}://");
+    if let Some(userinfo) = userinfo {
+        canonical.push_str(userinfo);
+        canonical.push('@');
+    }
+    canonical.push_str(&host.to_ascii_lowercase());
+    if let Some(port) = port.filter(|port| !port.is_empty() && Some(*port) != default_port) {
+        canonical.push(':');
+        canonical.push_str(port);
+    }
+    canonical.push_str(path.trim_end_matches('/'));
+    canonical
+}
+
+/// Whether two API base URLs name the same forge instance; see [`canonical_api_base_url`].
+pub fn same_api_base_url(a: &str, b: &str) -> bool {
+    canonical_api_base_url(a) == canonical_api_base_url(b)
+}
+
 impl Forge {
     /// Browser-facing root without a trailing slash.
     pub fn web_root(&self) -> &str {
@@ -1157,6 +1205,69 @@ impl Project {
             self.improvement_issue_repositories()
         } else {
             Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_base_urls_compare_by_their_canonical_form() {
+        for (url, canonical) in [
+            (
+                "https://forge.example.org/api/v1",
+                "https://forge.example.org/api/v1",
+            ),
+            (
+                "https://forge.example.org/api/v1/",
+                "https://forge.example.org/api/v1",
+            ),
+            (
+                "HTTPS://Forge.Example.ORG:443/api/v1",
+                "https://forge.example.org/api/v1",
+            ),
+            ("http://Forge.example.org:80/", "http://forge.example.org"),
+            (
+                "http://forge.example.org:443",
+                "http://forge.example.org:443",
+            ),
+            (
+                "https://forge.example.org:80",
+                "https://forge.example.org:80",
+            ),
+            (
+                "https://forge.example.org:8443/Git/",
+                "https://forge.example.org:8443/Git",
+            ),
+            ("https://[2001:DB8::1]:443/api", "https://[2001:db8::1]/api"),
+            ("https://[2001:db8::1]/api", "https://[2001:db8::1]/api"),
+            ("https://api.github.com", "https://api.github.com"),
+        ] {
+            assert_eq!(canonical_api_base_url(url), canonical, "{url}");
+        }
+        assert!(same_api_base_url(
+            "https://forge.example.org/api/v1",
+            "HTTPS://FORGE.example.org:443/api/v1/"
+        ));
+        for (a, b) in [
+            (
+                "https://forge.example.org/api/v1",
+                "https://forge.example.org/API/v1",
+            ),
+            ("https://forge.example.org", "http://forge.example.org"),
+            (
+                "https://forge.example.org",
+                "https://forge.example.org:8443",
+            ),
+            ("https://forge.example.org", "https://other.example.org"),
+            (
+                "https://forge.example.org/api/v1",
+                "https://forge.example.org/api",
+            ),
+        ] {
+            assert!(!same_api_base_url(a, b), "{a} {b}");
         }
     }
 }

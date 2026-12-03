@@ -219,10 +219,9 @@ impl Orchestrator {
             })?;
         if repository.forge != mr.forge
             || repository.forge_api_base_url.as_ref().is_some_and(|url| {
-                self.config
-                    .forges
-                    .get(&mr.forge)
-                    .is_none_or(|forge| &forge.api_base_url != url)
+                self.config.forges.get(&mr.forge).is_none_or(|forge| {
+                    !artidezi_config::model::same_api_base_url(&forge.api_base_url, url)
+                })
             })
         {
             return Err(crate::OrchestratorError::Invalid(

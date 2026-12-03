@@ -8,7 +8,7 @@
 //! through the same gates as the first delivery and first looks for what already happened.
 
 use artidezi_config::ResolvedProjectPolicy;
-use artidezi_config::model::{DeliveryMode, DeliveryRetries};
+use artidezi_config::model::{DeliveryMode, DeliveryRetries, same_api_base_url};
 use artidezi_contract::common::{CommitSha, Outcome, RepositoryAccess};
 use artidezi_contract::time::{SignedDuration, Timestamp};
 use artidezi_contract::{attempt::AttemptRecord, result::AgentResult};
@@ -517,10 +517,9 @@ impl Orchestrator {
                                     && current.allowed_paths == repo.allowed_paths
                             }) && self.config.forges.get(&repo.forge).is_some_and(|forge| {
                                 forge.provider == repo.forge_provider
-                                    && repo
-                                        .forge_api_base_url
-                                        .as_ref()
-                                        .is_none_or(|url| *url == forge.api_base_url)
+                                    && repo.forge_api_base_url.as_ref().is_none_or(|url| {
+                                        same_api_base_url(url, &forge.api_base_url)
+                                    })
                                     && repo
                                         .forge_bot_login
                                         .as_ref()

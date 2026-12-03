@@ -4,6 +4,7 @@
 //! Best-effort cleanup of superseded or merged owned proposals. Merged receipts atomically queue
 //! bounded recovery independent of task state. Every try retains the original deletion lease.
 
+use artidezi_config::model::{canonical_api_base_url, same_api_base_url};
 use artidezi_config::{ResolvedProjectPolicy, resolve::ResolvedRepository};
 use artidezi_contract::common::RepositoryAccess;
 use artidezi_contract::time::{SignedDuration, Timestamp};
@@ -254,7 +255,7 @@ impl Orchestrator {
             || repo
                 .forge_api_base_url
                 .as_ref()
-                .is_some_and(|url| url != &forge.api_base_url)
+                .is_some_and(|url| !same_api_base_url(url, &forge.api_base_url))
             || repo
                 .forge_bot_login
                 .as_ref()
@@ -305,7 +306,14 @@ impl Orchestrator {
                 .get(repository)
                 .ok_or_else(|| invalid("publication repository is missing"))?;
             if other.forge_provider != repo.forge_provider
-                || other.forge_api_base_url != repo.forge_api_base_url
+                || other
+                    .forge_api_base_url
+                    .as_deref()
+                    .map(canonical_api_base_url)
+                    != repo
+                        .forge_api_base_url
+                        .as_deref()
+                        .map(canonical_api_base_url)
                 || !other.remote.eq_ignore_ascii_case(&repo.remote)
             {
                 continue;

@@ -316,7 +316,11 @@ creates it if missing; GitHub creates it with the issue.
 
 A row's issue number and ArtiDezi's ownership mean something
 only on the forge instance (provider, API base URL and bot login) its assessment was resolved
-against. While the forge is configured with another instance, every step of the job leaves the row
+against. API base URLs compare in a canonical form, wherever instances are compared (cached
+listings, issue reads, confirmations, rows and their writes): scheme and host lowercased, the
+default port (443 for `https`, 80 for `http`) and a trailing slash dropped, the path's case kept.
+So `https://Forge.example.org:443/api/v1/` is the same instance as
+`https://forge.example.org/api/v1`, while another port, scheme or path case is another one. While the forge is configured with another instance, every step of the job leaves the row
 as it is: no request is sent for it, not even a read, and its state, stored reads and queued
 writes stay. The row only notes why ("left as it is: … is now another forge instance"). The
 delivery of a pending row and a queued issue close are looked at again five minutes later;

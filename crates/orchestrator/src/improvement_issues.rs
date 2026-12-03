@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use artidezi_config::ResolvedProjectPolicy;
+use artidezi_config::model::same_api_base_url;
 use artidezi_config::resolve::{PullRequestSource, ResolvedRepository};
 use artidezi_contract::common::RepositoryAccess;
 use artidezi_contract::improvements::{
@@ -693,11 +694,10 @@ impl Pass<'_> {
         if repository.forge != row.forge || !repository.remote.eq_ignore_ascii_case(&row.remote) {
             return Err("the repository's forge or remote changed".into());
         }
-        if row
+        if !row
             .forge_api_base_url
             .as_deref()
-            .map(|url| url.trim_end_matches('/'))
-            != Some(forge.api_base_url.trim_end_matches('/'))
+            .is_some_and(|url| same_api_base_url(url, &forge.api_base_url))
         {
             return Err("the forge's API base URL changed".into());
         }

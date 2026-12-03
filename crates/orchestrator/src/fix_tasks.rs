@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 
 use artidezi_config::ResolvedProjectPolicy;
-use artidezi_config::model::{DeliveryMode, Effects};
+use artidezi_config::model::{DeliveryMode, Effects, same_api_base_url};
 use artidezi_config::resolve::{ImprovementFix, TaskSelection};
 use artidezi_contract::common::{Outcome, RepositoryAccess};
 use artidezi_contract::improvements::Finding;
@@ -557,7 +557,7 @@ impl Orchestrator {
                             && frozen
                                 .forge_api_base_url
                                 .as_ref()
-                                .is_none_or(|url| *url == forge.api_base_url)
+                                .is_none_or(|url| same_api_base_url(url, &forge.api_base_url))
                             && frozen
                                 .forge_bot_login
                                 .as_ref()
