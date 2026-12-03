@@ -54,7 +54,8 @@ improvements:
   is shown on the task page and in the review only, never reported on the forge.
 
 Validation rejects `report_repositories` that are not `read_only` repositories of the project, a
-forge whose adapter cannot write issues, and the block on a project without `assess` handlers.
+repository that may receive issues on a forge whose adapter cannot write issues, a label with a
+comma (forge label filters split on commas), and the block on a project without `assess` handlers.
 
 ### Authority
 

@@ -557,6 +557,16 @@ pub enum ForgeProvider {
     Fake,
 }
 
+impl ForgeProvider {
+    /// Whether this provider's adapter can open, comment on and close improvement issues.
+    /// Exhaustive, so that a new provider has to decide.
+    pub fn writes_issues(self) -> bool {
+        match self {
+            Self::Github | Self::Forgejo | Self::Fake => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {

@@ -792,7 +792,7 @@ pub fn validate(config: &Config) -> Vec<Problem> {
             }
         }
         if let Some(improvements) = &project.improvements {
-            validate_improvements(&ctx, project, improvements, &mut problems);
+            validate_improvements(&ctx, config, project, improvements, &mut problems);
         }
         if project
             .allowed_delivery_modes
@@ -1097,6 +1097,7 @@ pub fn validate(config: &Config) -> Vec<Problem> {
 
 fn validate_improvements(
     ctx: &str,
+    config: &Config,
     project: &crate::model::Project,
     improvements: &crate::model::Improvements,
     problems: &mut Vec<Problem>,
@@ -1113,14 +1114,28 @@ fn validate_improvements(
         )));
     }
     let label = &improvements.label;
+    // Forge label filters separate several labels with commas.
     if label.trim().is_empty()
         || label.trim() != label
         || label.chars().count() > 50
-        || label.chars().any(char::is_control)
+        || label.chars().any(|c| c.is_control() || c == ',')
     {
         problems.push(problem(format!(
-            "{ctx}: improvements.label must be a nonempty label of at most 50 characters without surrounding spaces"
+            "{ctx}: improvements.label must be a nonempty label of at most 50 characters without commas or surrounding spaces"
         )));
+    }
+    for id in project.improvement_issue_repositories() {
+        let repository = &project.repositories[id];
+        if config
+            .forges
+            .get(&repository.forge)
+            .is_some_and(|forge| !forge.provider.writes_issues())
+        {
+            problems.push(problem(format!(
+                "{ctx}: improvements: repository {id} may receive issues, but its forge {} cannot write issues",
+                repository.forge
+            )));
+        }
     }
     let mut seen = BTreeSet::new();
     for id in &improvements.report_repositories {

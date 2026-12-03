@@ -1612,6 +1612,13 @@ fn improvements_have_defaults_and_validate_repositories_and_handlers() {
             },
             "improvements.label",
         ),
+        (
+            Improvements {
+                label: "debt,cleanup".into(),
+                ..block.clone()
+            },
+            "without commas",
+        ),
     ] {
         let mut changed = config.clone();
         changed.projects.get_mut(&name).unwrap().improvements = Some(change);
