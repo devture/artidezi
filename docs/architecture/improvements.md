@@ -324,9 +324,11 @@ they join the admission queue together.
 
 Fix tasks are admitted per project by the maintenance step, in batches. A batch is the due open rows
 of one assessment. A **slot** is taken by every row that has a fix task that is not terminal
-(`working`, `waiting_to_retry`, `needs_human`, `awaiting_review`) or a fix PR that is not merged or
-closed, whatever its task's state; a row counts once. So a waiting retry keeps its slot, and so does
-an open fix PR whose task a person closed. `max_open_fix_prs` is the number of slots. A row with an
+(`working`, `waiting_to_retry`, `needs_human`, `awaiting_review`), a fix PR that is not merged or
+closed, whatever its task's state, or a publication its fix task planned without a recorded PR that
+no read of the task's branch has resolved yet; a row counts once. So a waiting retry keeps its slot,
+and so does an open fix PR whose task a person closed, also when the response that created it was
+lost. `max_open_fix_prs` is the number of slots. A row with an
 open fix PR never gets another fix task. The oldest waiting batch is admitted:
 
 - whole, when it fits into the free slots;
@@ -423,7 +425,12 @@ discovery interval per project, together with the gate checks; a row whose issue
 left to that close.
 
 When a row ends, its fix task (if not terminal) is retired: queued or leased attempts are cancelled
-with their leases revoked and a result arriving later is not published. Independently of any task
+with their leases revoked and a result arriving later is not published. Before that, and before a
+terminal fix task's PRs are observed, every publication the task planned without a recorded PR is
+looked up by its branch in any state, since a creation whose response was lost leaves a PR without
+a receipt. The bot's PR from that branch into the configured target is recorded (at its observed
+head only when the task planned that head), and the read is recorded as `fix.publication_recovered`,
+also when it finds none; a failed read leaves the task as it was for the next pass. Independently of any task
 state, including a task a person closed, every open fix PR of the row is closed with the comment "Closed because #N was closed" under the
 [supersession close](pr-discovery.md#frozen-input-and-result-handling) ownership checks (bot author,
 `artidezi/` branch, recorded head) and its branch is cleaned up. The close has a plan

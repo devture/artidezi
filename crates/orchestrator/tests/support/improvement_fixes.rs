@@ -928,3 +928,67 @@ fn a_lost_fix_pr_creation_is_found_again_instead_of_opened_twice() {
     assert_eq!(pulls.len(), 1);
     assert!(pulls[0].title.starts_with(&format!("Fix #{number}: ")));
 }
+
+#[test]
+fn a_fix_pr_whose_creation_receipt_was_lost_is_closed_when_its_issue_ends() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    pass(&mut w.orchestrator, later(10));
+    w.forge.lose_next_create_response("org/role");
+    let fix = {
+        let script = fix_agent(&w, "fix.sh");
+        work_fix(&mut w, &script)
+    };
+    assert_eq!(fix.state, TaskState::WaitingToRetry);
+    assert!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&fix.id)
+            .unwrap()
+            .is_empty()
+    );
+    let number = rows(&w, &task)[0].issue_number.unwrap();
+    w.forge.close_issue("org/role", number).unwrap();
+    pass(&mut w.orchestrator, later(60));
+    pass(&mut w.orchestrator, later(70));
+    let pulls = w
+        .forge
+        .proposals_for_branch("org/role", &format!("artidezi/{}", fix.id))
+        .unwrap();
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(pulls[0].state, RemoteState::Closed);
+    assert_eq!(
+        w.forge.close_comments("org/role", pulls[0].number),
+        vec![format!("Closed because #{number} was closed.")]
+    );
+    assert_eq!(events_of(&w, &fix, "fix.publication_recovered").len(), 1);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 0);
+}
+
+#[test]
+fn an_unresolved_fix_publication_keeps_its_slot_until_its_branch_is_read() {
+    let mut w = World::new();
+    let task = landed(&mut w, ONE_FINDING);
+    pass(&mut w.orchestrator, later(10));
+    w.forge.lose_next_create_response("org/role");
+    let fix = {
+        let script = fix_agent(&w, "fix.sh");
+        work_fix(&mut w, &script)
+    };
+    assert_eq!(fix.state, TaskState::WaitingToRetry);
+    // A person closes the task before its publication was retried: the PR the lost response
+    // created still takes the slot, and its merge still fixes the row.
+    w.orchestrator.close_task(&fix.id, "operator").unwrap();
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
+    let finding = rows(&w, &task)[0].finding_id.clone();
+    assert!(w.orchestrator.try_fix_again(&finding, "operator").is_err());
+    pass(&mut w.orchestrator, later(20));
+    let mrs = w.orchestrator.db.list_merge_requests(&fix.id).unwrap();
+    assert_eq!(mrs.len(), 1);
+    assert_eq!(mrs[0].state, MergeRequestState::Open);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
+    merge_as_person(&w, "org/role", mrs[0].number);
+    pass(&mut w.orchestrator, later(30));
+    assert!(rows(&w, &task)[0].fixed);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 0);
+}

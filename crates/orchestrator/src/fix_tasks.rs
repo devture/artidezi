@@ -580,8 +580,12 @@ impl Orchestrator {
 
     /// Retires a fix task that is not terminal: cancels its queued or leased attempt, which revokes
     /// the lease so a result arriving later is never published, and closes the task.
+    ///
+    /// Before that, a publication the task planned without a recorded PR is looked up by its
+    /// branch, so that a PR whose creation response was lost is closed like any other.
     pub(crate) fn retire_fix_task(&mut self, task: &Task, reason: &str) -> Result<()> {
         let task = self.db.get_task(&task.id)?;
+        self.recover_fix_publications(&task)?;
         if task.state.is_terminal() {
             return Ok(());
         }
@@ -915,6 +919,7 @@ impl Orchestrator {
         if !task.state.is_terminal() {
             return Ok(());
         }
+        self.recover_fix_publications(&task)?;
         let policy: ResolvedProjectPolicy =
             serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
         for mr in self.db.list_merge_requests(&task.id)? {
@@ -948,6 +953,103 @@ impl Orchestrator {
 }
 
 impl Orchestrator {
+    /// Resolves the task's publication plans that have no recorded PR: an interrupted publication
+    /// may have created the PR without learning so. Reads the task's branch, in any state, and
+    /// records the bot's PR into the configured target it finds there, at its observed head when
+    /// the task planned that head and otherwise at the last planned one (so the ownership checks
+    /// of a close leave a PR someone else pushed to open). Each resolution records
+    /// `fix.publication_recovered`, also when no PR exists; until then the plan keeps its row's
+    /// slot. The PR's state is observed afterwards like that of any recorded fix PR.
+    pub(crate) fn recover_fix_publications(&mut self, task: &Task) -> Result<()> {
+        let mut planned: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        let mut pending: std::collections::BTreeSet<String> = Default::default();
+        for event in self.db.list_events(&task.id)? {
+            let Some(repository) = event.payload["repository"].as_str() else {
+                continue;
+            };
+            match event.kind.as_str() {
+                "manual_publication.planned" => {
+                    if let Some(head) = event.payload["head"].as_str() {
+                        planned
+                            .entry(repository.to_owned())
+                            .or_default()
+                            .push(head.to_owned());
+                    }
+                    pending.insert(repository.to_owned());
+                }
+                "fix.publication_recovered" => {
+                    pending.remove(repository);
+                }
+                _ => {}
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let policy: ResolvedProjectPolicy =
+            serde_json::from_str(&task.policy_snapshot).map_err(|e| invalid(e.to_string()))?;
+        let branch = format!("artidezi/{}", task.id);
+        for repository in pending {
+            if self.db.get_merge_request(&task.id, &repository)?.is_some() {
+                continue;
+            }
+            let repo = policy
+                .repositories
+                .get(&repository)
+                .ok_or_else(|| invalid("the planned repository is not in the fix's policy"))?
+                .clone();
+            let bot_login = self
+                .config
+                .forges
+                .get(&repo.forge)
+                .map(|forge| forge.bot_login.clone())
+                .ok_or_else(|| invalid("the forge is no longer configured"))?;
+            let mut found: Vec<_> = self
+                .forge(&repo.forge)?
+                .proposals_for_branch(&repo.remote, &branch)?
+                .into_iter()
+                .filter(|info| {
+                    info.author_login == bot_login
+                        && info.source_branch == branch
+                        && info.target_branch == repo.branch
+                })
+                .collect();
+            // An open PR first, otherwise the latest one.
+            found.sort_by_key(|info| (info.state == RemoteState::Open, info.number));
+            let heads = planned.remove(&repository).unwrap_or_default();
+            let payload = match found.last() {
+                Some(info) => {
+                    let head = if heads.iter().any(|head| head == info.head_commit.as_str()) {
+                        info.head_commit.0.clone()
+                    } else {
+                        heads.last().cloned().unwrap_or_default()
+                    };
+                    self.db.upsert_merge_request(&PublishedMergeRequest {
+                        task_id: task.id.clone(),
+                        repository_id: repository.clone(),
+                        forge: repo.forge.clone(),
+                        number: info.number,
+                        url: info.url.clone(),
+                        source_branch: branch.clone(),
+                        head_commit: head.clone(),
+                        state: MergeRequestState::Open,
+                        updated_at: Timestamp::now(),
+                    })?;
+                    serde_json::json!({"repository": repository, "number": info.number, "url": info.url, "head": head, "observed_head": info.head_commit})
+                }
+                None => serde_json::json!({"repository": repository, "number": null}),
+            };
+            self.db.record_event(
+                Some(&task.id),
+                None,
+                "orchestrator",
+                "fix.publication_recovered",
+                payload,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Retires the fixes of rows whose issue ended: a fix task that is not terminal is retired,
     /// and every open fix PR of the row is closed under the supersession ownership checks, whatever
     /// its task's state. A PR someone else changed is left open, recorded on the row.
