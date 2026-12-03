@@ -348,9 +348,11 @@ While the forge is configured with another instance:
   its source or of a repository it may publish to is another instance. A row is checked on its own
   forge before every settlement, so a retired assessment's row, or one whose delivery check failed,
   is not superseded there either, also when it reports on a read-only repository of another forge.
-- Admission leaves the row out. An arriving fix result waits like for a confirmation of its issue
-  (`fix.confirmation_awaited`), which the reporter gives only on the fix's instance, and
-  maintenance neither resumes nor escalates it there. So does a result whose delivery a restart
+- Admission leaves the row out. An arriving fix result, whatever its outcome, waits like for a
+  confirmation of its issue (`fix.confirmation_awaited`), and maintenance neither resumes nor
+  escalates it there. Once the forge points back, a proposal or "no longer applies" waits for the
+  reporter's confirmation, which it gives only on the fix's instance; any other outcome goes on
+  at once. So does a result whose delivery a restart
   interrupted: startup neither schedules a delivery retry nor asks a person.
 - Local recovery leaves a fix's lost or transiently failed attempt as it is: its lease ends, but
   no replacement is queued, no retry is used and the task is not handed to a person until the

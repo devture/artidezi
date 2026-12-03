@@ -2469,3 +2469,24 @@ fn a_fix_branch_cleanup_accepts_a_bot_login_case_change() {
     assert!(skipped.is_empty(), "{skipped:?}");
     assert_eq!(events_of(&w, &fix, "merge_request.branch_deleted").len(), 1);
 }
+
+#[test]
+fn a_failed_fix_result_waits_for_its_instance() {
+    let mut w = World::new();
+    let assessment = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &assessment)[0].clone().unwrap();
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, OTHER_INSTANCE);
+    let script = unchanged_agent(&w, "failed");
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let state = |w: &World| w.orchestrator.db.get_task(&fix.id).unwrap().state;
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    assert_eq!(events_of(&w, &fix, "fix.confirmation_awaited").len(), 1);
+    w.orchestrator.tick_at(later(20)).unwrap();
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    // Once the forge points back, the result goes to a person like on its own instance.
+    repoint(&mut w, &original);
+    w.orchestrator.tick_at(later(30)).unwrap();
+    assert_eq!(state(&w), TaskState::NeedsHuman);
+}

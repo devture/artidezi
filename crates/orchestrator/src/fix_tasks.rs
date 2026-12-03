@@ -583,6 +583,14 @@ impl Orchestrator {
         let Some(attempt) = self.db.latest_attempt(&task.id)? else {
             return Ok(true);
         };
+        // Other outcomes act on nothing on the issue's behalf: they waited only for the fix's
+        // instance.
+        if !matches!(
+            attempt.outcome,
+            Some(Outcome::Proposal | Outcome::ApproveUntouched)
+        ) {
+            return Ok(true);
+        }
         Ok(self
             .fresh_fix_confirmation(&row, &task.id, &attempt.id, now)?
             .is_some())
@@ -661,8 +669,8 @@ impl Orchestrator {
 
     /// Applies a fix task's accepted outcome. Effects on the issue's behalf need the reporter's
     /// fresh confirmation of the issue; one that ended retires the task instead. While the fix's
-    /// forge is another instance, they wait like for a confirmation, which the reporter gives
-    /// only on the fix's instance.
+    /// forge is another instance, every outcome waits like for a confirmation, which the reporter
+    /// gives only on the fix's instance, so that the task stays as it is until it points back.
     pub(crate) fn apply_fix_outcome(
         &mut self,
         task: &Task,
@@ -671,11 +679,7 @@ impl Orchestrator {
         record: &artidezi_contract::attempt::AttemptRecord,
         result: &AgentResult,
     ) -> Result<()> {
-        if matches!(
-            result.outcome,
-            Outcome::Proposal | Outcome::ApproveUntouched
-        ) && self.hold_fix_for_instance(task, attempt)?
-        {
+        if self.hold_fix_for_instance(task, attempt)? {
             return Ok(());
         }
         match result.outcome {

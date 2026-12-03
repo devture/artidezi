@@ -487,7 +487,13 @@ impl Orchestrator {
         if task.kind == TaskKind::Manual {
             self.require_manual_authority(task)?;
         }
-        if task.kind == TaskKind::Improvement {
+        // A fix checks it for its effects only: a person still gets its other outcomes.
+        if task.kind == TaskKind::Improvement
+            && matches!(
+                result.outcome,
+                Outcome::Proposal | Outcome::ApproveUntouched
+            )
+        {
             self.require_fix_authority(task)?;
         }
         // Approvals and merges check this themselves, after looking for what already happened.
