@@ -40,10 +40,11 @@ pub const SNAPSHOT_AUTHOR_MAX_BYTES: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ImprovementLevel {
-    /// Deprecations, dated removals, security-relevant configuration and anything that breaks on
-    /// a later update.
+    /// Debt in what the assessed change touches or makes worse, and debt that breaks on a coming
+    /// update: deprecations, dated removals and security-relevant configuration.
     Important,
-    /// Also smaller cleanups, such as stale comments and settings without effect.
+    /// Also pre-existing bugs and debt the change does not touch, and smaller cleanups such as
+    /// stale comments and settings without effect.
     Thorough,
 }
 

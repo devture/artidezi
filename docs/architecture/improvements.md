@@ -44,9 +44,11 @@ improvements:
     Skip cosmetic changes in vendored files.
 ```
 
-- `important` asks for deprecations, dated removals, security-relevant configuration and anything
-  that breaks on a later update. `thorough` adds smaller cleanups such as stale comments and settings
-  without effect. Each level is a fixed prompt section; `instructions` add to it, as project
+- `important` asks only for debt in what the assessed change touches or makes worse, and for debt
+  anywhere in the target that breaks on a coming update: deprecations, dated removals and
+  security-relevant configuration. Other pre-existing bugs are left out. `thorough` adds those
+  pre-existing bugs and debt the change does not touch, and smaller cleanups such as stale comments
+  and settings without effect. Each level is a fixed prompt section; `instructions` add to it, as project
   `agent_instructions` do, and cannot widen authority.
 - The block applies to every `assess` handler of the project. A handler in `dry_run` records
   proposed issues on the task only. A `publish` handler opens them and lets fix tasks publish.

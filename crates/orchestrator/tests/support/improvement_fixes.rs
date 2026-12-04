@@ -414,7 +414,7 @@ fn fix_tasks_fix_one_issue_and_publish_a_pr_that_closes_it() {
 
     let attempt = w.orchestrator.db.latest_attempt(&fix.id).unwrap().unwrap();
     let job = w.orchestrator.load_job(&attempt).unwrap();
-    assert_eq!(job.prompt_template_version, 18);
+    assert_eq!(job.prompt_template_version, 19);
     assert!(job.improvements.is_none());
     let prompt =
         String::from_utf8(w.orchestrator.artifacts.get(&job.task_document).unwrap()).unwrap();

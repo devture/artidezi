@@ -668,9 +668,11 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
         .find("## Improvements (trusted configuration)")
         .unwrap();
     assert!(section < prompt.find("## TASK (untrusted input)").unwrap());
-    // The thorough level adds smaller cleanups to the important debt.
+    // The thorough level adds unrelated pre-existing debt and smaller cleanups to the important debt.
     assert!(prompt.contains("deprecated settings, APIs or syntax"));
+    assert!(prompt.contains("pre-existing bugs and debt you verified"));
     assert!(prompt.contains("settings that no longer have an effect"));
+    assert!(!prompt.contains("is not reported at this level"));
     assert!(prompt.contains("Project guidance for improvements:\n\nSkip vendored files."));
     assert!(prompt.contains("these repositories: `playbook`, `role`"));
     for rule in [
@@ -707,7 +709,11 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
     improvements.instructions.clear();
     let task = assess(&mut w);
     let prompt = prompt_of(&w, &task);
+    // It asks only for debt the change touches or that breaks on a coming update.
     assert!(prompt.contains("deprecated settings, APIs or syntax"));
+    assert!(prompt.contains("debt in what the assessed change touches or makes worse"));
+    assert!(prompt.contains("is not reported at this level"));
+    assert!(!prompt.contains("pre-existing bugs and debt you verified"));
     assert!(!prompt.contains("settings that no longer have an effect"));
     assert!(!prompt.contains("Project guidance for improvements"));
     assert!(prompt.contains("No open issues carry the improvement label"));

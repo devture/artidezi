@@ -15,20 +15,22 @@ use artidezi_contract::improvements::{
 };
 use artidezi_contract::result::AgentResult;
 
-pub const PROMPT_TEMPLATE_VERSION: u32 = 18;
+pub const PROMPT_TEMPLATE_VERSION: u32 = 19;
 
 const RETRY_LATER_RULES: &str = "Use `retry_later` when a specific event outside this change has to come first, nobody responsible for this project can bring it about, and waiting for it is the sensible default: a release artifact that is announced but not published yet, an upstream service that is down, or an upstream release that adds needed support. There must be a sign that the wait can end, such as a merged fix, active work on one, or regular releases. A workaround that a person could choose instead, such as pinning an unreleased revision, does not make it a question; mention it in `summary`. Set `retry_reason` to the event, that sign and how you checked both, so that the next evaluation can check them again. Set `retry_hint` to `soon` when it can be expected within about a day, else to `slow`. Leave both null for every other outcome. The controller decides when and how often this change is evaluated again. Use `needs_human` when waiting would not help: the project's own configuration, dependencies, hosts or policy have to change, someone has to supply information, upstream declined or abandoned it, or there is no sign that it will happen, also after earlier evaluations waited for it. Then ask for a decision between concrete alternatives, not whether to wait. Do not use `retry_later` for a defect in the change, for pending checks, for work that can resolve the change now within project policy without bypassing the external prerequisite, or as a substitute for a verdict you are unsure about. Project or handler instructions that ask for `needs_human` in general, such as for an unsafe update or a fix outside the repository, do not rule out `retry_later`; ones that ask for it in this very case, such as for a missing upstream release, do. ";
 
-const IMPORTANT_DEBT: &str = "Report debt that will cause trouble if nobody acts: deprecated settings, APIs or syntax that still work, removals announced for a later version, security-relevant configuration, and anything else that breaks on a later update.";
-const THOROUGH_DEBT: &str = "Also report smaller cleanups that the change makes worthwhile: comments or documentation the change made wrong, settings that no longer have an effect, and workarounds that are no longer needed.";
+const IMPORTANT_DEBT: &str = "Report debt that will cause trouble if nobody acts, of two kinds: debt in what the assessed change touches or makes worse, and debt anywhere in the assessed target that breaks on a coming update, namely deprecated settings, APIs or syntax that still work, removals announced for a later version, and security-relevant configuration.";
+const IMPORTANT_ONLY: &str = "Leave out everything else, also real bugs: a pre-existing problem that the assessed change neither touches nor makes worse, such as an edge case of a feature the change leaves alone, is not reported at this level unless it breaks on a coming update as described above.";
+const THOROUGH_DEBT: &str = "Also report pre-existing bugs and debt you verified in the assessed target where the change does not touch them, and smaller cleanups that the change makes worthwhile: comments or documentation the change made wrong, settings that no longer have an effect, and workarounds that are no longer needed.";
 
 /// What an assessment that offers improvements is asked to report, and how.
 fn improvements_section(out: &mut String, section: &JobImprovements, nonce: &str) {
     writeln!(out, "## Improvements (trusted configuration)\n").unwrap();
     writeln!(out, "Besides the verdict, record maintenance debt you notice in a separate findings document. ArtiDezi opens a forge issue for each new finding after it delivered your verdict, and later fixes it in a pull request of its own.\n").unwrap();
     writeln!(out, "{IMPORTANT_DEBT}").unwrap();
-    if section.level == ImprovementLevel::Thorough {
-        writeln!(out, "{THOROUGH_DEBT}").unwrap();
+    match section.level {
+        ImprovementLevel::Important => writeln!(out, "{IMPORTANT_ONLY}").unwrap(),
+        ImprovementLevel::Thorough => writeln!(out, "{THOROUGH_DEBT}").unwrap(),
     }
     writeln!(out).unwrap();
     if !section.instructions.trim().is_empty() {
@@ -47,7 +49,7 @@ fn improvements_section(out: &mut String, section: &JobImprovements, nonce: &str
     writeln!(
         out,
         "Rules:\n\n\
-         - Report only debt you verified in the assessed target and change, by reading the code, the change and its upstream documentation. No speculation, no general advice.\n\
+         - Report only debt you verified in the assessed target that meets the criteria above, by reading the code and, where they matter, the assessed change and its upstream documentation. No speculation, no general advice.\n\
          - Report only debt in these repositories: {}. Mention debt elsewhere in the verdict's summary if it matters.\n\
          - Group related findings into one entry and keep unrelated ones apart: each entry becomes one issue and one pull request.\n\
          - Name stable anchors: a file relative to the repository root plus the setting, function, class or heading, not only a line number. A `line` is an optional hint at the assessed commit.\n\
