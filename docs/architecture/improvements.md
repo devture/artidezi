@@ -600,6 +600,9 @@ another worker run.
 number, title, "found in Task #N" and a badge:
 
 - **Waiting**: for its change to land, for a free slot or for an earlier batch; the reason is shown.
+  A row waiting for a slot names what holds one, from the same rows admission counts
+  (`fix_slot_holders`): a fix task that needs a person first, then an open fix PR, a fix in progress
+  or an unsettled publication, with a count of the others.
 - **Fix in progress**: a fix task is working.
 - **Fix ready for review**: a fix PR is open.
 - **Needs attention**: the fix task needs a person, its PR was declined, or a write failed.

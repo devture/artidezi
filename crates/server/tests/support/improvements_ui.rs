@@ -231,6 +231,68 @@ async fn assessments_show_their_improvements_and_fix_tasks_link_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn rows_waiting_for_a_fix_slot_name_what_holds_it() {
+    let (w, task) = assessed_with(PullRequestMode::Publish, TWO_FINDINGS, |project| {
+        project.improvements.as_mut().unwrap().max_open_fix_prs = 1;
+    })
+    .await;
+    let issues = rows(&w, &task);
+    let (first, second) = (
+        issues[0].issue_number.unwrap(),
+        issues[1].issue_number.unwrap(),
+    );
+    let cookie = login_browser(&w.base_url);
+    let page = |path: &str| {
+        let (status, _, body) = browser_request(&w.base_url, path, Some(&cookie), None, None);
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    };
+    let row_of = |body: &str, finding: &str| -> String {
+        body.split(&format!(r#"id="finding-{finding}""#))
+            .nth(1)
+            .expect("the row")
+            .split("</article>")
+            .next()
+            .unwrap()
+            .split("</section>")
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+
+    // An open fix PR holds the only slot as a fix PR.
+    let fix = admit_fix(&w, &issues[0]);
+    publish_fix(&w, &fix, 45);
+    let detail = page(&format!("/tasks/{}", task.number));
+    assert!(
+        row_of(&detail, &issues[1].finding_id).contains(&format!(
+            r#"Waiting for a fix slot: <a class="text-link" href="http://fake.invalid/org/role/pulls/45" target="_blank" rel="noopener noreferrer">fix PR #45</a> for #{first} is open"#
+        )),
+        "{detail}"
+    );
+
+    // A fix task that needs a person holds it as the issue's fix, never as a fix PR.
+    {
+        let mut o = w.state.orchestrator.lock().unwrap();
+        o.db.set_task_state(&fix.id, TaskState::NeedsHuman, "orchestrator")
+            .unwrap();
+    }
+    let waiting = format!(
+        r#"Waiting for a fix slot: <a class="text-link" href="/tasks/{}">#{first}&#39;s fix</a> needs a person"#,
+        fix.number
+    );
+    let detail = page(&format!("/tasks/{}", task.number));
+    let panel_row = row_of(&detail, &issues[1].finding_id);
+    assert!(panel_row.contains(&waiting), "{panel_row}");
+    let listed = page("/improvements");
+    assert!(
+        row_of(&listed, &issues[1].finding_id).contains(&waiting),
+        "{listed}"
+    );
+    assert_ne!(first, second);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dry_runs_show_the_issues_they_would_open() {
     let (w, task) = assessed(PullRequestMode::DryRun, TWO_FINDINGS).await;
     assert!(

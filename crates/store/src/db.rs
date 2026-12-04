@@ -247,6 +247,10 @@ impl Db {
         self.connection().fix_slots_taken(project)
     }
 
+    pub fn fix_slot_holders(&self, project: &str) -> Result<Vec<ImprovementIssue>> {
+        self.connection().fix_slot_holders(project)
+    }
+
     pub fn waiting_fix_rows(&self, project: &str) -> Result<Vec<ImprovementIssue>> {
         self.connection().waiting_fix_rows(project)
     }

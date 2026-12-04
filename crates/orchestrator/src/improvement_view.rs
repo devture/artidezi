@@ -20,7 +20,7 @@ use crate::Result;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Badge {
     /// For its change to land, a free slot or an earlier batch; the reason is shown.
-    Waiting(String),
+    Waiting(Reason),
     /// A fix task is working on it.
     FixInProgress,
     /// A fix PR is open and waits for review.
@@ -43,6 +43,44 @@ impl Badge {
             Self::ReportOnly => "Report only",
             Self::Closed => "Closed",
         }
+    }
+}
+
+/// A reason shown on a page, in parts that may link to what they name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reason(pub Vec<Part>);
+
+/// A part of a [`Reason`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    /// Text that links to a task.
+    Task(String, i64),
+    /// Text that links to a forge page.
+    Url(String, String),
+}
+
+impl Reason {
+    /// The reason as plain text.
+    pub fn text(&self) -> String {
+        self.0
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) | Part::Task(text, _) | Part::Url(text, _) => text.as_str(),
+            })
+            .collect()
+    }
+}
+
+impl From<&str> for Reason {
+    fn from(text: &str) -> Self {
+        Self(vec![Part::Text(text.into())])
+    }
+}
+
+impl From<String> for Reason {
+    fn from(text: String) -> Self {
+        Self(vec![Part::Text(text)])
     }
 }
 
@@ -75,6 +113,9 @@ pub struct RowFacts<'a> {
     pub source: Option<String>,
     /// Where the row stands in its project's admission queue.
     pub queue: QueuePosition,
+    /// What holds its project's fix slots, in [`artidezi_store::Db::fix_slot_holders`] order;
+    /// admission counts the same rows.
+    pub slot_holders: &'a [SlotHolder],
 }
 
 /// A waiting row's place in its project's admission queue.
@@ -84,9 +125,99 @@ pub struct QueuePosition {
     pub first_batch: bool,
     /// The rows of its batch.
     pub batch_rows: u32,
-    pub slots_taken: u32,
     /// `max_open_fix_prs`, when the project still has improvements.
     pub slots: Option<u32>,
+}
+
+/// A row whose fix holds one of its project's fix slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotHolder {
+    pub remote: String,
+    pub issue_number: Option<u64>,
+    /// Its fix task's number, when the task still exists.
+    pub task_number: Option<i64>,
+    pub hold: Hold,
+}
+
+/// Why a fix holds its slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// Its fix task needs a person.
+    NeedsPerson,
+    /// Its fix PR is open, and its URL.
+    OpenPr(u64, String),
+    /// Its fix task is working or waiting.
+    InProgress,
+    /// Its fix PR's publication is not settled yet.
+    Publishing,
+}
+
+impl SlotHolder {
+    /// What holds a slot, from the row, its fix task and that task's PRs: the reasons
+    /// [`artidezi_store::Db::fix_slot_holders`] counts it for.
+    pub fn new(row: &ImprovementIssue, task: Option<&Task>, prs: &[PublishedMergeRequest]) -> Self {
+        let open = prs.iter().find(|mr| mr.state == MergeRequestState::Open);
+        let hold = match (task, open) {
+            (Some(task), _) if task.state == TaskState::NeedsHuman => Hold::NeedsPerson,
+            (_, Some(mr)) => Hold::OpenPr(mr.number, mr.url.clone()),
+            (Some(task), None) if !task.state.is_terminal() => Hold::InProgress,
+            _ => Hold::Publishing,
+        };
+        Self {
+            remote: row.remote.clone(),
+            issue_number: row.issue_number,
+            task_number: task.map(|task| task.number),
+            hold,
+        }
+    }
+
+    /// Says what holds the slot, naming the issue as a row in `remote` refers to it.
+    fn parts(&self, remote: &str) -> Vec<Part> {
+        let issue = match self.issue_number {
+            Some(number) if self.remote.eq_ignore_ascii_case(remote) => format!("#{number}"),
+            Some(number) => format!("{}#{number}", self.remote),
+            None => "another issue".into(),
+        };
+        let fix = |text: String| match self.task_number {
+            Some(number) => Part::Task(text, number),
+            None => Part::Text(text),
+        };
+        match &self.hold {
+            Hold::OpenPr(number, url) => vec![
+                Part::Url(format!("fix PR #{number}"), url.clone()),
+                Part::Text(format!(" for {issue} is open")),
+            ],
+            Hold::NeedsPerson => vec![
+                fix(format!("{issue}'s fix")),
+                Part::Text(" needs a person".into()),
+            ],
+            Hold::InProgress => vec![
+                fix(format!("{issue}'s fix")),
+                Part::Text(" is in progress".into()),
+            ],
+            Hold::Publishing => vec![
+                fix(format!("{issue}'s fix")),
+                Part::Text(" PR is not confirmed yet".into()),
+            ],
+        }
+    }
+}
+
+/// Why a row waits for a fix slot: what holds one, the fix that needs a person first.
+fn slot_wait(remote: &str, holders: &[SlotHolder]) -> Reason {
+    let first = holders
+        .iter()
+        .find(|holder| holder.hold == Hold::NeedsPerson)
+        .or(holders.first());
+    let mut parts = vec![Part::Text("Waiting for a fix slot".into())];
+    if let Some(first) = first {
+        parts.push(Part::Text(": ".into()));
+        parts.extend(first.parts(remote));
+    }
+    if holders.len() > 1 {
+        parts.push(Part::Text(format!(", and {} more", holders.len() - 1)));
+    }
+    Reason(parts)
 }
 
 fn reason(event: &Event) -> Option<String> {
@@ -94,10 +225,6 @@ fn reason(event: &Event) -> Option<String> {
         .as_str()
         .map(str::to_owned)
         .filter(|reason| !reason.trim().is_empty())
-}
-
-fn plural(count: u32, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 /// A row's open fix PR, if its current fix task has one.
@@ -301,7 +428,7 @@ pub fn badge(facts: &RowFacts<'_>) -> Badge {
 }
 
 /// Why an open fix row waits.
-pub fn waiting_reason(facts: &RowFacts<'_>) -> String {
+pub fn waiting_reason(facts: &RowFacts<'_>) -> Reason {
     let row = facts.row;
     if row.close_comment.is_some() || row.fixed {
         return if row.fixed {
@@ -315,7 +442,7 @@ pub fn waiting_reason(facts: &RowFacts<'_>) -> String {
     }
     if row.gate.is_none() {
         return match &facts.source {
-            Some(source) => format!("Waiting for {source} to land"),
+            Some(source) => format!("Waiting for {source} to land").into(),
             None => "Waiting for the change to land".into(),
         };
     }
@@ -323,9 +450,11 @@ pub fn waiting_reason(facts: &RowFacts<'_>) -> String {
     if !queue.first_batch {
         return "Waiting for an earlier batch".into();
     }
+    // Admission's rule: a batch waits while it does not fit in the free slots and a slot is taken.
+    let taken = facts.slot_holders.len() as u32;
     match queue.slots {
-        Some(slots) if queue.slots_taken > 0 && queue.slots_taken + queue.batch_rows > slots => {
-            plural(queue.slots_taken, "fix PR open", "fix PRs open")
+        Some(slots) if taken > 0 && taken + queue.batch_rows > slots => {
+            slot_wait(&row.remote, facts.slot_holders)
         }
         Some(_) => "Starting soon".into(),
         None => "Waiting: the project no longer fixes improvements".into(),
@@ -397,7 +526,7 @@ pub struct Standings<'a> {
     tasks: BTreeMap<String, Option<Task>>,
     events: BTreeMap<String, Vec<Event>>,
     prs: BTreeMap<String, Vec<PublishedMergeRequest>>,
-    queues: BTreeMap<String, (Vec<ImprovementIssue>, u32)>,
+    queues: BTreeMap<String, (Vec<ImprovementIssue>, Vec<SlotHolder>)>,
 }
 
 impl<'a> Standings<'a> {
@@ -448,11 +577,25 @@ impl<'a> Standings<'a> {
         Ok(())
     }
 
-    fn queue(&mut self, project: &str) -> Result<&(Vec<ImprovementIssue>, u32)> {
+    fn queue(&mut self, project: &str) -> Result<&(Vec<ImprovementIssue>, Vec<SlotHolder>)> {
         if !self.queues.contains_key(project) {
             let waiting = self.db.waiting_fix_rows(project)?;
-            let taken = self.db.fix_slots_taken(project)?;
-            self.queues.insert(project.to_owned(), (waiting, taken));
+            let mut holders = Vec::new();
+            for row in self.db.fix_slot_holders(project)? {
+                let task = match &row.fix_task_id {
+                    Some(id) => {
+                        self.load_prs(id)?;
+                        self.task(id)?
+                    }
+                    None => None,
+                };
+                let prs = row
+                    .fix_task_id
+                    .as_ref()
+                    .map_or(&[][..], |id| &self.prs[id][..]);
+                holders.push(SlotHolder::new(&row, task.as_ref(), prs));
+            }
+            self.queues.insert(project.to_owned(), (waiting, holders));
         }
         Ok(&self.queues[project])
     }
@@ -464,7 +607,7 @@ impl<'a> Standings<'a> {
             .get(&row.project)
             .and_then(|project| project.improvements.as_ref())
             .map(|improvements| improvements.max_open_fix_prs);
-        let (waiting, taken) = self.queue(&row.project)?;
+        let (waiting, _) = self.queue(&row.project)?;
         let batch = |other: &ImprovementIssue| (other.fix_queued_at, other.task_id.clone());
         let first = waiting.first().map(batch);
         let mine = waiting
@@ -478,7 +621,6 @@ impl<'a> Standings<'a> {
                     .filter(|other| batch(other) == batch(mine))
                     .count() as u32
             }),
-            slots_taken: *taken,
             slots,
         })
     }
@@ -510,6 +652,12 @@ impl<'a> Standings<'a> {
         } else {
             QueuePosition::default()
         };
+        let slot_holders = match self.queues.get(&row.project) {
+            Some((_, holders)) if row.gate.is_some() && row.fix_task_id.is_none() => {
+                holders.clone()
+            }
+            _ => Vec::new(),
+        };
         let empty = Vec::new();
         let fix_prs = fix_task.as_ref().map_or(&empty, |task| &self.prs[&task.id]);
         let fix_events = fix_task
@@ -529,6 +677,7 @@ impl<'a> Standings<'a> {
                 .as_ref()
                 .and_then(|task| source_reference(task, row)),
             queue,
+            slot_holders: &slot_holders,
         };
         let badge = badge(&facts);
         Ok(RowView {
@@ -765,12 +914,13 @@ mod tests {
             foreign: None,
             source: Some("#6".into()),
             queue: QueuePosition::default(),
+            slot_holders: &[],
         }
     }
 
     fn label(badge: &Badge) -> String {
         match badge {
-            Badge::Waiting(reason) => format!("Waiting: {reason}"),
+            Badge::Waiting(reason) => format!("Waiting: {}", reason.text()),
             Badge::NeedsAttention(problem) => format!("Needs attention: {}", problem.reason),
             other => other.label().into(),
         }
@@ -788,7 +938,6 @@ mod tests {
         queued.queue = QueuePosition {
             first_batch: false,
             batch_rows: 1,
-            slots_taken: 0,
             slots: Some(3),
         };
         assert_eq!(
@@ -796,14 +945,92 @@ mod tests {
             "Waiting: Waiting for an earlier batch"
         );
         queued.queue.first_batch = true;
-        queued.queue.slots_taken = 3;
-        assert_eq!(label(&badge(&queued)), "Waiting: 3 fix PRs open");
-        queued.queue.slots_taken = 0;
         assert_eq!(label(&badge(&queued)), "Waiting: Starting soon");
         row.fixed = true;
         assert_eq!(
             label(&badge(&facts(&row, &[], None, &[], &[]))),
             "Waiting: Fix merged; closing the issue"
+        );
+    }
+
+    #[test]
+    fn rows_waiting_for_a_slot_name_what_holds_it() {
+        let mut row = row();
+        row.issue_number = Some(17);
+        row.gate = Some(FixGate::Landed);
+        let mut holder_row = row.clone();
+        holder_row.issue_number = Some(16);
+        let human = fix_task(TaskState::NeedsHuman);
+        let holders = [SlotHolder::new(&holder_row, Some(&human), &[])];
+        let mut waiting = facts(&row, &[], None, &[], &[]);
+        waiting.queue = QueuePosition {
+            first_batch: true,
+            batch_rows: 1,
+            slots: Some(1),
+        };
+        waiting.slot_holders = &holders;
+        let Badge::Waiting(reason) = badge(&waiting) else {
+            panic!("a row without a free slot waits");
+        };
+        assert_eq!(
+            reason.text(),
+            "Waiting for a fix slot: #16's fix needs a person"
+        );
+        assert_eq!(reason.0[2], Part::Task("#16's fix".into(), 40));
+
+        // An open fix PR is named as one; an issue in another repository by its repository.
+        let review = fix_task(TaskState::AwaitingReview);
+        let open = [pr(MergeRequestState::Open)];
+        let mut other = holder_row.clone();
+        other.remote = "org/lib".into();
+        let working = fix_task(TaskState::Working);
+        let holders = [
+            SlotHolder::new(&holder_row, Some(&review), &open),
+            SlotHolder::new(&other, Some(&working), &[]),
+        ];
+        waiting.slot_holders = &holders[..1];
+        let Badge::Waiting(reason) = badge(&waiting) else {
+            panic!("a row without a free slot waits");
+        };
+        assert_eq!(
+            reason.text(),
+            "Waiting for a fix slot: fix PR #45 for #16 is open"
+        );
+        assert_eq!(
+            reason.0[2],
+            Part::Url(
+                "fix PR #45".into(),
+                "https://forge.example/org/app/pulls/45".into()
+            )
+        );
+        waiting.slot_holders = &holders[1..];
+        assert_eq!(
+            label(&badge(&waiting)),
+            "Waiting: Waiting for a fix slot: org/lib#16's fix is in progress"
+        );
+        // Several holders: the one that needs a person first, and a count.
+        waiting.queue.slots = Some(2);
+        let holders = [
+            holders[0].clone(),
+            holders[1].clone(),
+            SlotHolder::new(&holder_row, Some(&human), &[]),
+        ];
+        waiting.slot_holders = &holders;
+        assert_eq!(
+            label(&badge(&waiting)),
+            "Waiting: Waiting for a fix slot: #16's fix needs a person, and 2 more"
+        );
+        // A batch that fits in the free slots starts.
+        waiting.queue.slots = Some(4);
+        assert_eq!(label(&badge(&waiting)), "Waiting: Starting soon");
+        // A terminal fix task whose publication is unsettled.
+        let done = fix_task(TaskState::Done);
+        waiting.queue.slots = Some(1);
+        let holders = [SlotHolder::new(&holder_row, Some(&done), &[])];
+        waiting.slot_holders = &holders;
+        assert_eq!(
+            label(&badge(&waiting)),
+            "Waiting: Waiting for a fix slot: #16's fix PR is not confirmed yet"
         );
     }
 

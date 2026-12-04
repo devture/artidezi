@@ -143,6 +143,11 @@ usually reach the same digest and can be reviewed in one sitting. A batch larger
 starts with as many fixes as there are slots, once no slot is taken. A later batch never starts
 before an earlier one. Fix tasks do not count toward discovery's `max_active_tasks`.
 
+A row that waits for a slot names what holds one and links to it, such as "Waiting for a fix slot:
+#16's fix needs a person" or "Waiting for a fix slot: fix PR #45 for #16 is open", with "and 2 more"
+when several do. A fix that needs a person is named first, since it keeps its slot until someone
+acts on it.
+
 ## The Improvements panel and page
 
 The task page of an assessment has an **Improvements** panel: one row per finding, with its issue,
@@ -166,7 +171,7 @@ issues. Each row shows one of these, on the panel too:
 
 | Badge | Meaning |
 | --- | --- |
-| **Waiting** | With the reason: the verdict's delivery, "Waiting for #N to land", fix PRs taking the free slots, an earlier batch, or "Starting soon" |
+| **Waiting** | With the reason: the verdict's delivery, "Waiting for #N to land", "Waiting for a fix slot" with what holds it, an earlier batch, or "Starting soon" |
 | **Fix in progress** | A fix task is working on it |
 | **Fix ready for review** | A fix PR waits for review |
 | **Needs attention** | With the reason: the fix task needs a person, the fix PR was declined or waits for a person, a forge write failed, or the issue is no longer the one ArtiDezi opened |

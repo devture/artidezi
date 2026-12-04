@@ -414,17 +414,23 @@ impl ConnectionDb {
 
     /// Rows of a project that take a fix slot: a fix task that is not terminal, a recorded fix PR
     /// that is still open, whatever its task's state, or an unresolved publication plan. A row
-    /// counts once.
+    /// counts once. In the order their fixes were queued.
+    pub fn fix_slot_holders(&self, project: &str) -> Result<Vec<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues r
+             WHERE r.project = ?1 AND r.fix_task_id IS NOT NULL AND {}
+             ORDER BY r.fix_queued_at, r.task_id, r.entry_index",
+            fix_holds_slot("r.fix_task_id")
+        ))?;
+        Ok(stmt
+            .query_map([project], issue_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// How many fix slots of a project are taken: [`Self::fix_slot_holders`] counted, so that
+    /// admission and the pages that explain it agree.
     pub fn fix_slots_taken(&self, project: &str) -> Result<u32> {
-        Ok(self.conn.query_row(
-            &format!(
-                "SELECT COUNT(*) FROM improvement_issues r
-                 WHERE r.project = ?1 AND r.fix_task_id IS NOT NULL AND {}",
-                fix_holds_slot("r.fix_task_id")
-            ),
-            [project],
-            |row| row.get(0),
-        )?)
+        Ok(self.fix_slot_holders(project)?.len() as u32)
     }
 
     /// Rows of a project waiting for a fix task, in admission order: open, fixable, settled, not

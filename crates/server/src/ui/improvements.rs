@@ -5,7 +5,7 @@
 //! fix tasks and event labels for a task's activity.
 
 use super::*;
-use artidezi_orchestrator::improvement_view::{self, Badge, RowView, Standings};
+use artidezi_orchestrator::improvement_view::{self, Badge, Part, Reason, RowView, Standings};
 use artidezi_orchestrator::state::StateAccess;
 
 /// A row of an assessing task's Improvements panel.
@@ -202,6 +202,36 @@ fn pr_link(mr: &PublishedMergeRequest) -> String {
     )
 }
 
+/// A reason with the tasks and forge pages it names linked.
+fn reason_html(reason: &Reason) -> String {
+    let mut html = String::from("<span>");
+    for part in &reason.0 {
+        match part {
+            Part::Text(text) => html.push_str(&e(text)),
+            Part::Task(text, number) => write!(
+                html,
+                r#"<a class="text-link" href="/tasks/{number}">{}</a>"#,
+                e(text)
+            )
+            .unwrap(),
+            Part::Url(text, link)
+                if link.starts_with("https://") || link.starts_with("http://") =>
+            {
+                write!(
+                    html,
+                    r#"<a class="text-link" href="{}" target="_blank" rel="noopener noreferrer">{}</a>"#,
+                    e(link),
+                    e(text)
+                )
+                .unwrap()
+            }
+            Part::Url(text, _) => html.push_str(&e(text)),
+        }
+    }
+    html.push_str("</span>");
+    html
+}
+
 fn task_link(task: &Task) -> String {
     format!(
         r#"<a class="text-link" href="/tasks/{0}">Task #{0}</a>"#,
@@ -243,7 +273,7 @@ pub(in super::super) fn fix_line(view: &RowView) -> String {
             None => vec![],
         },
         (Badge::Waiting(reason), ImprovementIssueState::Open) => {
-            let mut parts = vec![e(reason)];
+            let mut parts = vec![reason_html(reason)];
             parts.extend(pr.map(pr_link));
             parts.push(task);
             parts
@@ -416,7 +446,7 @@ pub(in super::super) fn origin_row(origin: &FixOrigin) -> String {
 /// ended, such as Fixed.
 fn standing(view: &RowView) -> (&'static str, &'static str, &'static str, String) {
     match &view.badge {
-        Badge::Waiting(reason) => ("closed", "clock", "Waiting", reason.clone()),
+        Badge::Waiting(reason) => ("closed", "clock", "Waiting", reason.text()),
         Badge::FixInProgress => (
             "working",
             "clock",
