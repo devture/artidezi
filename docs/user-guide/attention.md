@@ -245,9 +245,10 @@ Each line says what is needed, links to the item, quotes its title and gives its
 from the forge or a task and are untrusted: they are shortened and shown as plain text, and web
 addresses, host names and IP addresses in them are broken up so that mail clients do not turn them
 into links: their dots become `⋅` and the colon after a scheme becomes `∶`, as in
-`https∶//example⋅com/…` or `mailto∶…`. File names such as `README⋅md` and four-part versions such
-as `1⋅2⋅3⋅4` are broken up the same way. These characters only look like a dot and a
-colon; unlike `example[.]com`, spam filters do not take them for a hidden link.
+`https∶//example⋅com/…` or `mailto∶…`, and a link without a scheme such as `//example.com` starts
+with `∕`. File names such as `README⋅md` and four-part versions such as `1⋅2⋅3⋅4` are broken up
+the same way. These characters only look like a dot, a colon and a slash; unlike `example[.]com`,
+spam filters do not take them for a hidden link.
 
 Daily and weekly runs follow your time zone through daylight-saving changes: a time that does not
 exist that day (02:30 when clocks jump from 02:00 to 03:00) runs an hour later, and a time that

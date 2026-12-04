@@ -91,6 +91,10 @@ const HOST_DOT: char = '\u{22C5}';
 /// What replaces the colon after a scheme: U+2236 RATIO, for the same reasons.
 const SCHEME_COLON: char = '\u{2236}';
 
+/// What replaces the first slash of a protocol-relative `//host`: U+2215 DIVISION SLASH, for the
+/// same reasons.
+const RELATIVE_SLASH: char = '\u{2215}';
+
 /// Schemes that linkifiers recognize even without `//`, such as `mailto:` or `http:192.0.2.1`.
 const SCHEMES: &[&str] = &[
     "callto",
@@ -132,13 +136,15 @@ fn is_dot(c: char) -> bool {
     matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}')
 }
 
-/// Breaks up schemes: the colon of any `scheme://`, and of a known scheme ([`SCHEMES`], in any
-/// case) that something other than whitespace follows, becomes [`SCHEME_COLON`]. "Data: none"
-/// stays as it is.
+/// Breaks up schemes: the colon of any `scheme://` (any `://`, whatever the scheme's characters),
+/// and of a known scheme ([`SCHEMES`], in any case) that something other than whitespace follows,
+/// becomes [`SCHEME_COLON`]. "Data: none" stays as it is. A protocol-relative `//host` starts with
+/// [`RELATIVE_SLASH`] instead.
 fn defang_schemes(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     for (index, &c) in chars.iter().enumerate() {
+        let slashes = chars.get(index + 1..index + 3) == Some(&['/', '/']);
         let broken = c == ':' && {
             let start = chars[..index]
                 .iter()
@@ -146,12 +152,26 @@ fn defang_schemes(text: &str) -> String {
                 .map_or(0, |before| before + 1);
             let scheme: String = chars[start..index].iter().collect();
             let bounded = start == 0 || !chars[start - 1].is_ascii_alphanumeric();
-            let slashes = chars.get(index + 1..index + 3) == Some(&['/', '/']);
             let followed = chars.get(index + 1).is_some_and(|c| !c.is_whitespace());
-            (start < index && slashes)
+            slashes
                 || (bounded && followed && SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()))
         };
-        out.push(if broken { SCHEME_COLON } else { c });
+        // `//host` without a scheme and not inside a word or path: a protocol-relative link.
+        let relative = c == '/'
+            && chars.get(index + 1) == Some(&'/')
+            && chars
+                .get(index + 2)
+                .is_some_and(|c| c.is_alphanumeric() || *c == '[')
+            && (index == 0
+                || !(chars[index - 1].is_alphanumeric()
+                    || matches!(chars[index - 1], ':' | '/' | SCHEME_COLON)));
+        out.push(if broken {
+            SCHEME_COLON
+        } else if relative {
+            RELATIVE_SLASH
+        } else {
+            c
+        });
     }
     out
 }
@@ -558,6 +578,15 @@ mod defang_tests {
             ("(javascript:alert(1))", "(javascript∶alert(1))"),
             ("data:text/html,x", "data∶text/html,x"),
             ("custom+app://x", "custom+app∶//x"),
+            ("custom2://host", "custom2∶//host"),
+            ("a.b-c.1://host", "a.b-c.1∶//host"),
+            ("x ://host", "x ∶//host"),
+            // Protocol-relative links.
+            ("See //evil.example/x", "See ∕/evil⋅example/x"),
+            ("//[2001:db8::1]:8080/x", "∕/[2001:db8::1]:8080/x"),
+            ("(//localhost/x)", "(∕/localhost/x)"),
+            ("a // comment", "a // comment"),
+            ("path a/b//c", "path a/b//c"),
         ] {
             assert_eq!(untrusted(input, 200), expected, "{input}");
         }
