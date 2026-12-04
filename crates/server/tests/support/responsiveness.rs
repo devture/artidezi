@@ -79,6 +79,15 @@ impl ForgeAdapter for GatedForge {
     ) -> artidezi_forge::Result<Vec<Issue>> {
         self.inner.list_open_issues_with_label(remote, label)
     }
+    fn list_closed_issues_with_label(
+        &self,
+        remote: &str,
+        label: &str,
+        since: Timestamp,
+    ) -> artidezi_forge::Result<Vec<Issue>> {
+        self.inner
+            .list_closed_issues_with_label(remote, label, since)
+    }
     fn get_issue(&self, remote: &str, number: u64) -> artidezi_forge::Result<IssueLookup> {
         self.inner.get_issue(remote, number)
     }

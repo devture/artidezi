@@ -1229,6 +1229,39 @@ impl ForgeAdapter for ForgejoForge {
         Ok(issues)
     }
 
+    fn list_closed_issues_with_label(
+        &self,
+        remote: &str,
+        label: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        let (owner, repo) = Self::split(remote)?;
+        if self.label_id(owner, repo, label)?.is_none() {
+            return Ok(Vec::new());
+        }
+        // `since` compares the update time, which a close moves to the closing time or later.
+        let records: Vec<IssueRecord> = self.get_all_stable(
+            &format!(
+                "/repos/{owner}/{repo}/issues?state=closed&type=issues&labels={}&since={}",
+                crate::encode_component(label),
+                crate::query_day(since)
+            ),
+            |record: &IssueRecord| (record.number, record.updated_at),
+        )?;
+        let mut seen = BTreeSet::new();
+        let mut issues = Vec::new();
+        for record in records {
+            if record.pull_request.is_some() || !seen.insert(record.number) {
+                continue;
+            }
+            let issue = record.into_issue()?;
+            if issue.closed_at().is_some_and(|at| at >= since) && issue.has_label(label) {
+                issues.push(issue);
+            }
+        }
+        Ok(issues)
+    }
+
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
         let (owner, repo) = Self::split(remote)?;
         let path = format!("/repos/{owner}/{repo}/issues/{number}");
@@ -2054,6 +2087,70 @@ mod tests {
             2
         );
         assert_eq!(requested.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn closed_issue_listings_keep_issues_closed_since_and_stay_complete() {
+        let label = "artidezi-improvement";
+        let since = Timestamp::parse_rfc3339("2026-01-02T00:00:00Z").unwrap();
+        let closed = |numbers: &mut dyn Iterator<Item = u64>| {
+            json!(
+                numbers
+                    .map(|n| issue_record(n, "artidezi", "closed", &[label]))
+                    .collect::<Vec<_>>()
+            )
+        };
+        let page = |n: u32| {
+            format!(
+                "/api/v1/repos/o/r/issues?state=closed&type=issues&labels={label}&since=2026-01-02T00:00:00Z&limit=50&page={n}"
+            )
+        };
+        // #1 closed before `since`, updated since; #2 lost its label; #3 is listed although open.
+        let mut first = closed(&mut (1..=50));
+        first[0]["closed_at"] = json!("2026-01-01T00:00:00Z");
+        first[1]["labels"] = json!([]);
+        first[2] = issue_record(3, "artidezi", "open", &[label]);
+        // Page one changes between its reads: the listing starts over.
+        let mut changed = first.clone();
+        changed[4]["updated_at"] = json!("2026-01-03T00:00:00Z");
+        let (url, requested) = serve_sequences(vec![
+            (
+                "/api/v1/repos/o/r/labels?limit=50&page=1".into(),
+                vec![(1, json!([{"id": 1, "name": label}]))],
+            ),
+            (page(1), vec![(51, first), (51, changed)]),
+            (page(2), vec![(51, closed(&mut [51].into_iter()))]),
+        ]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        let listed: Vec<u64> = forge
+            .list_closed_issues_with_label("o/r", label, since)
+            .unwrap()
+            .iter()
+            .map(|issue| issue.number)
+            .collect();
+        assert_eq!(listed, (4..=51).collect::<Vec<_>>());
+        let pages: Vec<String> = requested
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.contains("/issues?"))
+            .cloned()
+            .collect();
+        assert_eq!(pages, [1, 2, 1, 1, 2, 1, 2].map(page));
+
+        // A label that does not exist lists nothing, without a filter Forgejo would ignore.
+        let (url, requested) = serve_sequences(vec![(
+            "/api/v1/repos/o/r/labels?limit=50&page=1".into(),
+            vec![(0, json!([]))],
+        )]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        assert!(
+            forge
+                .list_closed_issues_with_label("o/r", label, since)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(requested.lock().unwrap().len(), 1);
     }
 
     fn issue_record(number: u64, login: &str, state: &str, labels: &[&str]) -> Value {

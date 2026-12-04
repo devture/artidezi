@@ -470,11 +470,20 @@ fn reply(r: &Request, state: &mut State) -> Reply {
                 issue["closed_at"] = if open { Value::Null } else { now.clone() };
                 issue["updated_at"] = now;
             }
-            let open_only = query(path, "state") == "open";
+            let wanted = query(path, "state");
+            let since = path
+                .contains("since=")
+                .then(|| Timestamp::parse_rfc3339(query(path, "since")).unwrap());
             let issues: Vec<Value> = state
                 .issues
                 .values()
-                .filter(|issue| !open_only || issue["state"] == "open")
+                .filter(|issue| wanted == "all" || issue["state"] == wanted)
+                .filter(|issue| {
+                    since.is_none_or(|since| {
+                        Timestamp::parse_rfc3339(issue["updated_at"].as_str().unwrap()).unwrap()
+                            >= since
+                    })
+                })
                 .skip((page - 1) * 100)
                 .take(100)
                 .cloned()
@@ -504,6 +513,7 @@ fn reply(r: &Request, state: &mut State) -> Reply {
             let issue = state.issues.get_mut(&number).unwrap();
             issue["state"] = r.body["state"].clone();
             issue["closed_at"] = json!(Timestamp::now().to_rfc3339());
+            issue["updated_at"] = issue["closed_at"].clone();
             issue.clone()
         }
         ("GET", path) if issue_number(path, state).is_some() && path.contains("/comments?") => {

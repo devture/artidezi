@@ -951,6 +951,31 @@ impl crate::ImprovementClient for ImprovementLane<'_> {
                     .collect())
             })
     }
+    fn list_closed_issues_with_label(
+        &self,
+        remote: &str,
+        label: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        // `since` compares the update time, which a close moves to the closing time or later.
+        // Oldest first, as above.
+        let path = format!(
+            "/repos/{remote}/issues?state=closed&labels={}&since={}&sort=created&direction=asc",
+            crate::encode_component(label),
+            crate::query_day(since)
+        );
+        self.forge
+            .issue_read(remote, self.deadline.clone(), |reader| {
+                Ok(self
+                    .forge
+                    .issue_pages(reader, &path)?
+                    .into_iter()
+                    .filter(|issue| {
+                        issue.closed_at().is_some_and(|at| at >= since) && issue.has_label(label)
+                    })
+                    .collect())
+            })
+    }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
         if number == 0 {
             return Err(invalid("issue number must be positive"));
@@ -1689,6 +1714,15 @@ impl ForgeAdapter for GithubForge {
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
         self.lane(Deadline::NONE)
             .list_open_issues_with_label(remote, label)
+    }
+    fn list_closed_issues_with_label(
+        &self,
+        remote: &str,
+        label: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        self.lane(Deadline::NONE)
+            .list_closed_issues_with_label(remote, label, since)
     }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
         self.lane(Deadline::NONE).get_issue(remote, number)

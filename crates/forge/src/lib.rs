@@ -418,6 +418,14 @@ impl Issue {
             .iter()
             .any(|name| name.to_lowercase() == label.to_lowercase())
     }
+
+    /// When the issue closed, if it is closed.
+    pub fn closed_at(&self) -> Option<Timestamp> {
+        match self.state {
+            IssueState::Open => None,
+            IssueState::Closed { at } => Some(at),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -556,6 +564,13 @@ pub fn bot_login_suffix(login: &str) -> bool {
 /// escaping. Truncating only moves it earlier, and listings from it include their start.
 pub(crate) fn query_time(at: Timestamp) -> String {
     at.as_jiff().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// The start of `at`'s UTC day as a query time: a cutoff that stays the same all day, so repeated
+/// listings request the same URL and conditional requests can reuse earlier responses. Callers
+/// filter by the exact time themselves.
+pub(crate) fn query_day(at: Timestamp) -> String {
+    at.as_jiff().strftime("%Y-%m-%dT00:00:00Z").to_string()
 }
 
 /// The issue or pull request number at the end of an API or web URL.
@@ -884,6 +899,20 @@ pub trait ForgeAdapter: Send + Sync {
             "this forge adapter does not read issues".into(),
         ))
     }
+    /// Every closed issue carrying `label` that closed at or after `since`, without pull
+    /// requests. Closing an issue updates it, so forges list those updated since then and keep
+    /// the ones that closed since. The listing must be complete, or the call fails; one too large
+    /// for a single read is `TooLarge`.
+    fn list_closed_issues_with_label(
+        &self,
+        _remote: &str,
+        _label: &str,
+        _since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter does not read issues".into(),
+        ))
+    }
     /// One issue, in any state. A pull request with this number is an error.
     fn get_issue(&self, _remote: &str, _number: u64) -> Result<IssueLookup> {
         Err(ForgeError::Unsupported(
@@ -961,6 +990,12 @@ pub trait ImprovementClient {
     fn list_reviews(&self, remote: &str, number: u64) -> Result<Vec<MergeRequestReview>>;
     fn proposals_for_branch(&self, remote: &str, branch: &str) -> Result<Vec<MergeRequestInfo>>;
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>>;
+    fn list_closed_issues_with_label(
+        &self,
+        remote: &str,
+        label: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>>;
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup>;
     fn find_own_issues_with_marker(
         &self,
@@ -1022,6 +1057,16 @@ where
         self.1.check()?;
         self.1
             .bound(self.0.list_open_issues_with_label(remote, label))
+    }
+    fn list_closed_issues_with_label(
+        &self,
+        remote: &str,
+        label: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        self.1.check()?;
+        self.1
+            .bound(self.0.list_closed_issues_with_label(remote, label, since))
     }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
         self.1.check()?;

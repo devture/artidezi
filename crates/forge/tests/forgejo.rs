@@ -1023,6 +1023,30 @@ fn forgejo_improvement_issue_contract() {
         panic!("closed issue unreadable");
     };
     assert!(matches!(read.state, IssueState::Closed { .. }) && read.has_label(label));
+    // The closed listing has it while it closed since the given time, and only then.
+    let closed_at = closed.closed_at().unwrap();
+    let recently_closed = forge
+        .list_closed_issues_with_label(&remote, label, planned)
+        .unwrap();
+    assert_eq!(
+        recently_closed
+            .iter()
+            .map(|issue| issue.number)
+            .collect::<Vec<_>>(),
+        vec![first.number]
+    );
+    assert!(
+        forge
+            .list_closed_issues_with_label(&remote, label, closed_at + SignedDuration::from_secs(5))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        forge
+            .list_closed_issues_with_label(&remote, "missing-label", planned)
+            .unwrap()
+            .is_empty()
+    );
     api_as(
         &url,
         &token,

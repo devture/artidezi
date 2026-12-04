@@ -767,6 +767,31 @@ impl ForgeAdapter for FakeForge {
         }
         Ok(issues)
     }
+    fn list_closed_issues_with_label(
+        &self,
+        remote: &str,
+        label: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        self.issue_read()?;
+        let state = self.observe(remote)?;
+        let issues: Vec<Issue> = state
+            .issues
+            .iter()
+            .filter(|((r, _), issue)| {
+                r == remote
+                    && issue.closed_at().is_some_and(|at| at >= since)
+                    && issue.has_label(label)
+            })
+            .map(|(_, issue)| issue.clone())
+            .collect();
+        if issues.len() > OBSERVATION_LISTING_LIMIT {
+            return Err(ForgeError::TooLarge(format!(
+                "issues: more than {OBSERVATION_LISTING_LIMIT} entries; too large to read"
+            )));
+        }
+        Ok(issues)
+    }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
         self.issue_read()?;
         let state = self.observe(remote)?;
@@ -1288,6 +1313,14 @@ impl ImprovementClient for FakeLane {
     fn list_open_issues_with_label(&self, remote: &str, label: &str) -> Result<Vec<Issue>> {
         self.0.list_open_issues_with_label(remote, label)
     }
+    fn list_closed_issues_with_label(
+        &self,
+        remote: &str,
+        label: &str,
+        since: Timestamp,
+    ) -> Result<Vec<Issue>> {
+        self.0.list_closed_issues_with_label(remote, label, since)
+    }
     fn get_issue(&self, remote: &str, number: u64) -> Result<IssueLookup> {
         self.0.get_issue(remote, number)
     }
@@ -1478,6 +1511,21 @@ mod tests {
         assert!(matches!(closed.state, IssueState::Closed { .. }));
         // Closing again writes nothing and reports it closed.
         assert_eq!(forge.close_issue("org/app", opened.number).unwrap(), closed);
+        // The closed listing has it while it closed since the given time.
+        let closed_at = closed.closed_at().unwrap();
+        let recently_closed = |since| {
+            forge
+                .list_closed_issues_with_label("org/app", "artidezi-improvement", since)
+                .unwrap()
+                .iter()
+                .map(|issue| issue.number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(recently_closed(closed_at), vec![opened.number]);
+        assert!(
+            recently_closed(closed_at + artidezi_contract::time::SignedDuration::from_secs(1))
+                .is_empty()
+        );
         assert_eq!(
             forge
                 .list_open_issues_with_label("org/app", "artidezi-improvement")

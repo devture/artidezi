@@ -1588,6 +1588,58 @@ fn paged_issue_listings_start_over_when_an_earlier_page_changes() {
 }
 
 #[test]
+fn closed_issue_listings_keep_issues_closed_since_and_stay_complete() {
+    let fixture = fixture();
+    fixture.state.lock().unwrap().issue_write_permission = true;
+    let forge = fixture
+        .forge()
+        .with_issue_writes(["org/app".to_owned()].into_iter().collect())
+        .unwrap();
+    let since = Timestamp::now() - SignedDuration::from_secs(60);
+    let opened: Vec<u64> = (1..=103)
+        .map(|n| forge.create_issue("org/app", &new_issue(n)).unwrap().number)
+        .collect();
+    for number in &opened[..102] {
+        forge.close_issue("org/app", *number).unwrap();
+    }
+    {
+        let mut state = fixture.state.lock().unwrap();
+        // Closed before `since` but updated after it, as a later comment would: left out.
+        state.issues.get_mut(&opened[1]).unwrap()["closed_at"] = json!("2026-01-01T00:00:00Z");
+        // Closed and last updated before `since`: not even listed.
+        let old = state.issues.get_mut(&opened[2]).unwrap();
+        old["closed_at"] = json!("2026-01-01T00:00:00Z");
+        old["updated_at"] = json!("2026-01-01T00:00:00Z");
+        // Closed without the label.
+        state.issues.get_mut(&opened[3]).unwrap()["labels"] = json!([]);
+        // Reopened between the first two page requests: page two shifts, so the read starts over.
+        let next = state.issue_listings;
+        state.set_before_issue_listing = vec![(next + 2, opened[0], true)];
+    }
+    let listed: Vec<u64> = forge
+        .list_closed_issues_with_label("org/app", "artidezi-improvement", since)
+        .unwrap()
+        .iter()
+        .map(|issue| issue.number)
+        .collect();
+    assert_eq!(listed, opened[4..102]);
+    let state = fixture.state.lock().unwrap();
+    let paths: Vec<&str> = state
+        .requests
+        .iter()
+        .filter(|r| r.path.starts_with("/repos/org/app/issues?"))
+        .map(|r| r.path.as_str())
+        .collect();
+    assert!(paths.iter().all(|path| {
+        // The cutoff is the start of its UTC day, so the URL stays the same all day.
+        path.contains("state=closed&labels=artidezi-improvement&since=")
+            && path.contains("T00:00:00Z&sort=created&direction=asc")
+    }));
+    // Pages 1, 2, page 1 again (changed), then 1, 2 and both again (unchanged).
+    assert_eq!(paths.len(), 7);
+}
+
+#[test]
 fn the_latest_issue_comments_are_read_from_the_last_pages_only() {
     let fixture = fixture();
     fixture.state.lock().unwrap().issue_write_permission = true;
