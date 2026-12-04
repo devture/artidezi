@@ -204,7 +204,10 @@ async fn assessments_show_their_improvements_and_fix_tasks_link_back() {
     assert!(at(r#"id="improvements""#) < at(r#"id="results""#));
     // The activity names the new events.
     assert!(detail.contains("2 improvement findings recorded"));
-    assert!(detail.contains(&format!("Improvement issue #{first} opened")));
+    assert!(detail.contains(&format!(
+        r##"Improvement issue</a> <a class="text-link" href="#finding-{}">#{first}</a> opened"##,
+        issues[0].finding_id
+    )));
 
     let fix = admit_fix(&w, &issues[0]);
     let mr = publish_fix(&w, &fix, 45);
@@ -267,6 +270,14 @@ async fn rows_waiting_for_a_fix_slot_name_what_holds_it() {
     assert!(
         row_of(&detail, &issues[1].finding_id).contains(&format!(
             r#"Waiting for a fix slot: <a class="text-link" href="http://fake.invalid/org/role/pulls/45" target="_blank" rel="noopener noreferrer">fix PR #45</a> for #{first} is open"#
+        )),
+        "{detail}"
+    );
+    // The Activity names the issue each fix event belongs to, linked to its row.
+    assert!(
+        detail.contains(&format!(
+            r##"Fix task started for</a> <a class="text-link" href="#finding-{}">#{first}</a>"##,
+            issues[0].finding_id
         )),
         "{detail}"
     );

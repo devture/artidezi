@@ -162,7 +162,9 @@ instead:
 | **Dropped as superseded** | The assessment was retired before its verdict was delivered; the next one reports the debt again |
 
 A task offered the feature that found nothing says "None found" with the level; one whose findings
-were not offered, did not arrive or were rejected says why. A fix task links to its issue and the
+were not offered, did not arrive or were rejected says why. The assessment's Activity names the
+issue each issue and fix event belongs to, such as "Fix task started for #16", linked to its row in
+the panel. A fix task links to its issue and the
 assessment it came from ("Fixes #12 · found in Task #31").
 
 The **Improvements** page in the navigation lists every issue ArtiDezi opened in the projects you

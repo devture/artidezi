@@ -1412,15 +1412,28 @@ pub(super) fn detail(
     }
     body.push_str("</div>");
     body.push_str(r#"<section class="panel activity" id="activity"><header class="card-header"><h2>Activity</h2></header><ol>"#);
+    let event_issues = detail
+        .improvements
+        .as_ref()
+        .map(|improvements| improvements.event_issues())
+        .unwrap_or_default();
     for event in detail.events.iter().rev().take(50) {
-        if let Some((label, tone)) = improvements::event_label(event) {
+        let finding = event.payload["finding_id"].as_str();
+        let issue = finding.and_then(|finding| {
+            event_issues
+                .get(finding)
+                .map(|reference| (reference.as_str(), finding))
+        });
+        if let Some((label, tone)) =
+            improvements::event_label(event, issue.map(|(reference, _)| reference))
+        {
             let symbol = match tone {
                 "success" => "check",
                 "attention" => "alert",
                 "progress" => "clock",
                 _ => "tasks",
             };
-            write!(body, r##"<li class="event-{tone}" id="event-{}"><span class="timeline-icon">{}</span><div><a class="event-link" href="/tasks/{}/events/{}" title="View event details"><strong>{}</strong></a><span>{} · {}</span></div></li>"##, event.id, icon(symbol), task.number, event.id, e(&label), e(&event.actor), time(&event.at, &token.access.timezone)).unwrap();
+            write!(body, r##"<li class="event-{tone}" id="event-{}"><span class="timeline-icon">{}</span><div>{}<span>{} · {}</span></div></li>"##, event.id, icon(symbol), improvements::event_label_html(&label, issue, &format!("/tasks/{}/events/{}", task.number, event.id)), e(&event.actor), time(&event.at, &token.access.timezone)).unwrap();
             continue;
         }
         let label = match event.kind.as_str() {
@@ -1517,7 +1530,7 @@ pub(super) fn detail(
             }
             _ => ("neutral", "tasks"),
         };
-        write!(body, r##"<li class="event-{tone}" id="event-{}"><span class="timeline-icon">{}</span><div><a class="event-link" href="/tasks/{}/events/{}" title="View event details"><strong>{}</strong></a><span>{} · {}</span></div></li>"##, event.id, icon(symbol), task.number, event.id, e(&label), e(&event.actor), time(&event.at, &token.access.timezone)).unwrap();
+        write!(body, r##"<li class="event-{tone}" id="event-{}"><span class="timeline-icon">{}</span><div>{}<span>{} · {}</span></div></li>"##, event.id, icon(symbol), improvements::event_label_html(&label, issue, &format!("/tasks/{}/events/{}", task.number, event.id)), e(&event.actor), time(&event.at, &token.access.timezone)).unwrap();
     }
     body.push_str("</ol></section></div>");
     task_shell(task, token, None, &body)

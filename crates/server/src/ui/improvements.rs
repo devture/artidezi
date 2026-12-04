@@ -7,6 +7,7 @@
 use super::*;
 use artidezi_orchestrator::improvement_view::{self, Badge, Part, Reason, RowView, Standings};
 use artidezi_orchestrator::state::StateAccess;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A row of an assessing task's Improvements panel.
 pub(in super::super) struct PanelRow {
@@ -716,9 +717,43 @@ fn issue_ref(event: &Event) -> String {
         .map_or_else(String::new, |number| format!(" #{number}"))
 }
 
-/// The activity label and tone of an improvement or fix event; `None` for other events.
-pub(in super::super) fn event_label(event: &Event) -> Option<(String, &'static str)> {
-    let issue = issue_ref(event);
+impl TaskImprovements {
+    /// How the Activity names the issue of each row, by finding ID: `#N`, with the repository when
+    /// the rows span several. Rows without an issue are left out.
+    pub(in super::super) fn event_issues(&self) -> BTreeMap<String, String> {
+        let remotes: BTreeSet<_> = self
+            .rows
+            .iter()
+            .map(|row| row.view.row.remote.to_lowercase())
+            .collect();
+        self.rows
+            .iter()
+            .filter_map(|row| {
+                let row = &row.view.row;
+                let number = row.issue_number.or(row.covered_issue)?;
+                let reference = if remotes.len() > 1 {
+                    format!("{}#{number}", row.remote)
+                } else {
+                    format!("#{number}")
+                };
+                Some((row.finding_id.clone(), reference))
+            })
+            .collect()
+    }
+}
+
+/// The activity label and tone of an improvement or fix event; `None` for other events. `issue`
+/// names the issue of the row the event is about, when the event belongs to one, as
+/// [`TaskImprovements::event_issues`] does.
+pub(in super::super) fn event_label(
+    event: &Event,
+    issue: Option<&str>,
+) -> Option<(String, &'static str)> {
+    // The PR or issue number the event itself records.
+    let number = issue_ref(event);
+    // The row's issue: what the event records, unless the row names it.
+    let issue_or_number = issue.map_or_else(|| number.clone(), |issue| format!(" {issue}"));
+    let of = issue.map_or_else(String::new, |issue| format!(" for {issue}"));
     let (label, tone) = match event.kind.as_str() {
         "improvement.not_offered" => ("Improvement findings not offered".to_owned(), "neutral"),
         "improvement.findings_received" => ("Improvement findings received".into(), "neutral"),
@@ -740,13 +775,21 @@ pub(in super::super) fn event_label(event: &Event) -> Option<(String, &'static s
             "Improvement findings ignored for this outcome".into(),
             "neutral",
         ),
-        "improvement.issue_planned" => ("Improvement issue prepared".into(), "neutral"),
-        "improvement.issue_opened" => (format!("Improvement issue{issue} opened"), "success"),
-        "improvement.covered" => (format!("Finding already covered by{issue}"), "neutral"),
-        "improvement.comment_planned" => ("Evidence comment prepared".into(), "neutral"),
-        "improvement.comment_posted" => (format!("New evidence added to{issue}"), "success"),
+        "improvement.issue_planned" => (format!("Improvement issue prepared{of}"), "neutral"),
+        "improvement.issue_opened" => (
+            format!("Improvement issue{issue_or_number} opened"),
+            "success",
+        ),
+        "improvement.covered" => (
+            format!("Finding already covered by{issue_or_number}"),
+            "neutral",
+        ),
+        "improvement.comment_planned" => (format!("Evidence comment prepared{of}"), "neutral"),
+        "improvement.comment_posted" => {
+            (format!("New evidence added to{issue_or_number}"), "success")
+        }
         "improvement.duplicate_title" => (
-            format!("Finding skipped: open issue{issue} has the same title"),
+            format!("Finding skipped: open issue{number} has the same title"),
             "neutral",
         ),
         "improvement.superseded" if event.payload["delivery"] == "unconfirmed" => (
@@ -757,10 +800,10 @@ pub(in super::super) fn event_label(event: &Event) -> Option<(String, &'static s
             "Findings dropped: the assessment was retired before its verdict".into(),
             "neutral",
         ),
-        "improvement.write_refused" => ("Improvement write refused".into(), "attention"),
+        "improvement.write_refused" => (format!("Improvement write refused{of}"), "attention"),
         "improvement.issue_failed" => ("Opening an improvement issue failed".into(), "attention"),
         "improvement.issue_conflict" | "improvement.comment_conflict" => (
-            "A finding's marker is on an unexpected forge item".into(),
+            format!("A finding's marker is on an unexpected forge item{of}"),
             "attention",
         ),
         "improvement.retry_scheduled" => (
@@ -775,41 +818,101 @@ pub(in super::super) fn event_label(event: &Event) -> Option<(String, &'static s
             "neutral",
         ),
         "improvement.delivery_settled" => ("Change landed; fixes queued".into(), "success"),
-        "improvement.issue_closed" => (format!("Improvement issue{issue} closed"), "neutral"),
-        "improvement.issue_unlabelled" => (
-            format!("Improvement issue{issue} lost its label"),
+        "improvement.issue_closed" => (
+            format!("Improvement issue{issue_or_number} closed"),
             "neutral",
         ),
-        "improvement.issue_gone" => (format!("Improvement issue{issue} was deleted"), "neutral"),
+        "improvement.issue_unlabelled" => (
+            format!("Improvement issue{issue_or_number} lost its label"),
+            "neutral",
+        ),
+        "improvement.issue_gone" => (
+            format!("Improvement issue{issue_or_number} was deleted"),
+            "neutral",
+        ),
         "improvement.fix_left_open" => (
-            format!("Fix PR{issue} left open: someone else changed it"),
+            format!("Fix PR{number}{of} left open: someone else changed it"),
             "attention",
         ),
-        "fix.admitted" => ("Fix task started".into(), "progress"),
-        "fix.retry_requested" => ("Fix requested again".into(), "progress"),
-        "fix.merged" => ("Fix PR merged".into(), "success"),
-        "fix.declined" => (format!("Fix PR{issue} closed without merging"), "attention"),
-        "fix.no_longer_applies" => ("Fix no longer applies".into(), "neutral"),
-        "fix.issue_comment_planned" => ("Issue comment prepared".into(), "neutral"),
-        "fix.issue_commented" => (format!("Commented on issue{issue}"), "neutral"),
-        "fix.issue_close_planned" => ("Issue close prepared".into(), "neutral"),
-        "fix.issue_close_failed" => ("Closing the issue failed".into(), "attention"),
-        "fix.issue_close_refused" => ("Closing the issue was refused".into(), "attention"),
+        "fix.admitted" => (format!("Fix task started{of}"), "progress"),
+        "fix.retry_requested" => (format!("Fix requested again{of}"), "progress"),
+        "fix.merged" => (format!("Fix PR{of} merged"), "success"),
+        "fix.declined" => (
+            format!("Fix PR{number}{of} closed without merging"),
+            "attention",
+        ),
+        "fix.no_longer_applies" => (format!("Fix{of} no longer applies"), "neutral"),
+        "fix.issue_comment_planned" => (format!("Issue comment prepared{of}"), "neutral"),
+        "fix.issue_commented" => (format!("Commented on issue{issue_or_number}"), "neutral"),
+        "fix.issue_close_planned" => (format!("Issue close prepared{of}"), "neutral"),
+        "fix.issue_close_failed" if issue_or_number.is_empty() => {
+            ("Closing the issue failed".into(), "attention")
+        }
+        "fix.issue_close_failed" => (
+            format!("Closing issue{issue_or_number} failed"),
+            "attention",
+        ),
+        "fix.issue_close_refused" if issue_or_number.is_empty() => {
+            ("Closing the issue was refused".into(), "attention")
+        }
+        "fix.issue_close_refused" => (
+            format!("Closing issue{issue_or_number} was refused"),
+            "attention",
+        ),
         "fix.close_planned" => ("Fix PR close prepared".into(), "neutral"),
         "fix.close_conflict" => (
-            format!("Fix PR{issue} left open: someone else changed it"),
+            format!("Fix PR{number} left open: someone else changed it"),
             "attention",
         ),
         "fix.conflict_revision" => (
             "Fix revised after a conflict with its target".into(),
             "progress",
         ),
-        "fix.needs_attention" => (format!("Fix PR{issue} waits for a person"), "attention"),
+        "fix.needs_attention" => (format!("Fix PR{number} waits for a person"), "attention"),
         "fix.publication_recovered" => ("Fix PR publication checked".into(), "neutral"),
         "fix.retired" => ("Fix retired: its issue ended".into(), "neutral"),
         _ => return None,
     };
     Some((label, tone))
+}
+
+/// An Activity label as HTML, its row's issue linked to the row in the Improvements panel and
+/// the rest to the event's details.
+pub(in super::super) fn event_label_html(
+    label: &str,
+    issue: Option<(&str, &str)>,
+    details: &str,
+) -> String {
+    let details_link = |text: &str| {
+        format!(
+            r#"<a class="event-link" href="{}" title="View event details">{}</a>"#,
+            e(details),
+            e(text)
+        )
+    };
+    // The issue, where no digit continues it: `#1` is not in `#12`.
+    let found = issue.and_then(|(reference, finding)| {
+        label.match_indices(reference).find_map(|(at, _)| {
+            let after = &label[at + reference.len()..];
+            (!after.starts_with(|c: char| c.is_ascii_digit())).then_some((at, reference, finding))
+        })
+    });
+    let Some((at, reference, finding)) = found else {
+        return format!(
+            r#"<a class="event-link" href="{}" title="View event details"><strong>{}</strong></a>"#,
+            e(details),
+            e(label)
+        );
+    };
+    let (before, after) = (&label[..at], &label[at + reference.len()..]);
+    format!(
+        r##"<strong>{}{}<a class="text-link" href="#finding-{}">{}</a>{}</strong>"##,
+        details_link(before.trim_end()),
+        if before.ends_with(' ') { " " } else { "" },
+        e(finding),
+        e(reference),
+        e(after)
+    )
 }
 
 #[cfg(test)]
@@ -830,7 +933,7 @@ mod tests {
 
     #[test]
     fn improvement_and_fix_events_have_labels() {
-        let label = |kind: &str, payload| event_label(&event(kind, payload)).unwrap();
+        let label = |kind: &str, payload| event_label(&event(kind, payload), None).unwrap();
         assert_eq!(
             label(
                 "improvement.issue_opened",
@@ -858,6 +961,88 @@ mod tests {
             .0,
             "Change closed without landing; fixes queued"
         );
-        assert!(event_label(&event("task.created", serde_json::json!({}))).is_none());
+        assert!(event_label(&event("task.created", serde_json::json!({})), None).is_none());
+    }
+
+    #[test]
+    fn events_of_a_row_name_its_issue() {
+        let label =
+            |kind: &str, payload| event_label(&event(kind, payload), Some("#16")).unwrap().0;
+        let finding = serde_json::json!({"finding_id": "att:0"});
+        assert_eq!(
+            label("fix.admitted", finding.clone()),
+            "Fix task started for #16"
+        );
+        assert_eq!(
+            label("fix.retry_requested", finding.clone()),
+            "Fix requested again for #16"
+        );
+        assert_eq!(
+            label("fix.merged", finding.clone()),
+            "Fix PR for #16 merged"
+        );
+        assert_eq!(
+            label("fix.declined", serde_json::json!({"number": 45})),
+            "Fix PR #45 for #16 closed without merging"
+        );
+        assert_eq!(
+            label(
+                "improvement.fix_left_open",
+                serde_json::json!({"number": 45})
+            ),
+            "Fix PR #45 for #16 left open: someone else changed it"
+        );
+        assert_eq!(
+            label("fix.no_longer_applies", finding.clone()),
+            "Fix for #16 no longer applies"
+        );
+        assert_eq!(
+            label("fix.issue_close_failed", serde_json::json!({"issue": 16})),
+            "Closing issue #16 failed"
+        );
+        assert_eq!(
+            label(
+                "improvement.issue_opened",
+                serde_json::json!({"number": 16})
+            ),
+            "Improvement issue #16 opened"
+        );
+        // Without a row, the event's own number, or nothing.
+        assert_eq!(
+            event_label(
+                &event("fix.issue_close_failed", serde_json::json!({})),
+                None
+            )
+            .unwrap()
+            .0,
+            "Closing the issue failed"
+        );
+        assert_eq!(
+            event_label(&event("fix.admitted", finding), None)
+                .unwrap()
+                .0,
+            "Fix task started"
+        );
+    }
+
+    #[test]
+    fn activity_links_the_issue_to_its_row() {
+        assert_eq!(
+            event_label_html(
+                "Fix PR #45 for #1 closed without merging",
+                Some(("#1", "att:0")),
+                "/tasks/3/events/9"
+            ),
+            r##"<strong><a class="event-link" href="/tasks/3/events/9" title="View event details">Fix PR #45 for</a> <a class="text-link" href="#finding-att:0">#1</a> closed without merging</strong>"##
+        );
+        // `#1` is not in `#12`.
+        assert_eq!(
+            event_label_html(
+                "Improvement issue #12 opened",
+                Some(("#1", "att:0")),
+                "/tasks/3/events/9"
+            ),
+            r#"<a class="event-link" href="/tasks/3/events/9" title="View event details"><strong>Improvement issue #12 opened</strong></a>"#
+        );
     }
 }
