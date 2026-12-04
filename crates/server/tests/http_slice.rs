@@ -5553,3 +5553,63 @@ async fn concurrent_improvement_offers_store_only_the_kept_document() {
     assert_eq!(post(&bodies[winner]), 204);
     assert_eq!(post(&bodies[(winner + 1) % bodies.len()]), 409);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_manual_proposals_offer_retry_publication() {
+    let w = world_with_ui(Some(UiConfig::new(false))).await;
+    let (status, task) = admin(
+        &w.base_url,
+        "POST",
+        "/admin/v1/tasks",
+        Some(
+            serde_json::json!({"project": "roles", "instructions": "Record a change.", "created_by": "test-admin"}),
+        ),
+        "admin-secret",
+    );
+    assert_eq!(status, 200);
+    let task_id = task["id"].as_str().unwrap().to_owned();
+    let number = task["number"].as_u64().unwrap();
+    // Publication fails once after the worker's result is accepted.
+    w.forge.fail_next_create("org/role");
+    let worker = daemon(&w, "worker-secret");
+    assert!(
+        tokio::task::spawn_blocking(move || worker.run_once())
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let held = w
+        .state
+        .orchestrator
+        .lock()
+        .unwrap()
+        .db
+        .get_task(&task_id)
+        .unwrap();
+    assert_eq!(held.state, artidezi_store::model::TaskState::NeedsHuman);
+
+    let cookie = login_browser(&w.base_url);
+    let path = format!("/tasks/{number}");
+    let (_, _, page) = browser_request(&w.base_url, &path, Some(&cookie), None, None);
+    let action = format!("action=\"/tasks/{number}/retry-publication\"");
+    assert!(page.contains(&action));
+    assert!(page.contains("Request revision"));
+    let (status, headers, _) = browser_request(
+        &w.base_url,
+        &format!("{path}/retry-publication"),
+        Some(&cookie),
+        Some(&w.base_url),
+        Some(&[("csrf", &page_csrf(&page))]),
+    );
+    assert_eq!(status, 303);
+    assert_eq!(headers["location"], path.as_str());
+    let o = w.state.orchestrator.lock().unwrap();
+    assert_eq!(
+        o.db.get_task(&task_id).unwrap().state,
+        artidezi_store::model::TaskState::AwaitingReview
+    );
+    assert_eq!(o.db.list_merge_requests(&task_id).unwrap().len(), 1);
+    drop(o);
+    let (_, _, page) = browser_request(&w.base_url, &path, Some(&cookie), None, None);
+    assert!(!page.contains(&action));
+}

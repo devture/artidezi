@@ -38,6 +38,46 @@ fn allows_github(policy: &ResolvedProjectPolicy) -> bool {
     policy.effects.allow_manual_github_publication || policy.improvement_fix.is_some()
 }
 
+/// Whether a person may retry `task`'s publication from its latest validated result without
+/// another worker run: the task is held with a merge-request delivery, and that result is one
+/// its kind publishes. This is the rule [`Orchestrator::retry_publication`] applies before it
+/// checks current authority and newer evaluations; pages offer the retry by it.
+pub fn can_retry_publication(task: &Task, latest: Option<&Attempt>) -> bool {
+    holds_publication(task)
+        && latest.is_some_and(|attempt| {
+            attempt.state == AttemptState::Valid
+                && attempt
+                    .outcome
+                    .is_some_and(|outcome| retries_outcome(task.kind, outcome))
+        })
+}
+
+/// Whether `task` waits for a person with a delivery whose publication can be retried.
+pub(crate) fn holds_publication(task: &Task) -> bool {
+    let delivery = match task.kind {
+        // An incoming change's merge-request delivery; automerge applies only to ArtiDezi's own work.
+        TaskKind::PullRequest => task.delivery_mode == DeliveryMode::MergeRequest,
+        TaskKind::Manual | TaskKind::Improvement => matches!(
+            task.delivery_mode,
+            DeliveryMode::MergeRequest | DeliveryMode::MergeRequestWithAutomerge
+        ),
+        TaskKind::Renovate => false,
+    };
+    delivery
+        && matches!(
+            task.state,
+            TaskState::NeedsHuman | TaskState::WaitingToRetry
+        )
+}
+
+/// Whether a validated result with `outcome` is delivered again by a publication retry: a
+/// proposal, or an unchanged verdict of an incoming change or a fix's "no longer applies".
+pub(crate) fn retries_outcome(kind: TaskKind, outcome: Outcome) -> bool {
+    outcome == Outcome::Proposal
+        || (outcome == Outcome::ApproveUntouched
+            && matches!(kind, TaskKind::PullRequest | TaskKind::Improvement))
+}
+
 fn source_branch(task_id: &str) -> String {
     format!("artidezi/{task_id}")
 }
@@ -119,14 +159,7 @@ impl Orchestrator {
     pub(crate) fn retry_manual_publication(&mut self, task_id: &str, actor: &str) -> Result<Task> {
         let mut task = self.db.get_task(task_id)?;
         if !matches!(task.kind, TaskKind::Manual | TaskKind::Improvement)
-            || !matches!(
-                task.state,
-                TaskState::NeedsHuman | TaskState::WaitingToRetry
-            )
-            || !matches!(
-                task.delivery_mode,
-                DeliveryMode::MergeRequest | DeliveryMode::MergeRequestWithAutomerge
-            )
+            || !holds_publication(&task)
         {
             return Err(OrchestratorError::Invalid(
                 "only held manual merge-request tasks can retry publication".into(),
@@ -161,9 +194,7 @@ impl Orchestrator {
                 .ok_or_else(|| OrchestratorError::Invalid("missing result".into()))?,
         )?;
         let fix = task.kind == TaskKind::Improvement;
-        if result.outcome != Outcome::Proposal
-            && !(fix && result.outcome == Outcome::ApproveUntouched)
-        {
+        if !retries_outcome(task.kind, result.outcome) {
             return Err(OrchestratorError::Invalid(
                 "agent needs a new decision, not a publication retry".into(),
             ));

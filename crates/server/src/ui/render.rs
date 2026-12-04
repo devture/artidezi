@@ -1503,10 +1503,9 @@ pub(super) fn detail(
             }
         }
     } else if detail.can_write && !task.state.is_terminal() {
-        // A fix's accepted result resumes like an incoming change's, without another worker run.
-        if task.kind == artidezi_store::model::TaskKind::Improvement
-            && can_retry_publication(task, detail)
-        {
+        // A manual task's or fix's accepted result resumes like an incoming change's, without
+        // another worker run.
+        if can_retry_publication(task, detail) {
             body.push_str(&retry_publication_form(task, token));
         }
         let can_revise = detail
@@ -1928,34 +1927,13 @@ pub(super) fn projects(
     root_shell("Projects", token, "projects", "", &body)
 }
 
-/// Whether a held task's validated result can be delivered again without another worker run: an
-/// incoming change's proposal or verdict, or a fix's proposal or "no longer applies".
+/// Whether the task page offers Retry publication: by the controller's own rule, so the form
+/// appears whenever the retry would be accepted, short of the checks of current authority.
 fn can_retry_publication(task: &Task, detail: &Detail) -> bool {
-    let delivery = match task.kind {
-        artidezi_store::model::TaskKind::PullRequest => {
-            task.delivery_mode == DeliveryMode::MergeRequest
-        }
-        artidezi_store::model::TaskKind::Improvement => matches!(
-            task.delivery_mode,
-            DeliveryMode::MergeRequest | DeliveryMode::MergeRequestWithAutomerge
-        ),
-        _ => false,
-    };
-    delivery
-        && matches!(
-            task.state,
-            TaskState::NeedsHuman | TaskState::WaitingToRetry
-        )
-        && detail.attempts.last().is_some_and(|a| {
-            a.attempt.state == artidezi_store::model::AttemptState::Valid
-                && matches!(
-                    a.attempt.outcome,
-                    Some(
-                        artidezi_contract::common::Outcome::Proposal
-                            | artidezi_contract::common::Outcome::ApproveUntouched
-                    )
-                )
-        })
+    artidezi_orchestrator::publish::can_retry_publication(
+        task,
+        detail.attempts.last().map(|view| &view.attempt),
+    )
 }
 
 fn retry_publication_form(task: &Task, token: &Session) -> String {

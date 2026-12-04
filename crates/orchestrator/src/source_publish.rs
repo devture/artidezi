@@ -1750,12 +1750,7 @@ impl Orchestrator {
         let Some(source) = source_of(&task)? else {
             return self.retry_manual_publication(task_id, actor);
         };
-        if !matches!(
-            task.state,
-            TaskState::NeedsHuman | TaskState::WaitingToRetry
-        ) || task.delivery_mode != DeliveryMode::MergeRequest
-            || source.publisher_login.is_none()
-        {
+        if !crate::publish::holds_publication(&task) || source.publisher_login.is_none() {
             return Err(invalid("only held publication tasks can retry publication"));
         }
         let attempt = self
@@ -1777,10 +1772,7 @@ impl Orchestrator {
                 .as_ref()
                 .ok_or_else(|| invalid("missing result"))?,
         )?;
-        if !matches!(
-            result.outcome,
-            Outcome::Proposal | Outcome::ApproveUntouched
-        ) {
+        if !crate::publish::retries_outcome(task.kind, result.outcome) {
             return Err(invalid(
                 "agent needs a new decision, not a publication retry",
             ));
