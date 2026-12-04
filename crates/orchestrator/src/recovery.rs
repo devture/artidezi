@@ -9,7 +9,7 @@ use artidezi_contract::{
     attempt::{AttemptRecord, AttemptStatus},
 };
 use artidezi_store::ArtifactStore;
-use artidezi_store::model::{Attempt, AttemptState, Task, TaskState};
+use artidezi_store::model::{Attempt, AttemptState, Task, TaskKind, TaskState};
 
 use crate::{Orchestrator, Result};
 
@@ -117,9 +117,16 @@ impl Orchestrator {
 
     /// Adopt transient failures left by an older controller or a restart, and reconcile held
     /// adaptations whose source moved. Explicit source pauses remain barriers.
-    pub(crate) fn recover_held_execution(&mut self) -> Result<Vec<String>> {
+    ///
+    /// With `fixes`, only fix tasks, otherwise every other task. The maintenance pass recovers fix
+    /// tasks just before admission, after reconciliation and retirement released the slots they
+    /// could: a fix that waits for a free slot gets one before a waiting batch does.
+    pub(crate) fn recover_held_execution(&mut self, fixes: bool) -> Result<Vec<String>> {
         let mut errors = Vec::new();
         for task in self.db.list_tasks(Some(TaskState::NeedsHuman))? {
+            if (task.kind == TaskKind::Improvement) != fixes {
+                continue;
+            }
             if let Err(error) = self.recover_held_task(&task) {
                 tracing::warn!(task = %task.id, %error, "automatic held-task recovery deferred");
                 errors.push(format!("{}: automatic recovery: {error}", task.id));
@@ -167,8 +174,8 @@ impl Orchestrator {
             let Some(reason) = self.stored_transient_failure(&attempt)? else {
                 return Ok(());
             };
-            // A fix that gave up its slot runs again only in a free one; each pass looks again,
-            // so it resumes once one frees, before admission fills it with a waiting batch.
+            // A fix that gave up its slot runs again only in a free one; each pass looks again
+            // right before admission, so it resumes once one frees, ahead of a waiting batch.
             if !self.fix_slot_available(task)? {
                 return Ok(());
             }

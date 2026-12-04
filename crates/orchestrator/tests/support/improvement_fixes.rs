@@ -2625,3 +2625,59 @@ fn an_adopted_transient_fix_failure_waits_for_a_free_slot() {
     assert_eq!((latest.number, latest.state), (2, AttemptState::Queued));
     assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
 }
+
+/// A held fix waits for a slot that a fix PR holds. When the same pass sees that PR closed, the held
+/// fix takes the slot before a waiting batch does, so a steady queue never starves it.
+#[test]
+fn a_held_fix_takes_a_slot_released_in_the_same_pass_before_waiting_fixes() {
+    let mut w = World::new();
+    let task = landed(&mut w, THREE_FINDINGS);
+    w.orchestrator
+        .config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .improvements
+        .as_mut()
+        .unwrap()
+        .max_open_fix_prs = 1;
+    let original = w.orchestrator.config.clone();
+    crate::use_codex(&mut w, 0);
+    pass(&mut w.orchestrator, later(10));
+    let held = fix_tasks(&w, &task)[0].clone().unwrap();
+    assert_eq!(crate::fail_for_capacity(&mut w), AttemptState::Invalid);
+    let state = |w: &World, task: &Task| w.orchestrator.db.get_task(&task.id).unwrap().state;
+    assert_eq!(state(&w, &held), TaskState::NeedsHuman);
+    // The next issue's fix takes the slot and opens its PR; the third issue waits.
+    w.orchestrator.config = original;
+    pass(&mut w.orchestrator, later(20));
+    let published = {
+        let script = fix_agent(&w, "fix.sh");
+        work_fix(&mut w, &script)
+    };
+    assert_eq!(published.state, TaskState::AwaitingReview);
+    w.orchestrator
+        .config
+        .worker_pools
+        .get_mut("personal")
+        .unwrap()
+        .transient_failure_retries = 2;
+    pass(&mut w.orchestrator, later(30));
+    assert_eq!(state(&w, &held), TaskState::NeedsHuman);
+    assert!(fix_tasks(&w, &task)[2].is_none());
+
+    // A person closes the PR; the pass that sees it gives its slot to the held fix.
+    let mr = &w
+        .orchestrator
+        .db
+        .list_merge_requests(&published.id)
+        .unwrap()[0];
+    w.forge.close_as_person("org/role", mr.number);
+    pass(&mut w.orchestrator, later(40));
+    assert_eq!(state(&w, &published), TaskState::Closed);
+    assert_eq!(state(&w, &held), TaskState::Working);
+    let latest = w.orchestrator.db.latest_attempt(&held.id).unwrap().unwrap();
+    assert_eq!((latest.number, latest.state), (2, AttemptState::Queued));
+    assert!(fix_tasks(&w, &task)[2].is_none());
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
+}

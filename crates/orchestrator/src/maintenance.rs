@@ -93,7 +93,7 @@ impl Orchestrator {
                 }
             }
         }
-        report.errors.extend(self.recover_held_execution()?);
+        report.errors.extend(self.recover_held_execution(false)?);
         if let Some(policy) = &self.config.instance.artifact_retention
             && now.duration_since(self.last_artifact_cleanup).as_secs()
                 >= i64::from(policy.cleanup_interval_seconds)
@@ -127,6 +127,8 @@ impl Orchestrator {
         }
         report.errors.extend(self.retire_ended_fixes());
         report.errors.extend(self.observe_retired_fix_prs());
+        // After the slots that reconciliation and retirement released, before admission fills them.
+        report.errors.extend(self.recover_held_execution(true)?);
         // Fix tasks are queued like other work; they do not count against discovery's capacity.
         let (admitted, errors) = self.admit_fix_tasks_at(now);
         report.discovered.extend(admitted);
