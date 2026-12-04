@@ -241,13 +241,22 @@ pub(super) fn state_label(state: AttemptState) -> &'static str {
     }
 }
 
-pub(super) fn card(task: &Task, view: &AttemptView, timezone: &str) -> String {
+/// The attempt's card. `tabs`, when the task has several attempts, replaces the visible heading;
+/// the heading stays for screen readers.
+pub(super) fn card(task: &Task, view: &AttemptView, tabs: Option<&str>, timezone: &str) -> String {
     let a = &view.attempt;
     let state = state_label(a.state);
     let mut out = format!(
-        r#"<article class="panel attempt" id="attempt-{}"><header class="card-header attempt-heading"><h2>Attempt {}</h2><span class="attempt-state {}">{state}</span></header><div class="attempt-metadata"><span class="muted">{}</span>"#,
+        r#"<article class="panel attempt" id="attempt-{}"><header class="card-header attempt-heading{}"><h2{}>Attempt {}</h2>{}<span class="attempt-state {}">{state}</span></header><div class="attempt-metadata"><span class="muted">{}</span>"#,
         e(&a.id),
+        if tabs.is_some() { " tabbed" } else { "" },
+        if tabs.is_some() {
+            r#" class="visually-hidden""#
+        } else {
+            ""
+        },
         a.number,
+        tabs.unwrap_or(""),
         a.state.as_str(),
         time(&a.created_at, timezone)
     );

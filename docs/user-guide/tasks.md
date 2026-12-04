@@ -26,7 +26,7 @@ Task instructions and results use the main pane. Instructions support Markdown h
 links, tables and code blocks; embedded HTML is shown as text and images become links. Long
 instructions show an excerpt with a **Read full instructions** button that expands the complete text
 inline; **Show less** restores the excerpt. Without JavaScript, the full instructions stay visible.
-The latest attempt is selected by default; when a task has several attempts, tabs on top of the card,
+The latest attempt is selected by default; when a task has several attempts, tabs in the card's header,
 newest first, show each attempt's state and select older ones. Each card separates
 the summary, checks, patches and
 agent logs. Every check shows its command, repository, exit status and adjacent output links.

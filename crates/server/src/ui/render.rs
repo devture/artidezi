@@ -1445,26 +1445,37 @@ pub(super) fn detail(
         body.push_str(&improvements::panel(improvements));
     }
     body.push_str(r#"<div id="results">"#);
-    if detail.attempts.len() > 1 {
-        body.push_str(r#"<nav class="attempt-tabs" aria-label="Result attempts">"#);
-        for view in detail.attempts.iter().rev() {
-            let current = view.attempt.number == detail.selected_attempt;
-            write!(
-                body,
-                r##"<a class="attempt-tab {}" href="/tasks/{}?attempt={}#results"{}><span><span class="attempt-tab-prefix">Attempt </span>{}</span><span class="attempt-tab-state">{}</span></a>"##,
-                view.attempt.state.as_str(),
-                task.number,
-                view.attempt.number,
-                if current { r#" aria-current="page""# } else { "" },
-                view.attempt.number,
-                attempt::state_label(view.attempt.state)
-            )
-            .unwrap();
-        }
-        body.push_str("</nav>");
-    }
     if let Some(view) = selected {
-        body.push_str(&attempt::card(task, view, &token.access.timezone));
+        // Several attempts are tabs in the selected attempt's header, newest first.
+        let tabs = (detail.attempts.len() > 1).then(|| {
+            let mut tabs = String::from(r#"<nav class="attempt-tabs" aria-label="Result attempts">"#);
+            for view in detail.attempts.iter().rev() {
+                write!(
+                    tabs,
+                    r##"<a class="attempt-tab {}" href="/tasks/{}?attempt={}#results" title="{}"{}><span><span class="attempt-tab-prefix">Attempt </span>{}</span><span class="visually-hidden">, {}</span></a>"##,
+                    view.attempt.state.as_str(),
+                    task.number,
+                    view.attempt.number,
+                    attempt::state_label(view.attempt.state),
+                    if view.attempt.number == detail.selected_attempt {
+                        r#" aria-current="page""#
+                    } else {
+                        ""
+                    },
+                    view.attempt.number,
+                    attempt::state_label(view.attempt.state)
+                )
+                .unwrap();
+            }
+            tabs.push_str("</nav>");
+            tabs
+        });
+        body.push_str(&attempt::card(
+            task,
+            view,
+            tabs.as_deref(),
+            &token.access.timezone,
+        ));
     }
     body.push_str("</div></div><div id=\"task-actions\">");
     if !viewing_latest {

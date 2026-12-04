@@ -2190,7 +2190,10 @@ async fn ui_creates_revises_and_closes_tasks_and_escapes_untrusted_text() {
         .unwrap();
     assert!(tabs.find("?attempt=2#results").unwrap() < tabs.find("?attempt=1#results").unwrap());
     assert_eq!(tabs.matches("aria-current=\"page\"").count(), 1);
-    assert!(tabs.contains(r#"?attempt=1#results" aria-current="page">"#));
+    let selected = tabs.split("?attempt=1#results").nth(1).unwrap();
+    assert!(selected.split('>').next().unwrap().contains("aria-current"));
+    // The tabs replace the visible heading, which screen readers still find.
+    assert!(previous.contains(r#"<h2 class="visually-hidden">Attempt 1</h2>"#));
     assert_eq!(
         browser_request(
             base,
