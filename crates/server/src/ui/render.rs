@@ -1446,24 +1446,18 @@ pub(super) fn detail(
     }
     body.push_str(r#"<div id="results">"#);
     if detail.attempts.len() > 1 {
-        body.push_str(r#"<nav class="attempt-navigation" aria-label="Result attempts">"#);
+        body.push_str(r#"<nav class="attempt-tabs" aria-label="Result attempts">"#);
         for view in detail.attempts.iter().rev() {
+            let current = view.attempt.number == detail.selected_attempt;
             write!(
                 body,
-                r##"<a class="button {}" href="/tasks/{}?attempt={}#results" {}>Attempt {}</a>"##,
-                if view.attempt.number == detail.selected_attempt {
-                    "primary"
-                } else {
-                    "secondary"
-                },
+                r##"<a class="attempt-tab {}" href="/tasks/{}?attempt={}#results"{}><span><span class="attempt-tab-prefix">Attempt </span>{}</span><span class="attempt-tab-state">{}</span></a>"##,
+                view.attempt.state.as_str(),
                 task.number,
                 view.attempt.number,
-                if view.attempt.number == detail.selected_attempt {
-                    r#"aria-current="page""#
-                } else {
-                    ""
-                },
-                view.attempt.number
+                if current { r#" aria-current="page""# } else { "" },
+                view.attempt.number,
+                attempt::state_label(view.attempt.state)
             )
             .unwrap();
         }

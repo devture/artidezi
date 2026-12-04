@@ -2180,6 +2180,17 @@ async fn ui_creates_revises_and_closes_tasks_and_escapes_untrusted_text() {
     );
     assert!(previous.contains("Attempt 1</h2>"));
     assert!(!previous.contains("id=\"feedback\""));
+    // Tabs list the newest attempt first and mark the selected one.
+    let tabs = previous
+        .split("<nav class=\"attempt-tabs\"")
+        .nth(1)
+        .unwrap()
+        .split("</nav>")
+        .next()
+        .unwrap();
+    assert!(tabs.find("?attempt=2#results").unwrap() < tabs.find("?attempt=1#results").unwrap());
+    assert_eq!(tabs.matches("aria-current=\"page\"").count(), 1);
+    assert!(tabs.contains(r#"?attempt=1#results" aria-current="page">"#));
     assert_eq!(
         browser_request(
             base,

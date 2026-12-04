@@ -228,9 +228,9 @@ fn check_state(check: &VerificationStep) -> (&'static str, &'static str, &'stati
     }
 }
 
-pub(super) fn card(task: &Task, view: &AttemptView, timezone: &str) -> String {
-    let a = &view.attempt;
-    let state = match a.state {
+/// How an attempt's state reads on its card and its tab.
+pub(super) fn state_label(state: AttemptState) -> &'static str {
+    match state {
         AttemptState::Queued => "Queued",
         AttemptState::Leased => "Running",
         AttemptState::Uploaded => "Validating",
@@ -238,7 +238,12 @@ pub(super) fn card(task: &Task, view: &AttemptView, timezone: &str) -> String {
         AttemptState::Invalid => "Rejected",
         AttemptState::Lost => "Worker lost",
         AttemptState::Cancelled => "Cancelled",
-    };
+    }
+}
+
+pub(super) fn card(task: &Task, view: &AttemptView, timezone: &str) -> String {
+    let a = &view.attempt;
+    let state = state_label(a.state);
     let mut out = format!(
         r#"<article class="panel attempt" id="attempt-{}"><header class="card-header attempt-heading"><h2>Attempt {}</h2><span class="attempt-state {}">{state}</span></header><div class="attempt-metadata"><span class="muted">{}</span>"#,
         e(&a.id),

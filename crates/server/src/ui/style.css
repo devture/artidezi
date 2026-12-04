@@ -387,7 +387,17 @@ summary:focus-visible { border-radius: 4px; }
 .project-guidance[open] summary::before { transform: rotate(45deg); }
 .project-guidance .markdown { margin: 0; padding: 16px; border-radius: 0 0 7px 7px; }
 /* Content stays visible; navigation selects a result or opens its full evidence page. */
-.attempt-navigation { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 20px; }
+/* Tabs sit on the attempt panel's top edge; the selected one opens into the panel's header. */
+.attempt-tabs { position: relative; z-index: 1; display: flex; gap: 4px; margin-bottom: -1px; padding: 0 12px; overflow-x: auto; scrollbar-width: none; }
+.attempt-tab { display: inline-flex; flex: none; align-items: center; gap: 10px; padding: 8px 14px 9px; border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; color: var(--muted); font-weight: 600; white-space: nowrap; transition: background .15s, color .15s; }
+.attempt-tab:hover { color: var(--ink); background: #ebf0f4; }
+.attempt-tab:focus-visible { outline-offset: -3px; }
+.attempt-tab[aria-current] { color: var(--ink); background: #e2eaf1; border-color: var(--line); }
+.attempt-tab-state { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--muted); }
+.attempt-tab-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #9aabb8; }
+.attempt-tab.valid .attempt-tab-state::before { background: #4d8a62; }
+.attempt-tab:is(.invalid, .lost) .attempt-tab-state { color: #934922; }
+.attempt-tab:is(.invalid, .lost) .attempt-tab-state::before { background: #d27a45; }
 .event-link { display: inline-flex; align-items: center; min-height: 32px; color: inherit; text-underline-offset: 3px; }
 .event-link:hover { color: var(--accent); text-decoration: underline; }
 .event-payload { padding: 20px; margin: 24px 0 0; background: #f3f6f8; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -493,6 +503,9 @@ summary:focus-visible { border-radius: 4px; }
   .detail-heading h1 { font-size: 1.5rem; }
   .attempt-heading { flex-wrap: wrap; }
   .attempt-number { display: none; }
+  .attempt-tabs { padding-inline: 6px; gap: 2px; }
+  .attempt-tab { padding-inline: 10px; gap: 8px; }
+  .attempt-tab-prefix { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .attempt-state { margin-left: auto; }
   .form-columns { gap: 20px; }
   .project-heading { flex-wrap: wrap; gap: 14px; }
