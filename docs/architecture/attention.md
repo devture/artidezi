@@ -637,7 +637,9 @@ The server runs scheduling and delivery every 30 seconds on the blocking pool wi
 operation, and each database call holds the connection lock only for its own queries, so the SMTP
 exchange holds no lock. It does not consult the automatic-work pause and makes no forge request.
 SMTP uses lettre with rustls and the platform verifier; messages carry `Auto-Submitted:
-auto-generated` and a per-instance `List-Id`, and headers are built only from trusted text.
+auto-generated`, a per-instance `List-Id`, a `Date` and their own `Message-ID` (128 random bits under
+the sender address's domain, as receiving spam filters expect one), and headers are built only from
+trusted text.
 Both transports sit behind one `Transport` interface, which routes each rendered message to the
 transport of its destination.
 

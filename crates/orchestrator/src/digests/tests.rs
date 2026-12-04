@@ -1010,6 +1010,38 @@ fn the_list_id_names_the_instance_under_the_sender_domain() {
     );
 }
 
+fn header<'a>(raw: &'a str, name: &str) -> Vec<&'a str> {
+    let prefix = format!("{name}: ");
+    raw.lines()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.strip_prefix(prefix.as_str()))
+        .collect()
+}
+
+#[test]
+fn every_message_has_its_own_message_id_under_the_sender_domain_and_a_date() {
+    let from = lettre::message::Mailbox::new(None, "artidezi@mail.example.com".parse().unwrap());
+    let ids: Vec<String> = (0..2)
+        .map(|_| {
+            let raw =
+                String::from_utf8(smtp::message(&from, &sample()).unwrap().formatted()).unwrap();
+            assert_eq!(header(&raw, "Date").len(), 1, "{raw}");
+            let ids = header(&raw, "Message-ID");
+            assert_eq!(ids.len(), 1, "{raw}");
+            ids[0].to_owned()
+        })
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+    for id in &ids {
+        let local = id
+            .strip_prefix("<artidezi.")
+            .and_then(|id| id.strip_suffix("@mail.example.com>"))
+            .unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(local.len(), 32, "{id}");
+        assert!(local.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    }
+}
+
 #[test]
 fn the_smtp_transport_reports_acceptance_and_classifies_refusals() {
     let (port, received) = fake_smtp("250 OK", "250 queued");

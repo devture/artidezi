@@ -206,6 +206,7 @@ dependencies = [
  "artidezi-store",
  "artidezi-worker",
  "base64",
+ "getrandom 0.4.3",
  "git2",
  "hex",
  "jiff",

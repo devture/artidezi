@@ -91,7 +91,23 @@ impl SmtpMailer {
     }
 }
 
+/// A new `Message-ID` (RFC 5322, section 3.6.4): 128 random bits under the sender's domain, which
+/// the operator controls, so that ids stay unique and the receiving filters see a matching domain.
+fn message_id(from: &Mailbox) -> std::result::Result<String, SendError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| SendError {
+        message: format!("cannot generate a Message-ID: {error}"),
+        permanent: false,
+    })?;
+    Ok(format!(
+        "<artidezi.{}@{}>",
+        hex::encode(bytes),
+        from.email.domain()
+    ))
+}
+
 /// Builds the MIME message. Header values come from trusted text only, and lettre encodes them.
+/// Every message gets its own `Message-ID` and the current `Date`.
 pub fn message(from: &Mailbox, email: &DigestEmail) -> std::result::Result<Message, SendError> {
     let permanent = |message: String| SendError {
         message,
@@ -105,6 +121,8 @@ pub fn message(from: &Mailbox, email: &DigestEmail) -> std::result::Result<Messa
         .from(from.clone())
         .to(Mailbox::new(None, to))
         .subject(email.subject.clone())
+        .message_id(Some(message_id(from)?))
+        .date_now()
         .header(AutoSubmitted);
     if let Some(list_id) = &email.list_id {
         builder = builder.header(ListId(list_id.clone()));

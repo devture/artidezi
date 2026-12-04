@@ -27,6 +27,8 @@ git2.workspace = true
 # ntfy push digests; basic authentication.
 ureq = { version = "3.5", features = ["platform-verifier"] }
 base64 = "0.23"
+# Message-IDs of digest emails.
+getrandom = "0.4"
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
