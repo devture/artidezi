@@ -664,7 +664,13 @@ disclosure, so topics must be readable only by their person, which only the serv
 Every `action` item in a message is rendered by the controller, grouped by project, one line each:
 project, kind, age and link. Untrusted text is quoted, length-capped and escaped: control characters,
 HTML, embedded links and images, and anything that could inject mail headers. Schemes and host
-names are broken up (`https[:]//`, `example[.]com`) so that clients do not turn them into links.
+names are broken up so that clients do not turn them into links, in both parts of an email and in
+ntfy: the dots of a host name (the ASCII one and those IDNA treats as dots) become U+22C5 DOT
+OPERATOR and `://` becomes U+2236 RATIO and `//` (`https∶//example⋅com`). Brackets (`example[.]com`),
+`hxxp`, zero-width characters and the dot look-alikes that filters fold back into a dot (U+2024 ONE
+DOT LEADER, U+00B7 MIDDLE DOT) are avoided: rspamd's `URL_OBFUSCATED_TEXT` scores such text as a
+hidden link. The two characters have no compatibility decomposition, so neither Unicode
+normalization nor IDNA turns them back into a link.
 
 The ntfy message ([`digests::push`](../../crates/orchestrator/src/digests/push.rs)) is shorter. The
 title is built from trusted text only and ordered like the email subject: "N need attention (M new)

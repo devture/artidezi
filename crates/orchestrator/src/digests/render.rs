@@ -82,8 +82,22 @@ pub fn plain(text: &str) -> String {
         .join(" ")
 }
 
+/// What replaces a host name's dot: U+22C5 DOT OPERATOR. Linkifiers do not take it for a dot, and
+/// unlike `[.]`, `(.)`, `hxxp`, zero-width characters or the dot look-alikes that spam filters fold
+/// back into `.` (such as U+2024 ONE DOT LEADER or U+00B7 MIDDLE DOT), it does not read as a hidden
+/// link to them: rspamd scores those as `URL_OBFUSCATED_TEXT`. Nor does Unicode normalization or
+/// IDNA turn it into a dot.
+const HOST_DOT: char = '\u{22C5}';
+/// What replaces the colon of `://`: U+2236 RATIO, for the same reasons.
+const SCHEME_SEPARATOR: &str = "\u{2236}//";
+
+/// A dot between host name labels: the ASCII one and those that IDNA treats as one.
+fn is_dot(c: char) -> bool {
+    matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}')
+}
+
 /// Breaks up host names so that apps do not turn them into links: `evil.example` becomes
-/// `evil[.]example`, with or without a scheme in front. A dot is broken when it follows a letter,
+/// `evil⋅example`, with or without a scheme in front. A dot is broken when it follows a letter,
 /// digit or hyphen and two letters follow it, in any script: every top-level domain starts so,
 /// including `xn--` ones. Versions (`v1.0.219`) and abbreviations (`e.g.`) stay as they are; file
 /// names such as `README.md` are broken up too, which costs little.
@@ -97,8 +111,8 @@ fn defang_hosts(text: &str) -> String {
         let before_letters = chars
             .get(index + 1..index + 3)
             .is_some_and(|next| next.iter().all(|c| c.is_alphabetic()));
-        if c == '.' && after_label && before_letters {
-            out.push_str("[.]");
+        if is_dot(c) && after_label && before_letters {
+            out.push(HOST_DOT);
         } else {
             out.push(c);
         }
@@ -108,7 +122,7 @@ fn defang_hosts(text: &str) -> String {
 
 /// Untrusted text for one line: [`plain`], defanged and capped.
 pub fn untrusted(text: &str, limit: usize) -> String {
-    let text = defang_hosts(&plain(text)).replace("://", "[:]//");
+    let text = defang_hosts(&plain(text)).replace("://", SCHEME_SEPARATOR);
     if text.chars().count() > limit {
         let mut short: String = text.chars().take(limit).collect();
         short.push('…');
@@ -392,30 +406,31 @@ mod defang_tests {
     #[test]
     fn host_names_are_broken_up() {
         for (input, expected) in [
-            ("Log in at evil.example now", "Log in at evil[.]example now"),
-            (
-                "See https://evil.example/x.",
-                "See https[:]//evil[.]example/x.",
-            ),
-            ("Visit www.evil.example.", "Visit www[.]evil[.]example."),
-            ("mail me@sub.evil.example", "mail me@sub[.]evil[.]example"),
-            ("Fix typo in README.md", "Fix typo in README[.]md"),
-            ("EVIL.EXAMPLE", "EVIL[.]EXAMPLE"),
+            ("Log in at evil.example now", "Log in at evil⋅example now"),
+            ("See https://evil.example/x.", "See https∶//evil⋅example/x."),
+            ("Visit www.evil.example.", "Visit www⋅evil⋅example."),
+            ("mail me@sub.evil.example", "mail me@sub⋅evil⋅example"),
+            ("Fix typo in README.md", "Fix typo in README⋅md"),
+            ("EVIL.EXAMPLE", "EVIL⋅EXAMPLE"),
             // Odd dots and hyphens around a host name do not hide it.
-            (".evil.com", ".evil[.]com"),
-            ("a..evil.com", "a..evil[.]com"),
-            ("evil.com-", "evil[.]com-"),
-            ("evil.com.1", "evil[.]com.1"),
-            ("evil.com.x", "evil[.]com.x"),
-            ("my-host.example", "my-host[.]example"),
-            ("1.2.3.example", "1.2.3[.]example"),
+            (".evil.com", ".evil⋅com"),
+            ("a..evil.com", "a..evil⋅com"),
+            ("evil.com-", "evil⋅com-"),
+            ("evil.com.1", "evil⋅com.1"),
+            ("evil.com.x", "evil⋅com.x"),
+            ("my-host.example", "my-host⋅example"),
+            ("1.2.3.example", "1.2.3⋅example"),
+            // Dots that IDNA treats as dots.
+            ("evil。example", "evil⋅example"),
+            ("evil．example", "evil⋅example"),
+            ("evil｡example", "evil⋅example"),
             // Internationalized top-level domains, encoded or not.
-            ("evil.xn--p1ai", "evil[.]xn--p1ai"),
-            ("пример.рф", "пример[.]рф"),
-            ("例子.测试", "例子[.]测试"),
+            ("evil.xn--p1ai", "evil⋅xn--p1ai"),
+            ("пример.рф", "пример⋅рф"),
+            ("例子.测试", "例子⋅测试"),
             // A version's word suffix is broken up, its numbers are not.
-            ("Update to 5.6.15.Final", "Update to 5.6.15[.]Final"),
-            ("Bump to 2.0.beta", "Bump to 2.0[.]beta"),
+            ("Update to 5.6.15.Final", "Update to 5.6.15⋅Final"),
+            ("Bump to 2.0.beta", "Bump to 2.0⋅beta"),
             // Not host names: versions, abbreviations, numbers and single letters.
             ("Update serde to v1.0.219", "Update serde to v1.0.219"),
             (

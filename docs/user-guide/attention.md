@@ -243,8 +243,10 @@ The subject counts what is open, for example "2 decisions needed, 3 from people,
 production".
 Each line says what is needed, links to the item, quotes its title and gives its age. Titles come
 from the forge or a task and are untrusted: they are shortened and shown as plain text, and web
-addresses and host names in them are broken up (`https[:]//…`, `example[.]com`) so that mail clients
-do not turn them into links. File names such as `README[.]md` are broken up the same way.
+addresses and host names in them are broken up so that mail clients do not turn them into links:
+their dots become `⋅` and the colon after the scheme becomes `∶`, as in `https∶//example⋅com/…`. File
+names such as `README⋅md` are broken up the same way. These characters only look like a dot and a
+colon; unlike `example[.]com`, spam filters do not take them for a hidden link.
 
 Daily and weekly runs follow your time zone through daylight-saving changes: a time that does not
 exist that day (02:30 when clocks jump from 02:00 to 03:00) runs an hour later, and a time that
