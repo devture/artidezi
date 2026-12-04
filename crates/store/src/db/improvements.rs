@@ -75,16 +75,38 @@ fn issue_from_row(row: &Row<'_>) -> rusqlite::Result<ImprovementIssue> {
     })
 }
 
-/// A non-terminal task, by its state column.
-const LIVE_TASK: &str = "state NOT IN ('done', 'closed')";
+/// A non-terminal task `t`.
+const LIVE_TASK: &str = "t.state NOT IN ('done', 'closed')";
 
-/// Whether the fix task in column `task` still holds its row's slot: it is not terminal, a
-/// recorded fix PR of it is open, or it planned a publication that has neither a recorded PR nor a
-/// later recovery read (`fix.publication_recovered`). Such a plan may stand for a PR whose creation
-/// response was lost.
+/// A fix task `t` that takes a slot: one that is not terminal, unless it needs a
+/// person and its latest attempt is no accepted result still to be delivered (a proposal or "no
+/// longer applies"). A fix that failed or asked a question must not stall its project's other fixes
+/// until someone gets to it.
+const SLOT_TASK: &str = "t.state NOT IN ('done', 'closed')
+    AND (t.state <> 'needs_human' OR EXISTS (
+        SELECT 1 FROM attempts a
+        WHERE a.task_id = t.id AND a.state = 'valid'
+            AND a.outcome IN ('proposal', 'approve_untouched')
+            AND a.number = (SELECT MAX(b.number) FROM attempts b WHERE b.task_id = t.id)))";
+
+/// Whether the fix task in column `task` is still in hand: it is not terminal, a recorded fix PR of
+/// it is open, or it planned a publication that has neither a recorded PR nor a later recovery read
+/// (`fix.publication_recovered`). Such a plan may stand for a PR whose creation response was lost.
+/// The controller looks after such rows, and **Try again** waits for them.
+fn fix_in_hand(task: &str) -> String {
+    fix_condition(task, LIVE_TASK)
+}
+
+/// Whether the fix task in column `task` holds its row's slot: like [`fix_in_hand`], except that
+/// a task that needs a person holds it only with an accepted result to deliver ([`SLOT_TASK`]).
+/// An open fix PR or an unresolved publication plan holds it whatever the task's state.
 fn fix_holds_slot(task: &str) -> String {
+    fix_condition(task, SLOT_TASK)
+}
+
+fn fix_condition(task: &str, task_state: &str) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM tasks t WHERE t.id = {task} AND t.{LIVE_TASK})
+        "(EXISTS (SELECT 1 FROM tasks t WHERE t.id = {task} AND {task_state})
           OR EXISTS (SELECT 1 FROM merge_requests m WHERE m.task_id = {task} AND m.state = 'open')
           OR EXISTS (SELECT 1 FROM events p
                      WHERE p.task_id = {task} AND p.kind = 'manual_publication.planned'
@@ -412,9 +434,10 @@ impl ConnectionDb {
         Ok(settled)
     }
 
-    /// Rows of a project that take a fix slot: a fix task that is not terminal, a recorded fix PR
-    /// that is still open, whatever its task's state, or an unresolved publication plan. A row
-    /// counts once. In the order their fixes were queued.
+    /// Rows of a project that take a fix slot: a fix task that is not terminal (one that needs a
+    /// person only with an accepted result to deliver), a recorded fix PR that is still open,
+    /// whatever its task's state, or an unresolved publication plan. A row counts once. In the
+    /// order their fixes were queued.
     pub fn fix_slot_holders(&self, project: &str) -> Result<Vec<ImprovementIssue>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {ISSUE_COLUMNS} FROM improvement_issues r
@@ -431,6 +454,15 @@ impl ConnectionDb {
     /// admission and the pages that explain it agree.
     pub fn fix_slots_taken(&self, project: &str) -> Result<u32> {
         Ok(self.fix_slot_holders(project)?.len() as u32)
+    }
+
+    /// Whether a fix task holds its row's slot, by the rule [`Self::fix_slot_holders`] counts.
+    pub fn fix_task_holds_slot(&self, fix_task_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            &format!("SELECT {}", fix_holds_slot("?1")),
+            [fix_task_id],
+            |row| row.get(0),
+        )?)
     }
 
     /// Rows of a project waiting for a fix task, in admission order: open, fixable, settled, not
@@ -723,7 +755,7 @@ impl ConnectionDb {
                          AND (fix_task_id IS NOT NULL OR declined = 1)
                          AND NOT {}
                      RETURNING task_id, attempt_id",
-                    fix_holds_slot("improvement_issues.fix_task_id")
+                    fix_in_hand("improvement_issues.fix_task_id")
                 ),
                 params![finding_id, ts(now)],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -812,14 +844,15 @@ impl ConnectionDb {
         Ok(changed == 1)
     }
 
-    /// Rows whose fix task still holds their slot, whatever their state: those whose fix tasks,
-    /// fix PRs or unresolved publication plans may need the controller's attention.
+    /// Rows whose fix is still in hand, whatever their state: those whose fix tasks, fix PRs or
+    /// unresolved publication plans may need the controller's attention. A fix task that needs a
+    /// person is among them also when it no longer holds a slot.
     pub fn improvement_issues_with_fixes(&self) -> Result<Vec<ImprovementIssue>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {ISSUE_COLUMNS} FROM improvement_issues r
              WHERE fix_task_id IS NOT NULL AND {}
              ORDER BY id",
-            fix_holds_slot("r.fix_task_id")
+            fix_in_hand("r.fix_task_id")
         ))?;
         Ok(stmt
             .query_map([], issue_from_row)?

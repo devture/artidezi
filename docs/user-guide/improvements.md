@@ -137,7 +137,10 @@ its own.
 ### The limit on open fix PRs
 
 `max_open_fix_prs` caps the project's fix work. A slot is taken by every fix task that is not
-finished and by every open fix PR, also one whose task a person closed. Fixes are admitted in
+finished and by every open fix PR, also one whose task a person closed. A fix task that needs a
+person gives up its slot, unless it has a fix PR or a result still to publish, so one failed fix
+does not hold up the project's other fixes. Revising it takes a slot again: the revision is refused
+while every slot is taken. Fixes are admitted in
 batches: all the issues of one assessment together, when they fit into the free slots, so their PRs
 usually reach the same digest and can be reviewed in one sitting. A batch larger than the limit
 starts with as many fixes as there are slots, once no slot is taken. A later batch never starts
@@ -146,7 +149,7 @@ before an earlier one. Fix tasks do not count toward discovery's `max_active_tas
 A row that waits for a slot names what holds one and links to it, such as "Waiting for a fix slot:
 #16's fix needs a person" or "Waiting for a fix slot: fix PR #45 for #16 is open", with "and 2 more"
 when several do. A fix that needs a person is named first, since it keeps its slot until someone
-acts on it.
+acts on it: its PR, or its result that waits to be published.
 
 ## The Improvements panel and page
 

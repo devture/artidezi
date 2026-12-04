@@ -546,6 +546,32 @@ impl Orchestrator {
         }
     }
 
+    /// A revision makes a fix task take a slot again. One that gave up its slot when it came to
+    /// need a person (see [`artidezi_store::Db::fix_slot_holders`]) takes a free one like
+    /// admission: the revision is refused while the project's slots are all taken. It does not
+    /// wait behind batches that wait for a slot, as its row was admitted before them.
+    pub(crate) fn require_fix_slot(&self, task: &Task) -> Result<()> {
+        if self.db.fix_task_holds_slot(&task.id)? {
+            return Ok(());
+        }
+        let Some(slots) = self
+            .config
+            .projects
+            .get(&task.project)
+            .and_then(|project| project.improvements.as_ref())
+            .map(|improvements| improvements.max_open_fix_prs)
+        else {
+            return Ok(());
+        };
+        if self.db.fix_slots_taken(&task.project)? >= slots {
+            return Err(invalid(
+                "every fix slot of the project is taken by another fix; \
+                 revise once one is free",
+            ));
+        }
+        Ok(())
+    }
+
     /// The reporter's confirmation of a fix row's issue for this attempt of its fix task, if one is
     /// recent enough to act on: read for this task and attempt, at most
     /// [`FIX_CONFIRMATION_MAX_AGE`] ago. Sends no forge request.

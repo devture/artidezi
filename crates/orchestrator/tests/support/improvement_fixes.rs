@@ -327,23 +327,38 @@ fn oversized_batches_start_only_when_no_slot_is_taken_and_later_batches_wait() {
     w.orchestrator
         .close_task(&published.id, "operator")
         .unwrap();
-    // A fix that asked a person keeps its slot too.
+    // A fix that asked a person, without a result to deliver, gives up its slot: the rest of the
+    // batch starts in it instead of waiting for someone to answer.
     let asked = {
         let script = unchanged_agent(&w, "needs_human");
         work_fix(&mut w, &script)
     };
     assert_eq!(asked.state, TaskState::NeedsHuman);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
     pass(&mut w.orchestrator, later(20));
-    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 2);
-    assert!(fix_tasks(&w, &first)[2].is_none());
-
-    // Closing the question frees one slot; the rest of the batch starts in it.
-    w.orchestrator.close_task(&asked.id, "operator").unwrap();
-    pass(&mut w.orchestrator, later(30));
     assert!(fix_tasks(&w, &first)[2].is_some());
     assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 2);
+    // Its revision takes a slot again, so it waits for a free one like admission.
+    let refused = w
+        .orchestrator
+        .request_revision(&asked.id, "Rename it after all.", "operator")
+        .unwrap_err();
+    assert!(refused.to_string().contains("fix slot"), "{refused}");
+    let state = |w: &World, task: &Task| w.orchestrator.db.get_task(&task.id).unwrap().state;
+    assert_eq!(state(&w, &asked), TaskState::NeedsHuman);
+    assert_eq!(w.orchestrator.db.list_attempts(&asked.id).unwrap().len(), 1);
+    // **Try again** still waits for the fix task: it is not finished.
+    let asked_row = rows(&w, &first)
+        .into_iter()
+        .find(|row| row.fix_task_id.as_deref() == Some(asked.id.as_str()))
+        .unwrap();
+    assert!(
+        w.orchestrator
+            .try_fix_again(&asked_row.finding_id, "operator")
+            .is_err()
+    );
 
-    // The open fix PR is closed: its slot is free again.
+    // The open fix PR is closed: its slot is free again, and the revision takes it.
     let mr = &w
         .orchestrator
         .db
@@ -352,6 +367,11 @@ fn oversized_batches_start_only_when_no_slot_is_taken_and_later_batches_wait() {
     w.forge.close_as_person("org/role", mr.number);
     pass(&mut w.orchestrator, later(40));
     assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
+    w.orchestrator
+        .request_revision(&asked.id, "Rename it after all.", "operator")
+        .unwrap();
+    assert_eq!(state(&w, &asked), TaskState::Working);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 2);
 }
 
 #[test]
@@ -1722,6 +1742,8 @@ fn a_fix_whose_issue_cannot_be_confirmed_for_hours_needs_a_person() {
             .unwrap()
             .is_empty()
     );
+    // Its accepted result still waits to be published: it keeps its slot.
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
 }
 
 #[test]

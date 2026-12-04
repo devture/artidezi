@@ -390,11 +390,15 @@ they join the admission queue together.
 
 Fix tasks are admitted per project by the maintenance step, in batches. A batch is the due open rows
 of one assessment. A **slot** is taken by every row that has a fix task that is not terminal
-(`working`, `waiting_to_retry`, `needs_human`, `awaiting_review`), a fix PR that is not merged or
+(`working`, `waiting_to_retry`, `awaiting_review`, or `needs_human` while its latest attempt is an
+accepted proposal or "no longer applies" result still to deliver), a fix PR that is not merged or
 closed, whatever its task's state, or a publication its fix task planned without a recorded PR that
 no read of the task's branch has resolved yet; a row counts once. So a waiting retry keeps its slot,
 and so does an open fix PR whose task a person closed, also when the response that created it was
-lost. `max_open_fix_prs` is the number of slots. A row with an
+lost, while a fix task that failed, was rejected or asked a question gives its slot up until a
+person acts on it. `max_open_fix_prs` is the number of slots. A revision of a fix task that gave
+up its slot takes a free one like a batch of one: it is refused while every slot is taken, and it
+does not wait behind waiting batches, which were queued after it. A row with an
 open fix PR never gets another fix task. The oldest waiting batch is admitted:
 
 - whole, when it fits into the free slots;
@@ -601,8 +605,9 @@ number, title, "found in Task #N" and a badge:
 
 - **Waiting**: for its change to land, for a free slot or for an earlier batch; the reason is shown.
   A row waiting for a slot names what holds one, from the same rows admission counts
-  (`fix_slot_holders`): a fix task that needs a person first, then an open fix PR, a fix in progress
-  or an unsettled publication, with a count of the others.
+  (`fix_slot_holders`): a fix task that needs a person first (one with an open fix PR or a result
+  to publish), then an open fix PR, a fix in progress or an unsettled publication, with a count of
+  the others.
 - **Fix in progress**: a fix task is working.
 - **Fix ready for review**: a fix PR is open.
 - **Needs attention**: the fix task needs a person, its PR was declined, or a write failed.

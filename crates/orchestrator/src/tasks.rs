@@ -223,6 +223,7 @@ impl Orchestrator {
                 )));
             }
             self.require_fix_authority(&task)?;
+            self.require_fix_slot(&task)?;
             task.repositories =
                 self.resolve_bases_with(&policy, |id| self.fix_forge(&task, id)?.required())?;
         } else {

@@ -142,7 +142,7 @@ pub struct SlotHolder {
 /// Why a fix holds its slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hold {
-    /// Its fix task needs a person.
+    /// Its fix task needs a person, and has an open fix PR or a result to publish.
     NeedsPerson,
     /// Its fix PR is open, and its URL.
     OpenPr(u64, String),

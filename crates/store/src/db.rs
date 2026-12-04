@@ -247,6 +247,10 @@ impl Db {
         self.connection().fix_slots_taken(project)
     }
 
+    pub fn fix_task_holds_slot(&self, fix_task_id: &str) -> Result<bool> {
+        self.connection().fix_task_holds_slot(fix_task_id)
+    }
+
     pub fn fix_slot_holders(&self, project: &str) -> Result<Vec<ImprovementIssue>> {
         self.connection().fix_slot_holders(project)
     }
