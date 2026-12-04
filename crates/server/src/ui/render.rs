@@ -1462,6 +1462,13 @@ pub(super) fn detail(
             "publication.planned" => "Publication prepared".into(),
             "publication.ci_passed" => "CI passed; continuing delivery".into(),
             "publication.retry_requested" => "Publication retry requested".into(),
+            "publication.workflow_auto_authorized" => {
+                "Workflow changes only update versions; publication allowed".into()
+            }
+            "publication.workflow_authorized" => "Workflow changes authorized".into(),
+            "publication.workflow_review_required" => {
+                "Workflow changes need a person's check before publication".into()
+            }
             "assessment.published" if event.payload["state"] == "approved" => {
                 "Source approved".into()
             }
@@ -1516,9 +1523,13 @@ pub(super) fn detail(
             .unwrap_or("");
         let (tone, symbol) = match (event.kind.as_str(), state) {
             (_, "needs_human" | "invalid" | "lost")
-            | ("task.needs_human" | "attempt.rejected" | "attempt.lost", _) => {
-                ("attention", "alert")
-            }
+            | (
+                "task.needs_human"
+                | "attempt.rejected"
+                | "attempt.lost"
+                | "publication.workflow_review_required",
+                _,
+            ) => ("attention", "alert"),
             (_, "done" | "valid")
             | ("assessment.recorded" | "merge_request.published" | "publication.ci_passed", _) => {
                 ("success", "check")

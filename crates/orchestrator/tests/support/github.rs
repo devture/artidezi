@@ -278,9 +278,16 @@ fn reopen(w: &mut World, fixture: &Fixture) {
         Orchestrator::open(w.orchestrator.config.clone(), &w.root.join("data"), forges).unwrap();
 }
 fn world() -> (World, Fixture) {
+    world_from(false)
+}
+/// With `workflow`, the target branch also has a Check workflow.
+fn world_from(workflow: bool) -> (World, Fixture) {
     let mut w = World::new();
     let repo = w.forge.ensure_repository("org/app").unwrap();
-    let base = seed(&repo, None, "defaults.yml", "version: 1.0.0\n", "Initial");
+    let mut base = seed(&repo, None, "defaults.yml", "version: 1.0.0\n", "Initial");
+    if workflow {
+        base = seed_check_workflow(&repo, base);
+    }
     let head = seed(
         &repo,
         Some(base),
@@ -711,7 +718,10 @@ fn older_queued_publication_cannot_write_after_a_forge_becomes_read_only() {
 }
 
 fn publishing_world() -> (World, Fixture) {
-    let (mut w, fixture) = world();
+    publishing_world_from(false)
+}
+fn publishing_world_from(workflow: bool) -> (World, Fixture) {
+    let (mut w, fixture) = world_from(workflow);
     fixture.state.lock().unwrap().publication = true;
     let p = w.orchestrator.config.projects.get_mut("roles").unwrap();
     p.effects.publish_adaptation_merge_requests = true;
@@ -1380,6 +1390,40 @@ fn exact_workflow_grant_retries_and_recovers_without_a_second_proposal() {
     let state = f.state.lock().unwrap();
     assert_eq!(state.proposals.len(), 1);
     assert_eq!(state.reviews.len(), 1);
+}
+
+#[test]
+fn source_adaptation_updating_workflow_versions_publishes_without_authorization() {
+    let (mut w, f) = publishing_world_from(true);
+    f.state.lock().unwrap().workflow_permission = true;
+    reopen(&mut w, &f);
+    let id = scan(&mut w).remove(0);
+    let path = proposal(&w);
+    let script = fs::read_to_string(&path).unwrap().replace(
+        "git add defaults.yml CHANGES.md",
+        "sed -i 's/alpine3.24/alpine3.25/' .github/workflows/check.yml\ngit add defaults.yml CHANGES.md .github/workflows/check.yml",
+    );
+    fs::write(&path, script).unwrap();
+    assert_eq!(w.work(&path), AttemptState::Valid);
+
+    assert_eq!(task_state(&w, &id), TaskState::AwaitingReview);
+    assert_eq!(f.state.lock().unwrap().proposals.len(), 1);
+    let events = w.orchestrator.db.list_events(&id).unwrap();
+    let automatic: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "publication.workflow_auto_authorized")
+        .collect();
+    assert_eq!(automatic.len(), 1);
+    assert_eq!(automatic[0].actor, "orchestrator");
+    assert_eq!(
+        automatic[0].payload["changes"][0]["to"],
+        "php:8.4-alpine3.25"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != "publication.workflow_authorized")
+    );
 }
 
 fn safe_world(merge: bool) -> (World, Fixture) {

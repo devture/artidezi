@@ -30,6 +30,7 @@ base64 = "0.23"
 # Message-IDs of digest emails.
 getrandom = "0.4"
 serde_json.workspace = true
+serde-saphyr.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

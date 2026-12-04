@@ -430,7 +430,7 @@ impl Orchestrator {
             })
             .collect();
         let protected = self.protected_repositories(&policy, record, result)?;
-        if !protected.is_empty() && !self.workflow_publication_authorized(task, attempt)? {
+        if !self.workflow_publication_permitted(task, attempt, &policy, record, &protected)? {
             return self.needs_human(
                 task,
                 attempt,

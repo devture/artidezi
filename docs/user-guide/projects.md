@@ -73,7 +73,7 @@ Before enrolling a repository, check that CI on a non-default branch:
 
 An adaptation can change any script or build file that CI runs, so a job's permissions matter more than its workflow file. Use `allowed_paths` to narrow what a project's agent may change.
 
-ArtiDezi holds any proposal that changes the forge's workflow directories (`.github/workflows`, plus `.forgejo/workflows` and `.gitea/workflows` on Forgejo) until an administrator [authorizes that attempt](github-enrollment.md). On Forgejo and Gitea this hold is the only protection, because the bot's token can write workflow files. An authorized workflow can read any secret the repository can see, including organization-level ones, so review it first and keep secrets out of enrolled repositories and their organizations.
+ArtiDezi holds any proposal that changes the forge's workflow directories (`.github/workflows`, plus `.forgejo/workflows` and `.gitea/workflows` on Forgejo) until an administrator [authorizes that attempt](github-enrollment.md), unless the changes only move container images to [another version](github-enrollment.md); any change to an action or reusable workflow needs a person. On Forgejo and Gitea this hold is the only protection, because the bot's token can write workflow files. An authorized workflow can read any secret the repository can see, including organization-level ones, so review it first and keep secrets out of enrolled repositories and their organizations.
 
 ## Worker tags
 

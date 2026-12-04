@@ -109,7 +109,19 @@ source eligibility/head and target/context bases before effects. Workflow modifi
 proposed GitHub commit withhold the whole publication before its first push unless an authenticated
 admin recorded `publication.workflow_authorized` for the exact validated attempt-record digest.
 The grant event records the actor, reason, source head and affected repositories before retry. A
-new attempt cannot inherit it. Retry still uses the original validation, fresh scope/freshness gates,
+new attempt cannot inherit it. The same gate (`workflow_publication_permitted`, for source, manual
+and fix proposals) instead records `publication.workflow_auto_authorized`, with the files and
+references, when [`workflow_versions.rs`](../../crates/orchestrator/src/workflow_versions.rs)
+classifies every commit's change of every workflow file as version-only: an edited regular file
+with the same line count, whose changed lines differ only in an image reference's tag or digest
+(`image:`, `container:` or a step's `uses: docker://…`), and whose YAML differs only at the
+matching places (`jobs.*.steps[*].uses` for `docker://`, `jobs.*.container[.image]`,
+`jobs.*.services.*.image`). Actions and reusable workflows always stay for a person: a forge
+resolves their ref through the action's repository, where a branch can look like a version tag and
+a fork's commits resolve through the upstream name, while a registry tag or digest resolves only
+inside that image repository.
+Either check refusing records `publication.workflow_review_required` with the changed files, once
+per attempt record, and holds the task. Retry still uses the original validation, fresh scope/freshness gates,
 durable plan and proposal receipts; a failed or lost response never authorizes a second candidate.
 These checks bound
 authority; they do not prove semantic correctness of agent reasoning or patches.

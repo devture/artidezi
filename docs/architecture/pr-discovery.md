@@ -254,7 +254,8 @@ reconciliation after the recorded proposals were compared with the forge. It act
 task awaits review, the source passes the publication freshness check (authority, unpaused, still
 the tracked task's, open, same author/branches/frozen title, not a draft, frozen head), has no change
 request, and both the frozen policy and the current configuration (handler by ID, project effect,
-no drafts) still allow it. A `publication.workflow_authorized` event excludes the task. Every open
+no drafts) still allow it. A `publication.workflow_authorized` event excludes the task; an automatic
+`publication.workflow_auto_authorized` for version-only workflow changes doesn't. Every open
 proposal must still be the bot's open PR from its `artidezi/` branch into the configured target at
 its receipt head (`ExpectedProposal::matches`), not a draft, with successful checks and no change
 request; otherwise nothing merges. The source gates and the gates of every remaining open proposal

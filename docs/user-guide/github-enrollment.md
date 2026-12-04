@@ -253,8 +253,25 @@ foreign or moved proposals are not overwritten or duplicated. A stale source/bas
 
 When a validated proposal changes one of the forge's workflow directories (`.github/workflows` on
 GitHub)—for example, a library test matrix, application build, or deployment verification job—ordinary
-publication and ordinary retry stop before the first push. This also applies to manual merge-request
-tasks; other manual delivery modes stay held and need a new attempt. Review the exact attempt and patch, then use the admin API to
+publication and ordinary retry stop before the first push, because pushing the branch runs the changed
+workflow with the repository's CI secrets. This also applies to manual merge-request tasks and fix
+tasks; other manual delivery modes stay held and need a new attempt.
+
+The exception is a proposal whose workflow changes only move container images to another version,
+such as an update that also bumps the image of a Check workflow. Such a proposal publishes without a
+person when every changed workflow file keeps its name and line count, and each changed line is an
+`image:` or `container:` line, or a step's `uses: docker://…`, whose image keeps its registry and
+name and changes only its tag or digest: `php:8.4-alpine3.24` to `php:8.4-alpine3.25`. Everything
+else on the line, including quotes and comments, stays byte-identical. A changed image name or
+registry, any change to an action or reusable workflow (even `actions/checkout@v4` to `@v5`, since
+a branch can be named like a version), an added, removed or renamed workflow file, and any other
+edit, such as `run:` steps, `with:` inputs, environment, secrets, permissions or triggers, still
+needs a person. ArtiDezi records `publication.workflow_auto_authorized` with the changed files and
+references, bound to the attempt record like a person's authorization. A new image version runs
+with the same secrets as the old one, so only enroll repositories whose image publishers you
+already trust with them. A held task is checked again when its publication is retried.
+
+For any other workflow change, review the exact attempt and patch, then use the admin API to
 authorize that attempt and retry it:
 
 ```http

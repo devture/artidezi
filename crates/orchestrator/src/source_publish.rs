@@ -511,10 +511,167 @@ impl Orchestrator {
             .as_ref()
             .ok_or_else(|| invalid("missing attempt record"))?;
         Ok(self.db.list_events(&task.id)?.iter().any(|event| {
-            event.kind == "publication.workflow_authorized"
-                && event.attempt_id.as_deref() == Some(&attempt.id)
+            matches!(
+                event.kind.as_str(),
+                "publication.workflow_authorized" | "publication.workflow_auto_authorized"
+            ) && event.attempt_id.as_deref() == Some(&attempt.id)
                 && event.payload["attempt_record_sha256"] == record.sha256
         }))
+    }
+
+    /// Whether the attempt may publish its changes to the `protected` repositories' workflow
+    /// directories: a person authorized it, or every change there only moves an action or image
+    /// reference to another version. The latter is recorded as an automatic authorization bound to
+    /// the attempt record; otherwise the changed files are recorded for a person to review.
+    pub(crate) fn workflow_publication_permitted(
+        &self,
+        task: &Task,
+        attempt: &Attempt,
+        policy: &ResolvedProjectPolicy,
+        record: &AttemptRecord,
+        protected: &BTreeSet<String>,
+    ) -> Result<bool> {
+        if protected.is_empty() || self.workflow_publication_authorized(task, attempt)? {
+            return Ok(true);
+        }
+        let digest = &attempt
+            .attempt_record
+            .as_ref()
+            .ok_or_else(|| invalid("missing attempt record"))?
+            .sha256;
+        let mut files = Vec::new();
+        let mut changes = Vec::new();
+        let mut version_only = true;
+        for collection in &record.repositories {
+            if !protected.contains(collection.id.as_str()) {
+                continue;
+            }
+            let resolved = &policy.repositories[collection.id.as_str()];
+            let (paths, references) = self.workflow_file_changes(resolved, collection)?;
+            for path in paths {
+                files.push(serde_json::json!({"repository": collection.id, "path": path}));
+            }
+            match references {
+                Some(references) => {
+                    for (path, change) in references {
+                        changes.push(serde_json::json!({
+                            "repository": collection.id,
+                            "path": path,
+                            "location": change.location,
+                            "from": change.from,
+                            "to": change.to,
+                        }));
+                    }
+                }
+                None => version_only = false,
+            }
+        }
+        if version_only {
+            self.db.record_event(
+                Some(&task.id),
+                Some(&attempt.id),
+                "orchestrator",
+                "publication.workflow_auto_authorized",
+                serde_json::json!({
+                    "attempt_record_sha256": digest,
+                    "repositories": protected,
+                    "files": files,
+                    "changes": changes,
+                }),
+            )?;
+            return Ok(true);
+        }
+        let recorded = self.db.list_events(&task.id)?.iter().any(|event| {
+            event.kind == "publication.workflow_review_required"
+                && event.attempt_id.as_deref() == Some(&attempt.id)
+                && event.payload["attempt_record_sha256"] == *digest
+        });
+        if !recorded {
+            self.db.record_event(
+                Some(&task.id),
+                Some(&attempt.id),
+                "orchestrator",
+                "publication.workflow_review_required",
+                serde_json::json!({
+                    "attempt_record_sha256": digest,
+                    "repositories": protected,
+                    "files": files,
+                }),
+            )?;
+        }
+        Ok(false)
+    }
+
+    /// The workflow files a collection's series changes, and the reference changes in its last
+    /// commit if every commit only moves workflow references to other versions.
+    #[allow(clippy::type_complexity)]
+    fn workflow_file_changes(
+        &self,
+        resolved: &ResolvedRepository,
+        collection: &RepositoryCollection,
+    ) -> Result<(
+        BTreeSet<String>,
+        Option<Vec<(String, crate::workflow_versions::ReferenceChange)>>,
+    )> {
+        let series = collection
+            .series
+            .as_ref()
+            .ok_or_else(|| invalid("missing series"))?;
+        let protected = self.forge(&resolved.forge)?.protected_paths();
+        let cache = self.cache(&resolved.forge, &resolved.remote)?;
+        let repo = cache.repo();
+        let base = repo.find_commit(Oid::from_str(collection.base_commit.as_str())?)?;
+        let mut files = BTreeSet::new();
+        let mut changes = Some(Vec::new());
+        for commit in &series.commits {
+            let head = repo.find_commit(Oid::from_str(commit.sha.as_str())?)?;
+            let diff = repo.diff_tree_to_tree(Some(&base.tree()?), Some(&head.tree()?), None)?;
+            let mut references = Some(Vec::new());
+            for delta in diff.deltas() {
+                let old = delta.old_file();
+                let new = delta.new_file();
+                let paths = [old.path(), new.path()];
+                let touched: Vec<&std::path::Path> = paths
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|path| protected.iter().any(|prefix| path.starts_with(prefix)))
+                    .collect();
+                if touched.is_empty() {
+                    continue;
+                }
+                for path in &touched {
+                    files.insert(path.to_string_lossy().into_owned());
+                }
+                // Only an edited file keeps its name, mode and kind.
+                let file = (delta.status() == git2::Delta::Modified
+                    && old.path() == new.path()
+                    && old.mode() == new.mode()
+                    && matches!(
+                        new.mode(),
+                        git2::FileMode::Blob | git2::FileMode::BlobExecutable
+                    ))
+                .then(|| new.path())
+                .flatten();
+                let classified = match file {
+                    Some(path) => {
+                        let old = repo.find_blob(old.id())?;
+                        let new = repo.find_blob(new.id())?;
+                        crate::workflow_versions::version_only_changes(old.content(), new.content())
+                            .map(|found| (path.to_string_lossy().into_owned(), found))
+                    }
+                    None => None,
+                };
+                match (classified, references.as_mut()) {
+                    (Some((path, found)), Some(references)) => {
+                        references.extend(found.into_iter().map(|change| (path.clone(), change)));
+                    }
+                    _ => references = None,
+                }
+            }
+            changes = references.filter(|_| changes.is_some());
+        }
+        Ok((files, changes))
     }
 
     pub(crate) fn require_source_authority(
@@ -758,9 +915,13 @@ impl Orchestrator {
         }
         if result.outcome == Outcome::Proposal {
             let workflow_repositories = self.protected_repositories(&policy, record, result)?;
-            if !workflow_repositories.is_empty()
-                && !self.workflow_publication_authorized(task, attempt)?
-            {
+            if !self.workflow_publication_permitted(
+                task,
+                attempt,
+                &policy,
+                record,
+                &workflow_repositories,
+            )? {
                 return Err(outdated(
                     "Protected CI path changes require task-specific human authorization; publication withheld",
                 ));

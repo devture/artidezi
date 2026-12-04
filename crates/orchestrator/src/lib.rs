@@ -33,6 +33,7 @@ mod source_publish;
 mod source_supersession;
 pub mod state;
 pub mod tasks;
+mod workflow_versions;
 
 use artidezi_contract::time::Timestamp;
 use std::collections::BTreeMap;

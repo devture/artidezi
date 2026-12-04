@@ -573,7 +573,8 @@ controller merges the task's adaptations with a merge commit once all of the fol
 - the original change is still open at the assessed commit, not a draft, with the same author,
   branches and (for title-matched handlers) title; its source is not paused; and the handler and
   project still allow adaptation merges;
-- the adaptation does not change protected CI paths (those already needed a person to publish them).
+- the adaptation's workflow changes, if any, only updated action or image versions (a change that
+  needed a person to publish also needs one to merge).
 
 Merging gives the agent's own code the same standing as a person's merge, so enable it where
 checks cover what matters: tests, linting, a deployment dry run. A merge the forge refuses, for

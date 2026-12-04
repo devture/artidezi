@@ -887,6 +887,199 @@ fn manual_proposal_changing_protected_paths_waits_for_authorization() {
     );
 }
 
+const CHECK_WORKFLOW: &str = "name: Check\non: [push]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    container:\n      image: php:8.4-alpine3.24\n    steps:\n      - uses: actions/checkout@v4\n      - run: composer test\n";
+
+/// Commits `.github/workflows/check.yml` on top of `parent` as the new main branch.
+fn seed_check_workflow(repo: &Repository, parent: Oid) -> Oid {
+    let parent = repo.find_commit(parent).unwrap();
+    let blob = repo.blob(CHECK_WORKFLOW.as_bytes()).unwrap();
+    let mut workflows = repo.treebuilder(None).unwrap();
+    workflows.insert("check.yml", blob, 0o100644).unwrap();
+    let workflows = workflows.write().unwrap();
+    let mut github = repo.treebuilder(None).unwrap();
+    github.insert("workflows", workflows, 0o040000).unwrap();
+    let github = github.write().unwrap();
+    let mut root = repo.treebuilder(Some(&parent.tree().unwrap())).unwrap();
+    root.insert(".github", github, 0o040000).unwrap();
+    let tree = repo.find_tree(root.write().unwrap()).unwrap();
+    let sig = git2::Signature::now("Upstream", "up@invalid").unwrap();
+    repo.commit(
+        Some("refs/heads/main"),
+        &sig,
+        &sig,
+        "Add CI",
+        &tree,
+        &[&parent],
+    )
+    .unwrap()
+}
+
+/// A manual task whose agent edits the seeded workflow with `sed`, along with CHANGES.md.
+fn workflow_edit_task(w: &mut World, sed: &str) -> Task {
+    let repo = w.forge.ensure_repository("org/role").unwrap();
+    seed_check_workflow(&repo, repo.refname_to_id("refs/heads/main").unwrap());
+    let task = w
+        .orchestrator
+        .create_manual_task(
+            "roles",
+            "Do the thing: record a change.",
+            "slavi",
+            &TaskSelection::default(),
+        )
+        .unwrap();
+    let script = proposal_script(false).replace(
+        "git add CHANGES.md",
+        &format!("sed -i '{sed}' .github/workflows/check.yml\ngit add CHANGES.md .github/workflows/check.yml"),
+    );
+    let script = w.script("agent.sh", &script);
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    task
+}
+
+fn events_of(w: &World, task: &Task, kind: &str) -> Vec<Event> {
+    w.orchestrator
+        .db
+        .list_events(&task.id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == kind)
+        .collect()
+}
+
+#[test]
+fn manual_proposal_updating_workflow_versions_publishes_without_authorization() {
+    let mut w = World::new();
+    let task = workflow_edit_task(&mut w, "s/alpine3.24/alpine3.25/");
+
+    let task = w.orchestrator.db.get_task(&task.id).unwrap();
+    assert_eq!(task.state, TaskState::AwaitingReview);
+    assert_eq!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&task.id)
+            .unwrap()
+            .len(),
+        1
+    );
+    let attempt = w.orchestrator.db.latest_attempt(&task.id).unwrap().unwrap();
+    let [event] = events_of(&w, &task, "publication.workflow_auto_authorized")
+        .try_into()
+        .unwrap();
+    assert_eq!(event.attempt_id.as_deref(), Some(attempt.id.as_str()));
+    assert_eq!(
+        event.payload["attempt_record_sha256"],
+        attempt.attempt_record.as_ref().unwrap().sha256
+    );
+    assert_eq!(
+        event.payload["changes"],
+        serde_json::json!([
+            {"repository": "role", "path": ".github/workflows/check.yml", "location": "jobs.check.container.image", "from": "php:8.4-alpine3.24", "to": "php:8.4-alpine3.25"},
+        ])
+    );
+    assert!(events_of(&w, &task, "publication.workflow_review_required").is_empty());
+}
+
+#[test]
+fn held_workflow_version_update_publishes_on_retry() {
+    let mut w = World::new();
+    // Publication stops after the push, like a task held before automatic authorization existed.
+    w.forge.fail_next_create("org/role");
+    let task = workflow_edit_task(&mut w, "s/alpine3.24/alpine3.25/");
+    assert!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&task.id)
+            .unwrap()
+            .is_empty()
+    );
+    rusqlite::Connection::open(w.root.join("data/artidezi.sqlite"))
+        .unwrap()
+        .execute(
+            "DELETE FROM events WHERE task_id = ?1 AND kind = 'publication.workflow_auto_authorized'",
+            [&task.id],
+        )
+        .unwrap();
+    let held = w.orchestrator.db.get_task(&task.id).unwrap();
+    assert!(matches!(
+        held.state,
+        TaskState::NeedsHuman | TaskState::WaitingToRetry
+    ));
+
+    let task = w.orchestrator.retry_publication(&task.id, "slavi").unwrap();
+
+    assert_eq!(task.state, TaskState::AwaitingReview);
+    assert_eq!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&task.id)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        events_of(&w, &task, "publication.workflow_auto_authorized").len(),
+        1
+    );
+}
+
+#[test]
+fn manual_proposal_changing_a_workflow_step_waits_for_authorization() {
+    let mut w = World::new();
+    let task = workflow_edit_task(
+        &mut w,
+        "s/alpine3.24/alpine3.25/; s/composer test/composer test --all/",
+    );
+
+    let held = w.orchestrator.db.get_task(&task.id).unwrap();
+    assert_eq!(held.state, TaskState::NeedsHuman);
+    assert!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&task.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(events_of(&w, &task, "publication.workflow_auto_authorized").is_empty());
+    let attempt = w.orchestrator.db.latest_attempt(&task.id).unwrap().unwrap();
+    let record = attempt.attempt_record.clone().unwrap();
+    let [event] = events_of(&w, &task, "publication.workflow_review_required")
+        .try_into()
+        .unwrap();
+    assert_eq!(event.payload["attempt_record_sha256"], record.sha256);
+    assert_eq!(
+        event.payload["files"],
+        serde_json::json!([{"repository": "role", "path": ".github/workflows/check.yml"}])
+    );
+
+    // An ordinary retry is held again without recording the review twice.
+    let again = w.orchestrator.retry_publication(&task.id, "slavi").unwrap();
+    assert_eq!(again.state, TaskState::NeedsHuman);
+    assert_eq!(
+        events_of(&w, &task, "publication.workflow_review_required").len(),
+        1
+    );
+
+    let task = w
+        .orchestrator
+        .authorize_workflow_publication(
+            &task.id,
+            &attempt.id,
+            &record.sha256,
+            "Reviewed the workflow change",
+            "slavi",
+        )
+        .unwrap();
+    assert_eq!(task.state, TaskState::AwaitingReview);
+    assert_eq!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&task.id)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[test]
 fn ticks_keep_an_hourly_database_snapshot_for_file_backups() {
     let mut w = World::new();
