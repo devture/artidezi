@@ -29,7 +29,7 @@ pub struct ClaudeHarness {
 
 /// Built-in tools an unattended attempt gets. Scheduling, worktree, workflow and messaging tools
 /// are left out: they either outlive the process or multiply cost without helping a single task.
-const TOOLS: &[&str] = &["Bash", "Read", "Edit", "Write", "Task"];
+const TOOLS: &[&str] = &["Bash", "Read", "Edit", "Write", "Agent"];
 const WEB_TOOLS: &[&str] = &["WebSearch", "WebFetch"];
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
@@ -444,7 +444,7 @@ not json
         assert!(args.contains("--effort medium"), "{args}");
         assert!(args.contains("--max-budget-usd 3"), "{args}");
         assert!(
-            args.ends_with("--tools Bash Read Edit Write Task"),
+            args.ends_with("--tools Bash Read Edit Write Agent"),
             "{args}"
         );
         assert!(
@@ -465,7 +465,7 @@ not json
             "anthropic_api_key",
         ))
         .unwrap();
-        assert!(live.args.join(" ").ends_with("Task WebSearch WebFetch"));
+        assert!(live.args.join(" ").ends_with("Agent WebSearch WebFetch"));
         assert!(!live.args.contains(&"--effort".to_owned()));
         assert!(
             !live

@@ -156,12 +156,13 @@ provider configuration, so any endpoint implementing that API can be selected th
 `model_endpoints` without a Pi-specific provider integration. The Claude adapter runs Claude Code
 headless (`claude --print`, `stream-json` output) with an Anthropic API key in its environment,
 permission checks bypassed, no settings files or MCP servers, and a fixed tool set (shell, file
-read/edit/write and subagents, plus web search/fetch only when the job's web search mode is
-`live` with a public-internet scope; other web search settings are refused). Its final `result`
-event supplies the usage, including cache reads and writes and Claude Code's cost estimate. A stream without that event
-(timeout, crash) records no usage rather than an undercount. An error result (rejected key, budget
-or turn limit) or a missing result makes the attempt a harness error even after a zero exit status
-or a written result document, so nothing from that run is acted on. Profiles supply
+read/edit/write and subagent spawning via `Agent`, plus web search/fetch only when the job's web
+search mode is `live` with a public-internet scope; other web search settings are refused). Its
+final `result` event supplies the usage, including cache reads and writes and Claude Code's cost
+estimate. A stream without that event (timeout, crash) records no usage rather than an
+undercount. An error result (rejected key, budget or turn limit) or a missing result makes the
+attempt a harness error even after a zero exit status or a written result document, so nothing from
+that run is acted on. Profiles supply
 model/harness settings, and the adapters build fresh noninteractive invocations. For Claude,
 `model_settings.max_output_tokens` sets `CLAUDE_CODE_MAX_OUTPUT_TOKENS` for that invocation. When
 omitted, Claude Code chooses its model-specific default. Claude Code 2.1.330 restored the automatic
