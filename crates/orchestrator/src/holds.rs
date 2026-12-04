@@ -433,7 +433,7 @@ impl Orchestrator {
             && attempt.state.is_terminal()
             && attempt.state != AttemptState::Valid
         {
-            self.reject_run(task, &attempt, "The worker result was rejected")?;
+            self.reject_run(task, &attempt, crate::ingest::REJECTED)?;
             return self.clear_delivery_hold(task);
         }
         self.db

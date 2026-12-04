@@ -20,6 +20,7 @@ impl Orchestrator {
         attempt: &Attempt,
         reason: &str,
         problems: &[String],
+        recorded: bool,
     ) -> Result<bool> {
         let mut superseded = false;
         if let Some(source) = crate::discovery::source_of(task)? {
@@ -38,18 +39,80 @@ impl Orchestrator {
                 superseded = true;
             }
         }
-        self.db.record_event(
-            Some(&task.id),
-            Some(&attempt.id),
-            "orchestrator",
-            "attempt.rejected",
-            serde_json::json!({"problems":problems,"transient_failure":reason}),
-        )?;
+        if !recorded {
+            self.db.record_event(
+                Some(&task.id),
+                Some(&attempt.id),
+                "orchestrator",
+                "attempt.rejected",
+                serde_json::json!({"problems":problems,"transient_failure":reason}),
+            )?;
+        }
         if !superseded {
             self.db.record_transient_failure(&attempt.id, reason)?;
             self.state_access().recover_expired_at(Timestamp::now())?;
         }
         Ok(true)
+    }
+
+    /// A crash between judging a result invalid and acting on it left `task` working with that
+    /// result as its latest attempt: act on it as ingestion would have, through the same
+    /// [`Self::act_on_rejection`], with the problems and transient classification it stored. Its
+    /// `attempt.rejected` event is not recorded twice. Returns whether there was such a rejection;
+    /// a transient failure already recorded waits for its replacement attempt instead.
+    pub(crate) fn resume_rejection(&mut self, task: &Task, attempt: &Attempt) -> Result<bool> {
+        if task.state != TaskState::Working
+            || attempt.state != AttemptState::Invalid
+            || self.db.transient_failure_recorded(&attempt.id)?
+        {
+            return Ok(false);
+        }
+        // A record that cannot be read again is not run again: the result goes to a person.
+        let transient = if attempt.result.is_none() {
+            self.stored_transient_failure(attempt)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(attempt = %attempt.id, %error, "rejected record unreadable");
+                    None
+                })
+        } else {
+            None
+        };
+        let recorded = self.db.list_events(&task.id)?.iter().any(|event| {
+            event.kind == "attempt.rejected" && event.attempt_id.as_deref() == Some(&attempt.id)
+        });
+        let message = if attempt.validation_problems == [crate::ingest::UNFINISHED_VALIDATION] {
+            crate::ingest::UNFINISHED_REJECTED
+        } else {
+            crate::ingest::REJECTED
+        };
+        self.act_on_rejection(
+            task,
+            attempt,
+            &attempt.validation_problems,
+            transient,
+            message,
+            recorded,
+        )?;
+        Ok(true)
+    }
+
+    /// How ingestion classified a judged attempt's transient failure, from its stored record and
+    /// problems. A record of another attempt or job is none.
+    fn stored_transient_failure(&self, attempt: &Attempt) -> Result<Option<&'static str>> {
+        let Some(reference) = &attempt.attempt_record else {
+            return Ok(None);
+        };
+        let record: AttemptRecord = self.artifacts.get_json(reference)?;
+        if record.attempt_id.as_str() != attempt.id || record.job != attempt.job {
+            return Ok(None);
+        }
+        let job = self.load_job(attempt)?;
+        Ok(transient_failure(
+            &self.artifacts,
+            &job,
+            &record,
+            &attempt.validation_problems,
+        ))
     }
 
     /// Adopt transient failures left by an older controller or a restart, and reconcile held
@@ -101,17 +164,7 @@ impl Orchestrator {
                 .get(&attempt.worker_pool)
                 .is_some_and(|pool| pool.transient_failure_retries > 0)
         {
-            let Some(reference) = &attempt.attempt_record else {
-                return Ok(());
-            };
-            let record: AttemptRecord = self.artifacts.get_json(reference)?;
-            let job = self.load_job(&attempt)?;
-            if record.attempt_id.as_str() != attempt.id || record.job != attempt.job {
-                return Ok(());
-            }
-            let Some(reason) =
-                transient_failure(&self.artifacts, &job, &record, &attempt.validation_problems)
-            else {
+            let Some(reason) = self.stored_transient_failure(&attempt)? else {
                 return Ok(());
             };
             if let Some(source) = crate::discovery::source_of(task)? {

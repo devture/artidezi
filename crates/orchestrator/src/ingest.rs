@@ -25,6 +25,13 @@ use sha2::{Digest, Sha256};
 use crate::state::StateAccess;
 use crate::{Orchestrator, OrchestratorError, Result};
 
+/// Why a result judged invalid is rejected.
+pub(crate) const REJECTED: &str = "The worker result was rejected";
+/// The problem of a result whose validation a crash interrupted.
+pub(crate) const UNFINISHED_VALIDATION: &str = "validation did not finish";
+/// Why such a result is rejected.
+pub(crate) const UNFINISHED_REJECTED: &str = "Validation of the worker result did not finish";
+
 pub struct PreviousFiles {
     pub attempt_document: Vec<u8>,
     pub result_document: Option<Vec<u8>>,
@@ -164,33 +171,59 @@ impl Orchestrator {
                     )?;
                 }
             }
-            _ => {
-                if let Some(reason) = transient_failure
-                    && self
-                        .config
-                        .worker_pools
-                        .get(&attempt.worker_pool)
-                        .is_some_and(|pool| pool.transient_failure_retries > 0)
-                    && self.retry_transient_execution(&task, &attempt, reason, &problems)?
-                {
-                    self.persist_forge_backoffs()?;
-                    return Ok(state);
-                }
-                self.db.record_event(
-                    Some(&task.id),
-                    Some(attempt_id),
-                    "orchestrator",
-                    "attempt.rejected",
-                    serde_json::json!({"problems": problems}),
-                )?;
-                self.reject_run(&task, &attempt, "The worker result was rejected")?;
-            }
+            _ => self.act_on_rejection(
+                &task,
+                &attempt,
+                &problems,
+                transient_failure,
+                REJECTED,
+                false,
+            )?,
         }
         self.persist_forge_backoffs()?;
         Ok(state)
     }
 
+    /// Acts on a result judged invalid: a transient execution failure is run again while its pool
+    /// allows it, anything else is rejected. `recorded` says that the attempt's `attempt.rejected`
+    /// event exists already, as when startup finishes a rejection that a crash interrupted
+    /// ([`Self::resume_rejection`]).
+    pub(crate) fn act_on_rejection(
+        &mut self,
+        task: &Task,
+        attempt: &Attempt,
+        problems: &[String],
+        transient_failure: Option<&'static str>,
+        message: &str,
+        recorded: bool,
+    ) -> Result<()> {
+        if let Some(reason) = transient_failure
+            && self
+                .config
+                .worker_pools
+                .get(&attempt.worker_pool)
+                .is_some_and(|pool| pool.transient_failure_retries > 0)
+            && self.retry_transient_execution(task, attempt, reason, problems, recorded)?
+        {
+            return Ok(());
+        }
+        if !recorded {
+            self.db.record_event(
+                Some(&task.id),
+                Some(&attempt.id),
+                "orchestrator",
+                "attempt.rejected",
+                serde_json::json!({"problems": problems}),
+            )?;
+        }
+        self.reject_run(task, attempt, message)
+    }
+
     /// A worker result could not be accepted: ask, or evaluate its incoming change again.
+    ///
+    /// Not atomic: a crash before it moved the task on leaves the task working with a rejected
+    /// latest attempt, which startup acts on again ([`Self::resume_rejection`]). Each step can be
+    /// repeated.
     pub(crate) fn reject_run(
         &mut self,
         task: &Task,

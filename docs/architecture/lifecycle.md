@@ -23,7 +23,10 @@ These are separate identities because completing an assessment must not erase it
 4. [Ingestion](../../crates/orchestrator/src/ingest.rs) validates identities, hashes, result semantics,
    repository collections, Git series and configured verification records against the stored job.
 5. A valid outcome goes through [publication](../../crates/orchestrator/src/publish.rs). Invalid,
-   failed or uncertain work goes to human attention with the evidence preserved.
+   failed or uncertain work goes to human attention with the evidence preserved. A restart between
+   judging a result invalid and acting on it leaves the task `working`; startup then acts on the
+   stored judgement the same way: a transient failure is run again while its pool allows, an
+   incoming change gets the retry of a failed run, and anything else goes to a person.
 6. [Maintenance](../../crates/orchestrator/src/maintenance.rs) reconciles proposals with the forge and
    completes delivery when the required changes have landed.
 

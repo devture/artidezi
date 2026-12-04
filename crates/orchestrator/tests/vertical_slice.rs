@@ -1154,6 +1154,116 @@ fn attempt_left_uploaded_by_a_crash_is_rejected_on_the_next_tick() {
     assert_eq!(task.state, TaskState::NeedsHuman);
 }
 
+/// What a crash right after judging a task's queued attempt invalid leaves: the attempt is
+/// rejected, without its event, and its task is still working.
+fn rejected_without_acting(w: &mut World, task_id: &str) -> Attempt {
+    let queued = w.orchestrator.db.latest_attempt(task_id).unwrap().unwrap();
+    let (attempt, _) = w
+        .orchestrator
+        .db
+        .lease_next_attempt(
+            &queued.worker_pool,
+            "w1",
+            SignedDuration::from_hours(1),
+            Timestamp::now(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.id, queued.id);
+    let record = w.orchestrator.artifacts.put(b"{}").unwrap();
+    w.orchestrator
+        .db
+        .record_upload(&attempt.id, "w1", &record, None, None)
+        .unwrap();
+    let problems = vec!["attempt record does not parse: missing field".to_owned()];
+    assert_eq!(
+        w.orchestrator
+            .db
+            .judge_attempt(&attempt.id, problems, false)
+            .unwrap(),
+        AttemptState::Invalid
+    );
+    assert_eq!(
+        w.orchestrator.db.get_task(task_id).unwrap().state,
+        TaskState::Working
+    );
+    w.orchestrator.db.get_attempt(&attempt.id).unwrap()
+}
+
+/// Starts the controller again on the same data, with the current configuration.
+fn restart(w: &mut World) {
+    let mut forges: BTreeMap<String, Box<dyn ForgeAdapter>> = BTreeMap::new();
+    forges.insert("fake".into(), Box::new(w.forge()));
+    w.orchestrator =
+        Orchestrator::open(w.orchestrator.config.clone(), &w.root.join("data"), forges).unwrap();
+}
+
+/// The task's events of `kind`.
+fn events_named(w: &World, task_id: &str, kind: &str) -> Vec<Event> {
+    w.orchestrator
+        .db
+        .list_events(task_id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == kind)
+        .collect()
+}
+
+#[test]
+fn restart_recovers_a_judged_rejection_of_a_manual_task() {
+    let mut w = World::new();
+    let task = w
+        .orchestrator
+        .create_manual_task("roles", "Do the thing.", "slavi", &TaskSelection::default())
+        .unwrap();
+    let attempt = rejected_without_acting(&mut w, &task.id);
+
+    restart(&mut w);
+    // As ingestion would have: the rejection is recorded and the task needs a person.
+    let state = |w: &World| w.orchestrator.db.get_task(&task.id).unwrap().state;
+    assert_eq!(state(&w), TaskState::NeedsHuman);
+    let rejected = events_named(&w, &task.id, "attempt.rejected");
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].attempt_id.as_deref(), Some(attempt.id.as_str()));
+    assert_eq!(
+        rejected[0].payload["problems"][0],
+        "attempt record does not parse: missing field"
+    );
+    // Another restart finds nothing left to do.
+    restart(&mut w);
+    assert_eq!(state(&w), TaskState::NeedsHuman);
+    assert_eq!(events_named(&w, &task.id, "attempt.rejected").len(), 1);
+    assert_eq!(w.orchestrator.db.list_attempts(&task.id).unwrap().len(), 1);
+}
+
+#[test]
+fn restart_recovers_a_judged_rejection_whose_event_was_recorded() {
+    let mut w = World::new();
+    let task = w
+        .orchestrator
+        .create_manual_task("roles", "Do the thing.", "slavi", &TaskSelection::default())
+        .unwrap();
+    let attempt = rejected_without_acting(&mut w, &task.id);
+    // The crash came after the event.
+    w.orchestrator
+        .db
+        .record_event(
+            Some(&task.id),
+            Some(&attempt.id),
+            "orchestrator",
+            "attempt.rejected",
+            serde_json::json!({"problems": attempt.validation_problems}),
+        )
+        .unwrap();
+
+    restart(&mut w);
+    assert_eq!(
+        w.orchestrator.db.get_task(&task.id).unwrap().state,
+        TaskState::NeedsHuman
+    );
+    assert_eq!(events_named(&w, &task.id, "attempt.rejected").len(), 1);
+}
+
 #[test]
 fn reviewers_see_the_patch_built_from_the_git_objects() {
     let mut w = World::new();
@@ -2427,6 +2537,81 @@ fn model_capacity_failure_schedules_a_retry_and_adopts_old_holds() {
             "recovery must be idempotent"
         );
     }
+}
+
+/// A crash after recording a transient failure's rejection, before its retry: startup queues the
+/// retry, as ingestion does.
+#[test]
+fn restart_recovers_a_judged_rejection_of_a_transient_failure() {
+    let mut w = World::new();
+    let harness = artidezi_contract::job::Harness::Codex;
+    w.orchestrator
+        .config
+        .agent_profiles
+        .get_mut("fake")
+        .unwrap()
+        .harness = harness;
+    let pool = w
+        .orchestrator
+        .config
+        .worker_pools
+        .get_mut("personal")
+        .unwrap();
+    pool.harnesses = vec![harness];
+    pool.transient_failure_retries = 0;
+    let endpoint = w
+        .orchestrator
+        .config
+        .model_endpoints
+        .get_mut("fake")
+        .unwrap();
+    (endpoint.provider, endpoint.auth_mode) = (
+        artidezi_config::model::ModelProvider::Openai,
+        "chatgpt_login".into(),
+    );
+    let task = w
+        .orchestrator
+        .create_manual_task(
+            "roles",
+            "Do the thing.",
+            "operator",
+            &TaskSelection::default(),
+        )
+        .unwrap();
+    let event = r#"{"type":"turn.failed","error":{"message":"Selected model is at capacity. Please try a different model."}}"#;
+    let script = w.script(
+        "capacity.sh",
+        &format!("true\nprintf '%s\\n' '{event}'\nexit 1"),
+    );
+    assert_eq!(
+        w.work_with_record(&script, |record| record.harness.name = "codex".into()),
+        AttemptState::Invalid
+    );
+    // The rejection is recorded; put the task back where the crash would have left it, with
+    // retries now allowed.
+    assert_eq!(events_named(&w, &task.id, "attempt.rejected").len(), 1);
+    w.orchestrator
+        .db
+        .set_task_state(&task.id, TaskState::Working, "test")
+        .unwrap();
+    w.orchestrator
+        .config
+        .worker_pools
+        .get_mut("personal")
+        .unwrap()
+        .transient_failure_retries = 2;
+
+    restart(&mut w);
+    let latest = w.orchestrator.db.latest_attempt(&task.id).unwrap().unwrap();
+    assert_eq!((latest.number, latest.state), (2, AttemptState::Queued));
+    assert!(latest.not_before.unwrap() > Timestamp::now());
+    assert_eq!(
+        w.orchestrator.db.get_task(&task.id).unwrap().state,
+        TaskState::Working
+    );
+    assert_eq!(events_named(&w, &task.id, "attempt.rejected").len(), 1);
+    restart(&mut w);
+    assert_eq!(w.orchestrator.db.list_attempts(&task.id).unwrap().len(), 2);
 }
 
 /// The projection reads stored state only and keeps running while automatic work is paused.

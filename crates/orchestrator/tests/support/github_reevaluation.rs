@@ -383,6 +383,35 @@ fn a_failed_run_waiting_for_its_retry_follows_the_change() {
     assert!(tick(&mut w, 90_000).discovered.is_empty());
 }
 
+/// A crash between judging a run's result invalid and acting on it: startup gives the change the
+/// retry that a failed run gets, once.
+#[test]
+fn restart_recovers_a_judged_rejection_of_an_incoming_change() {
+    let (mut w, f) = safe_world(true);
+    let id = scan(&mut w).remove(0);
+    let attempt = super::super::rejected_without_acting(&mut w, &id);
+    reopen(&mut w, &f);
+    assert_eq!(task_state(&w, &id), TaskState::WaitingToRetry);
+    assert_eq!(hold(&w).retry, Some(EvaluationRetry::Failed));
+    let rejected = |w: &World| {
+        w.orchestrator
+            .db
+            .list_events(&id)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "attempt.rejected")
+            .count()
+    };
+    assert_eq!(rejected(&w), 1);
+    reopen(&mut w, &f);
+    assert_eq!(task_state(&w, &id), TaskState::WaitingToRetry);
+    assert_eq!(rejected(&w), 1);
+    assert_eq!(
+        w.orchestrator.db.latest_attempt(&id).unwrap().unwrap().id,
+        attempt.id
+    );
+}
+
 #[test]
 fn rule_breaking_or_refused_runs_and_switched_off_retries_ask_right_away() {
     let (mut w, _f) = safe_world(true);

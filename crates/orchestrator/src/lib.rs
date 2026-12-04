@@ -193,8 +193,17 @@ impl Orchestrator {
         // repeat, and otherwise asks a person.
         use artidezi_store::model::{AttemptState, TaskKind, TaskState};
         for task in orchestrator.db.list_tasks(Some(TaskState::Working))? {
+            let Some(attempt) = orchestrator.db.latest_attempt(&task.id)? else {
+                continue;
+            };
+            // A crash can also come between judging a result invalid and acting on it.
+            if attempt.state == AttemptState::Invalid {
+                if let Err(error) = orchestrator.resume_rejection(&task, &attempt) {
+                    tracing::warn!(task = %task.id, %error, "could not act on a rejected result");
+                }
+                continue;
+            }
             if task.kind != TaskKind::Renovate
-                && let Some(attempt) = orchestrator.db.latest_attempt(&task.id)?
                 && attempt.state == AttemptState::Valid
                 && !orchestrator.hold_fix_for_instance(&task, &attempt)?
                 && !orchestrator.resume_undelivered_run(&task, &attempt)?

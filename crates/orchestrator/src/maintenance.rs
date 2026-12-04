@@ -28,21 +28,17 @@ impl Orchestrator {
     /// crash or panic during validation. Without this, its task would stay active forever.
     fn reject_unfinished_validations(&mut self) -> Result<()> {
         for attempt in self.db.attempts_in_state(AttemptState::Uploaded)? {
-            let problems = vec!["validation did not finish".to_owned()];
+            let problems = vec![crate::ingest::UNFINISHED_VALIDATION.to_owned()];
             self.db
                 .judge_attempt(&attempt.id, problems.clone(), false)?;
             let task = self.db.get_task(&attempt.task_id)?;
-            self.db.record_event(
-                Some(&task.id),
-                Some(&attempt.id),
-                "orchestrator",
-                "attempt.rejected",
-                serde_json::json!({"problems": problems}),
-            )?;
-            self.reject_run(
+            self.act_on_rejection(
                 &task,
                 &attempt,
-                "Validation of the worker result did not finish",
+                &problems,
+                None,
+                crate::ingest::UNFINISHED_REJECTED,
+                false,
             )?;
         }
         Ok(())
