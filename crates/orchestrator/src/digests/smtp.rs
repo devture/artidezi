@@ -121,23 +121,34 @@ fn from_header(from: &Mailbox) -> Option<HeaderValue> {
         quoted
     };
     let address: &str = from.email.as_ref();
-    // Folds at spaces, inside a quoted string too, wherever the line would pass 78 characters
-    // ("From: " included). A fold replaces one space, so unfolding gives the same text back; it is
-    // never placed before an empty piece, so no line is left with only whitespace.
+    // Folds before a word, inside a quoted string too, wherever its line would pass 78 characters
+    // ("From:" included): the line break goes before the spaces that precede the word, so unfolding
+    // gives the same text back, and every line has a word on it. The first word can move to the
+    // second line, after the space lettre writes behind "From:".
+    let text = format!("{phrase} <{address}>");
     let mut value = String::new();
-    let mut line = "From: ".len();
-    for (index, piece) in format!("{phrase} <{address}>").split(' ').enumerate() {
-        if index > 0 {
-            if !piece.is_empty() && line + 1 + piece.len() > 78 {
-                value.push_str("\r\n ");
-                line = 1;
-            } else {
-                value.push(' ');
-                line += 1;
-            }
+    let mut line = "From:".len();
+    let mut rest = text.as_str();
+    let mut first = true;
+    while !rest.is_empty() {
+        let word_start = rest.len() - rest.trim_start_matches(' ').len();
+        let word_end = rest[word_start..]
+            .find(' ')
+            .map_or(rest.len(), |end| word_start + end);
+        // The first word's space is the one lettre writes.
+        let spaces = if first { " " } else { &rest[..word_start] };
+        let word = &rest[word_start..word_end];
+        if line + spaces.len() + word.len() > 78 {
+            value.push_str("\r\n");
+            value.push_str(spaces);
+            line = 0;
+        } else if !first {
+            value.push_str(spaces);
         }
-        value.push_str(piece);
-        line += piece.len();
+        value.push_str(word);
+        line += spaces.len() + word.len();
+        rest = &rest[word_end..];
+        first = false;
     }
     Some(HeaderValue::dangerous_new_pre_encoded(
         HeaderName::new_from_ascii_str("From"),

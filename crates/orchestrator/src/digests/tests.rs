@@ -1143,7 +1143,55 @@ fn long_sender_names_are_folded_at_spaces() {
             assert!(line.len() <= 78, "{line:?} in {header}");
             assert!(!line.trim().is_empty(), "{header}");
         }
-        assert_eq!(header.replace("\r\n", ""), unfolded);
+        assert_eq!(
+            header.replace("\r\n", "").replacen("From:  ", "From: ", 1),
+            unfolded
+        );
+    }
+}
+
+#[test]
+fn sender_names_fold_wherever_a_line_would_be_too_long() {
+    let a = |n: usize| "A".repeat(n);
+    for (name, expected) in [
+        // Fits exactly: "From: " and 72 characters.
+        (a(72), format!("From: {}\r\n <artidezi@example.com>", a(72))),
+        // The first word moves to the next line rather than make the first one 79 characters.
+        (
+            a(73),
+            format!("From: \r\n {}\r\n <artidezi@example.com>", a(73)),
+        ),
+        // Folds before both spaces, not after them.
+        (
+            format!("{}  B", a(71)),
+            format!("From: \"{}\r\n  B\" <artidezi@example.com>", a(71)),
+        ),
+        (
+            format!("{} B", a(70)),
+            format!("From: {} B\r\n <artidezi@example.com>", a(70)),
+        ),
+    ] {
+        let from = lettre::message::Mailbox::new(
+            Some(name.clone()),
+            "artidezi@example.com".parse().unwrap(),
+        );
+        let message = smtp::message(&from, &sample()).unwrap();
+        assert_eq!(
+            message
+                .envelope()
+                .from()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("artidezi@example.com")
+        );
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        assert!(
+            raw.contains(&format!("{expected}\r\nTo: ")),
+            "{name}: {raw}"
+        );
+        for line in expected.split("\r\n") {
+            assert!(line.len() <= 78, "{line:?}");
+        }
     }
 }
 
