@@ -91,6 +91,62 @@ impl SmtpMailer {
     }
 }
 
+/// The `From` header with a printable-ASCII display name as plain words or, when it has other
+/// characters such as parentheses, a quoted string (RFC 5322, section 3.4); lettre would send any
+/// such name as a base64 encoded-word, which spam filters count against plain-ASCII text. `None`
+/// leaves the header to lettre: no name, a name that needs an encoded-word (non-ASCII text) and
+/// one with `=?`, which some clients decode as an encoded-word even when quoted. Only printable
+/// ASCII is written as it is, so a name cannot inject a header line.
+fn from_header(from: &Mailbox) -> Option<HeaderValue> {
+    let name = from.name.as_deref()?.trim();
+    if name.is_empty() || name.contains("=?") || !name.bytes().all(|b| matches!(b, b' '..=b'~')) {
+        return None;
+    }
+    let atext = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b);
+    let phrase = if name
+        .split(' ')
+        .all(|word| !word.is_empty() && word.bytes().all(atext))
+    {
+        name.to_owned()
+    } else {
+        let mut quoted = String::with_capacity(name.len() + 2);
+        quoted.push('"');
+        for c in name.chars() {
+            if matches!(c, '"' | '\\') {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted.push('"');
+        quoted
+    };
+    let address: &str = from.email.as_ref();
+    // Folds at spaces, inside a quoted string too, wherever the line would pass 78 characters
+    // ("From: " included). A fold replaces one space, so unfolding gives the same text back; it is
+    // never placed before an empty piece, so no line is left with only whitespace.
+    let mut value = String::new();
+    let mut line = "From: ".len();
+    for (index, piece) in format!("{phrase} <{address}>").split(' ').enumerate() {
+        if index > 0 {
+            if !piece.is_empty() && line + 1 + piece.len() > 78 {
+                value.push_str("\r\n ");
+                line = 1;
+            } else {
+                value.push(' ');
+                line += 1;
+            }
+        }
+        value.push_str(piece);
+        line += piece.len();
+    }
+    Some(HeaderValue::dangerous_new_pre_encoded(
+        HeaderName::new_from_ascii_str("From"),
+        // What lettre parses back, for the envelope; it names the same mailbox.
+        from.to_string(),
+        value,
+    ))
+}
+
 /// A new `Message-ID` (RFC 5322, section 3.6.4): 128 random bits under the sender's domain, which
 /// the operator controls, so that ids stay unique and the receiving filters see a matching domain.
 fn message_id(from: &Mailbox) -> std::result::Result<String, SendError> {
@@ -117,8 +173,11 @@ pub fn message(from: &Mailbox, email: &DigestEmail) -> std::result::Result<Messa
         .to
         .parse()
         .map_err(|error| permanent(format!("invalid recipient address: {error}")))?;
-    let mut builder = Message::builder()
-        .from(from.clone())
+    let mut builder = Message::builder().from(from.clone());
+    if let Some(header) = from_header(from) {
+        builder = builder.raw_header(header);
+    }
+    let mut builder = builder
         .to(Mailbox::new(None, to))
         .subject(email.subject.clone())
         .message_id(Some(message_id(from)?))

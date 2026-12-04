@@ -639,7 +639,8 @@ exchange holds no lock. It does not consult the automatic-work pause and makes n
 SMTP uses lettre with rustls and the platform verifier; messages carry `Auto-Submitted:
 auto-generated`, a per-instance `List-Id`, a `Date` and their own `Message-ID` (128 random bits under
 the sender address's domain, as receiving spam filters expect one), and headers are built only from
-trusted text.
+trusted text. A printable-ASCII `from_name` is sent as plain words or a quoted string; only other
+names use an RFC 2047 encoded-word, since filters count base64 for plain-ASCII text against a sender.
 Both transports sit behind one `Transport` interface, which routes each rendered message to the
 transport of its destination.
 

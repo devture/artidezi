@@ -1043,6 +1043,109 @@ fn every_message_has_its_own_message_id_under_the_sender_domain_and_a_date() {
 }
 
 #[test]
+fn ascii_sender_names_are_sent_as_plain_or_quoted_text() {
+    let long = "A".repeat(60);
+    for (name, expected) in [
+        (
+            "ArtiDezi",
+            "From: ArtiDezi <artidezi@example.com>".to_owned(),
+        ),
+        (
+            "ArtiDezi Ops",
+            "From: ArtiDezi Ops <artidezi@example.com>".to_owned(),
+        ),
+        (
+            "ArtiDezi (main)",
+            r#"From: "ArtiDezi (main)" <artidezi@example.com>"#.to_owned(),
+        ),
+        (
+            "Ops, Inc.",
+            r#"From: "Ops, Inc." <artidezi@example.com>"#.to_owned(),
+        ),
+        (
+            r#"Say "hi" \ bye"#,
+            r#"From: "Say \"hi\" \\ bye" <artidezi@example.com>"#.to_owned(),
+        ),
+        (
+            "  Spaced   out  ",
+            r#"From: "Spaced   out" <artidezi@example.com>"#.to_owned(),
+        ),
+        // Folded before the address when the line would be long.
+        (
+            long.as_str(),
+            format!("From: {long}\r\n <artidezi@example.com>"),
+        ),
+        // Text that needs an encoded-word, or looks like one, is left to lettre.
+        (
+            "Adrián",
+            "From: =?utf-8?b?QWRyacOhbg==?= <artidezi@example.com>".to_owned(),
+        ),
+        (
+            "=?utf-8?q?x?=",
+            "From: =?utf-8?b?PT91dGYtOD9xP3g/PQ==?= <artidezi@example.com>".to_owned(),
+        ),
+        // Line breaks never reach the header as they are.
+        (
+            "ArtiDezi\r\nBcc: victim@example.net",
+            "From: =?utf-8?b?QXJ0aURlemkNCkJjYzogdmljdGltQGV4YW1wbGUubmV0?= <artidezi@example.com>"
+                .to_owned(),
+        ),
+    ] {
+        let from = lettre::message::Mailbox::new(
+            Some(name.to_owned()),
+            "artidezi@example.com".parse().unwrap(),
+        );
+        let message = smtp::message(&from, &sample()).unwrap();
+        assert_eq!(
+            message
+                .envelope()
+                .from()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("artidezi@example.com"),
+            "{name}"
+        );
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        assert!(raw.contains(&format!("{expected}\r\n")), "{name}: {raw}");
+        assert!(!raw.lines().any(|line| line.starts_with("Bcc:")), "{raw}");
+    }
+}
+
+#[test]
+fn long_sender_names_are_folded_at_spaces() {
+    let words = "Operations team ".repeat(8);
+    let quoted = r#"Ops "night" \ team (main) "#.repeat(5);
+    for (name, unfolded) in [
+        (
+            words.trim().to_owned(),
+            format!("From: {} <artidezi@example.com>", words.trim()),
+        ),
+        (
+            quoted.trim().to_owned(),
+            format!(
+                r#"From: "{}" <artidezi@example.com>"#,
+                quoted.trim().replace('\\', r"\\").replace('"', r#"\""#)
+            ),
+        ),
+    ] {
+        let from = lettre::message::Mailbox::new(
+            Some(name.clone()),
+            "artidezi@example.com".parse().unwrap(),
+        );
+        let raw = String::from_utf8(smtp::message(&from, &sample()).unwrap().formatted()).unwrap();
+        let start = raw.find("From: ").unwrap();
+        let end = start + raw[start..].find("\r\nTo: ").unwrap();
+        let header = &raw[start..end];
+        assert!(header.contains("\r\n "), "{header}");
+        for line in header.split("\r\n") {
+            assert!(line.len() <= 78, "{line:?} in {header}");
+            assert!(!line.trim().is_empty(), "{header}");
+        }
+        assert_eq!(header.replace("\r\n", ""), unfolded);
+    }
+}
+
+#[test]
 fn the_smtp_transport_reports_acceptance_and_classifies_refusals() {
     let (port, received) = fake_smtp("250 OK", "250 queued");
     smtp_mailer(port).send_email(&sample()).unwrap();
