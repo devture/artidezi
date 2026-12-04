@@ -140,7 +140,8 @@ its own.
 finished and by every open fix PR, also one whose task a person closed. A fix task that needs a
 person gives up its slot, unless it has a fix PR or a result still to publish, so one failed fix
 does not hold up the project's other fixes. Revising it takes a slot again: the revision is refused
-while every slot is taken. Fixes are admitted in
+while every slot is taken. Likewise, a fix that failed for a temporary reason before you enabled
+`transient_failure_retries` is run again once a slot is free. Fixes are admitted in
 batches: all the issues of one assessment together, when they fit into the free slots, so their PRs
 usually reach the same digest and can be reviewed in one sitting. A batch larger than the limit
 starts with as many fixes as there are slots, once no slot is taken. A later batch never starts

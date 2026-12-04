@@ -167,6 +167,11 @@ impl Orchestrator {
             let Some(reason) = self.stored_transient_failure(&attempt)? else {
                 return Ok(());
             };
+            // A fix that gave up its slot runs again only in a free one; each pass looks again,
+            // so it resumes once one frees, before admission fills it with a waiting batch.
+            if !self.fix_slot_available(task)? {
+                return Ok(());
+            }
             if let Some(source) = crate::discovery::source_of(task)? {
                 let mut tracked = self.db.get_pull_request_source(&source.tracking_id)?;
                 if tracked.observed_head != source.input.commit.as_str() {

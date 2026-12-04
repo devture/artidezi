@@ -2539,11 +2539,8 @@ fn model_capacity_failure_schedules_a_retry_and_adopts_old_holds() {
     }
 }
 
-/// A crash after recording a transient failure's rejection, before its retry: startup queues the
-/// retry, as ingestion does.
-#[test]
-fn restart_recovers_a_judged_rejection_of_a_transient_failure() {
-    let mut w = World::new();
+/// Runs new tasks with Codex on the `personal` pool, with `retries` for transient failures.
+fn use_codex(w: &mut World, retries: u32) {
     let harness = artidezi_contract::job::Harness::Codex;
     w.orchestrator
         .config
@@ -2558,7 +2555,7 @@ fn restart_recovers_a_judged_rejection_of_a_transient_failure() {
         .get_mut("personal")
         .unwrap();
     pool.harnesses = vec![harness];
-    pool.transient_failure_retries = 0;
+    pool.transient_failure_retries = retries;
     let endpoint = w
         .orchestrator
         .config
@@ -2569,6 +2566,24 @@ fn restart_recovers_a_judged_rejection_of_a_transient_failure() {
         artidezi_config::model::ModelProvider::Openai,
         "chatgpt_login".into(),
     );
+}
+
+/// Runs the next queued attempt as a Codex run that the model's capacity ended.
+fn fail_for_capacity(w: &mut World) -> AttemptState {
+    let event = r#"{"type":"turn.failed","error":{"message":"Selected model is at capacity. Please try a different model."}}"#;
+    let script = w.script(
+        "capacity.sh",
+        &format!("true\nprintf '%s\\n' '{event}'\nexit 1"),
+    );
+    w.work_with_record(&script, |record| record.harness.name = "codex".into())
+}
+
+/// A crash after recording a transient failure's rejection, before its retry: startup queues the
+/// retry, as ingestion does.
+#[test]
+fn restart_recovers_a_judged_rejection_of_a_transient_failure() {
+    let mut w = World::new();
+    use_codex(&mut w, 0);
     let task = w
         .orchestrator
         .create_manual_task(
@@ -2578,15 +2593,7 @@ fn restart_recovers_a_judged_rejection_of_a_transient_failure() {
             &TaskSelection::default(),
         )
         .unwrap();
-    let event = r#"{"type":"turn.failed","error":{"message":"Selected model is at capacity. Please try a different model."}}"#;
-    let script = w.script(
-        "capacity.sh",
-        &format!("true\nprintf '%s\\n' '{event}'\nexit 1"),
-    );
-    assert_eq!(
-        w.work_with_record(&script, |record| record.harness.name = "codex".into()),
-        AttemptState::Invalid
-    );
+    assert_eq!(fail_for_capacity(&mut w), AttemptState::Invalid);
     // The rejection is recorded; put the task back where the crash would have left it, with
     // retries now allowed.
     assert_eq!(events_named(&w, &task.id, "attempt.rejected").len(), 1);

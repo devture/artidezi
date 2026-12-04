@@ -546,13 +546,13 @@ impl Orchestrator {
         }
     }
 
-    /// A revision makes a fix task take a slot again. One that gave up its slot when it came to
-    /// need a person (see [`artidezi_store::Db::fix_slot_holders`]) takes a free one like
-    /// admission: the revision is refused while the project's slots are all taken. It does not
-    /// wait behind batches that wait for a slot, as its row was admitted before them.
-    pub(crate) fn require_fix_slot(&self, task: &Task) -> Result<()> {
-        if self.db.fix_task_holds_slot(&task.id)? {
-            return Ok(());
+    /// Whether a fix task may become live again: it holds its slot, or it gave its slot up when it
+    /// came to need a person (see [`artidezi_store::Db::fix_slot_holders`]) and the project has a
+    /// free one. It takes that slot like admission, without waiting behind batches that wait for
+    /// one, as its row was admitted before them. A task that is not a fix always may.
+    pub(crate) fn fix_slot_available(&self, task: &Task) -> Result<bool> {
+        if task.kind != TaskKind::Improvement || self.db.fix_task_holds_slot(&task.id)? {
+            return Ok(true);
         }
         let Some(slots) = self
             .config
@@ -561,15 +561,21 @@ impl Orchestrator {
             .and_then(|project| project.improvements.as_ref())
             .map(|improvements| improvements.max_open_fix_prs)
         else {
-            return Ok(());
+            return Ok(true);
         };
-        if self.db.fix_slots_taken(&task.project)? >= slots {
-            return Err(invalid(
+        Ok(self.db.fix_slots_taken(&task.project)? < slots)
+    }
+
+    /// A revision makes a fix task live again: refused while [`Self::fix_slot_available`] says no.
+    pub(crate) fn require_fix_slot(&self, task: &Task) -> Result<()> {
+        if self.fix_slot_available(task)? {
+            Ok(())
+        } else {
+            Err(invalid(
                 "every fix slot of the project is taken by another fix; \
                  revise once one is free",
-            ));
+            ))
         }
-        Ok(())
     }
 
     /// The reporter's confirmation of a fix row's issue for this attempt of its fix task, if one is

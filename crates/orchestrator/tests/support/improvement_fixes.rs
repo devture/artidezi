@@ -2555,3 +2555,73 @@ fn a_rejected_fix_result_waits_for_its_instance() {
         [serde_json::json!({"from": "waiting_to_retry", "to": "needs_human"})]
     );
 }
+
+/// A fix whose run failed for a transient reason while retries were off gave its slot up, and
+/// another fix took it. Turning retries on runs it again only once a slot is free.
+#[test]
+fn an_adopted_transient_fix_failure_waits_for_a_free_slot() {
+    let mut w = World::new();
+    let task = landed(&mut w, FIX_FINDINGS);
+    w.orchestrator
+        .config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .improvements
+        .as_mut()
+        .unwrap()
+        .max_open_fix_prs = 1;
+    crate::use_codex(&mut w, 0);
+    pass(&mut w.orchestrator, later(10));
+    let failed = fix_tasks(&w, &task)[0].clone().unwrap();
+    assert_eq!(crate::fail_for_capacity(&mut w), AttemptState::Invalid);
+    let state = |w: &World, task: &Task| w.orchestrator.db.get_task(&task.id).unwrap().state;
+    assert_eq!(state(&w, &failed), TaskState::NeedsHuman);
+    // The other issue's fix takes the slot.
+    pass(&mut w.orchestrator, later(20));
+    let other = fix_tasks(&w, &task)[1].clone().unwrap();
+    assert_eq!(state(&w, &other), TaskState::Working);
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
+
+    // Retries are turned on and the controller restarts: the failed fix stays with its person,
+    // without a retry used or recorded.
+    w.orchestrator
+        .config
+        .worker_pools
+        .get_mut("personal")
+        .unwrap()
+        .transient_failure_retries = 2;
+    crate::restart(&mut w);
+    pass(&mut w.orchestrator, later(30));
+    assert_eq!(state(&w, &failed), TaskState::NeedsHuman);
+    assert_eq!(
+        w.orchestrator.db.list_attempts(&failed.id).unwrap().len(),
+        1
+    );
+    let failed_attempt = w
+        .orchestrator
+        .db
+        .latest_attempt(&failed.id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !w.orchestrator
+            .db
+            .transient_failure_recorded(&failed_attempt.id)
+            .unwrap()
+    );
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
+
+    // Once the slot is free, the next pass runs it again in that slot.
+    w.orchestrator.close_task(&other.id, "operator").unwrap();
+    pass(&mut w.orchestrator, later(40));
+    assert_eq!(state(&w, &failed), TaskState::Working);
+    let latest = w
+        .orchestrator
+        .db
+        .latest_attempt(&failed.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((latest.number, latest.state), (2, AttemptState::Queued));
+    assert_eq!(w.orchestrator.db.fix_slots_taken("roles").unwrap(), 1);
+}

@@ -398,7 +398,10 @@ and so does an open fix PR whose task a person closed, also when the response th
 lost, while a fix task that failed, was rejected or asked a question gives its slot up until a
 person acts on it. `max_open_fix_prs` is the number of slots. A revision of a fix task that gave
 up its slot takes a free one like a batch of one: it is refused while every slot is taken, and it
-does not wait behind waiting batches, which were queued after it. A row with an
+does not wait behind waiting batches, which were queued after it. Automatic recovery follows the
+same rule: a transient failure that a pool's newly enabled `transient_failure_retries` would run
+again is adopted only into a free slot, without using a retry before; each maintenance pass looks
+again, before admission, so it resumes once a slot frees. A row with an
 open fix PR never gets another fix task. The oldest waiting batch is admitted:
 
 - whole, when it fits into the free slots;
