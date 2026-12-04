@@ -1368,6 +1368,12 @@ pub struct ImprovementIssueSnapshot {
     pub issues: Option<Vec<artidezi_contract::improvements::SnapshotIssue>>,
     /// Open labelled issues left out of `issues`.
     pub omitted: u32,
+    /// Labelled issues that closed recently without a fix ArtiDezi knows of, newest closed first,
+    /// bounded per repository. `None` until a listing with them succeeded; a listing counts as
+    /// complete only with both.
+    pub closed_issues: Option<Vec<artidezi_contract::improvements::SnapshotIssue>>,
+    /// Such closed issues left out of `closed_issues`.
+    pub closed_omitted: u32,
     /// When the last complete listing started.
     pub listed_at: Option<Timestamp>,
     /// When the last listing started, successful or not.
@@ -1423,6 +1429,9 @@ pub enum ImprovementIssueState {
     Covered,
     /// An open issue with the label already had exactly this title.
     DuplicateTitle,
+    /// A recently closed issue with the label had exactly this title, and the finding did not
+    /// raise it again.
+    ClosedTitle,
     /// The assessment's task retired before its verdict was delivered.
     Superseded,
     /// Current configuration no longer granted the write.

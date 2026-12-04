@@ -100,20 +100,29 @@ but frozen policy never authorizes a write that current configuration no longer 
 ### Job and prompt
 
 Jobs of an assessing handler with improvements carry a new `improvements` section (job schema
-version 5): the level, the trusted instructions, the runaway limit, the repositories that may
-receive issues, and a frozen snapshot of the label's open issues in those repositories. The prompt
+version 5, version 6 with closed issues): the level, the trusted instructions, the runaway limit,
+the repositories that may receive issues, and a frozen snapshot of the label's issues in those
+repositories: the open ones, and those closed in the last 180 days without a fix. The prompt
 template adds the level's section and renders the snapshot as untrusted forge data, like
 [CI context](pr-discovery.md#frozen-input-and-result-handling).
 
-The snapshot is bounded: at most 100 issues per repository, each with number, title, author, whether
-ArtiDezi opened it, and the first 2 KiB of its body; at most 64 KiB in total, newest first, with the
-omitted count stated.
+The snapshot is bounded: at most 100 open issues per repository, newest first, and at most 50
+closed ones (`closed`), newest closed first, each with number, title, author, whether ArtiDezi
+opened it, the first 2 KiB of its body and, for closed ones, `closed_at`. Open issues fill at most
+64 KiB; closed ones fill the rest of 96 KiB in total. Repositories take turns within each, and the
+omitted counts (`omitted`, `closed_omitted`) are stated. A closed issue is left out when ArtiDezi
+fixed it: its row records a merged fix PR on the same instance. The cached listing already leaves
+those out, and preparation filters again with the rows as they are then, for a fix recorded after
+the listing.
 
 Task preparation sends no forge request for it: preparation runs inside the serialized controller
 operation, and a slow issue forge must not keep a verdict waiting there. The
 [reporting job](#reporting-is-its-own-delivery) instead keeps a cached labelled-issue listing per
 repository that may receive issues, for every project with improvements, stored in SQLite with the
-time it was taken (`improvement_issue_snapshots`) and already bounded per repository as above. Each
+time it was taken (`improvement_issue_snapshots`) and already bounded per repository as above. A
+listing reads the label's open issues, then its closed ones updated in the last 180 days (closing
+updates an issue, so this is a superset) and keeps those closed since then; it is complete only
+when both reads succeeded. Each
 listing records the forge instance it was taken from (provider and API base URL) and the bot login
 that ownership was judged for: an issue number and ArtiDezi's ownership mean nothing on another
 instance. Each pass lists a repository again, last in the pass, when the job opened or closed an
@@ -141,7 +150,13 @@ The prompt asks the agent to:
 - group related findings into one issue and keep unrelated ones apart, since each issue becomes one
   PR;
 - name stable anchors (a file plus the setting, function, class or heading) rather than line numbers;
-- say "already covered by #N" instead of proposing a duplicate, optionally with new evidence;
+- say "already covered by #N" for an open issue instead of proposing a duplicate, optionally with
+  new evidence;
+- not report debt again that a closed issue describes, since a person decided against it (or it
+  ended otherwise), and write nothing for it; only with materially new evidence since it closed
+  (it now fails, an announced removal came close, a security impact appeared, the change made it
+  worse) report it as a `new` entry with `reraises` naming the closed issue and `new_evidence`
+  saying what is new;
 - keep the verdict independent: debt alone does not justify an adaptation or `needs_human`.
 
 ### Findings document
@@ -173,18 +188,19 @@ and an `improvements` list; each entry is one of:
 ```json
 {"kind": "new", "repository": "app", "title": "…", "what": "…", "why": "…",
  "where": [{"path": "settings.php", "anchor": "$legacyOption", "line": 57}],
- "suggested_fix": "…", "evidence": [ … ]}
+ "suggested_fix": "…", "evidence": [ … ], "reraises": 4, "new_evidence": "…"}
 {"kind": "covered", "repository": "app", "issue": 9, "new_evidence": "…"}
 ```
 
 `line` is optional and refers to the assessed commit. `evidence` uses the existing evidence type,
 at most five entries. Field lengths are capped (title 120 characters, `what`/`why`/`suggested_fix`
-4 KiB each, 1 to 20 anchors with relative paths); `new_evidence` is optional.
+4 KiB each, 1 to 20 anchors with relative paths); `new_evidence` is optional for `covered`, and a
+`new` entry has it exactly when it has `reraises`.
 
 The findings are checked on their own, after the verdict was accepted: valid JSON within the
 limit and schema, at most
-the runaway limit, only repositories that may receive issues, `covered` only for issues in the
-snapshot, and only with the outcomes `approve_untouched` and `proposal` (findings with other
+the runaway limit, only repositories that may receive issues, `covered` only for open issues in
+the snapshot, `reraises` only for closed snapshot issues of the entry's repository, and only with the outcomes `approve_untouched` and `proposal` (findings with other
 outcomes are ignored and noted: the document becomes `ignored`). A document that fails is
 dropped as a whole and recorded as `improvement.findings_rejected` with the reason, shown on the
 task page and as a **Fix needs attention** item; the verdict is unaffected. A `covered` entry may
@@ -207,6 +223,8 @@ can carry a marker):
 
 - a first line naming the change it was found on and its assessed commit, and saying the change was
   not held back;
+- for an entry with `reraises`: "Previously reported in #N, closed <date>. What is new since:" and
+  its `new_evidence`;
 - **What**, **Why it matters**, **Where** (each anchor in code style, linked to its line or file at
   the assessed commit, under "as of `<commit>`"), **Suggested fix**. The assessed commits come from
   the attempt's immutable job, since a revision resolves fresh bases into its job without changing
@@ -280,7 +298,12 @@ Each pass goes through the attempts with pending rows by their oldest row and de
 attempt whether its verdict was delivered. An attempt still waiting for it is skipped without
 taking any of the pass's rows, so held assessments never keep later assessments' findings waiting.
 
-For each due row, after the [authority checks](#authority):
+A `new` row whose title equals that of a closed issue of its repository in the frozen snapshot
+becomes `closed_title` (`improvement.closed_title`, naming the issue) without a forge request,
+unless its entry raises that very issue again with `reraises`. A person decided against that debt;
+the agent was asked to raise it again only with new evidence.
+
+For each other due row, after the [authority checks](#authority):
 
 1. The controller rereads the label's open issues in that repository and records the row as
    `duplicate_title` when an open issue has exactly the same title. The row does not adopt that
@@ -595,8 +618,8 @@ has no open fix PR; it clears the `declined` flag and records `fix.retry_request
 **Task page.** The assessing task has an **Improvements** panel under "Published changes": one row
 per finding with the issue link and title, the fix PR and its state, or why the fix waits, and the
 same badge as the Improvements page below. A finding that never became an issue of its own shows
-what happened to it instead: Would open, Already covered, Skipped as duplicate or Dropped as
-superseded. The page keeps refreshing after the assessment finished while a row can still
+what happened to it instead: Would open, Already covered, Skipped as duplicate, Not raised again (a
+closed issue had the same title) or Dropped as superseded. The page keeps refreshing after the assessment finished while a row can still
 change: its verdict awaits delivery, its issue is open or a fix PR is open. A task offered the feature that found nothing says "None found (level: …)"; one
 whose findings were rejected or not offered says why. Fix tasks link both ways ("Fixes #12 · found
 in Task #31"), and the task list shows their origin as **Improvement**. A held fix task whose
@@ -659,7 +682,8 @@ the issue it names), title, state, issue number and URL, retry count and next re
 flag, current fix task, last observation and its result. Migration
 `0027_improvement_issue_snapshots.sql` adds the reporting job's cached issue listings
 (`improvement_issue_snapshots`, per forge, repository and label);
-`0029_improvement_issue_snapshot_identity.sql` adds the instance each was taken from. Migration
+`0029_improvement_issue_snapshot_identity.sql` adds the instance each was taken from, and
+`0032_improvement_issue_snapshot_closed.sql` its closed issues (`closed_issues`, `closed_omitted`). Migration
 `0028_improvement_fix_contexts.sql` adds the reporting job's read of a waiting fix row's issue to
 its row (`fix_context`, `fix_context_read_at`). Migration `0030_improvement_fix_confirmations.sql` adds its
 confirmation of a fix task's issue (`fix_confirmation`, `fix_confirmed_at`), and

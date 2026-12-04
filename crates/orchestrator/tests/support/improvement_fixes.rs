@@ -414,7 +414,7 @@ fn fix_tasks_fix_one_issue_and_publish_a_pr_that_closes_it() {
 
     let attempt = w.orchestrator.db.latest_attempt(&fix.id).unwrap().unwrap();
     let job = w.orchestrator.load_job(&attempt).unwrap();
-    assert_eq!(job.prompt_template_version, 19);
+    assert_eq!(job.prompt_template_version, 20);
     assert!(job.improvements.is_none());
     let prompt =
         String::from_utf8(w.orchestrator.artifacts.get(&job.task_document).unwrap()).unwrap();
@@ -567,6 +567,83 @@ fn a_merged_fix_closes_its_issue_when_the_forge_did_not() {
         rows(&w, &task)[0].fix_task_id.as_deref(),
         Some(fix.id.as_str())
     );
+}
+
+#[test]
+fn later_assessments_are_not_shown_fixed_issues_as_closed_ones() {
+    let mut w = World::new();
+    let (task, _, mr, number) = published_fix(&mut w);
+    merge_as_person(&w, "org/role", mr.number);
+    let report = pass(&mut w.orchestrator, later(20));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(rows(&w, &task)[0].fixed && !issue_open(&w, number));
+    // A person closed another labelled issue: that one is shown as closed.
+    let mut theirs = super::improvements::forge_issue(
+        70,
+        "Not wanted",
+        "ann",
+        "artidezi-improvement",
+        "Leave it.",
+    );
+    theirs.state = artidezi_forge::IssueState::Closed {
+        at: Timestamp::now(),
+    };
+    w.forge.put_issue("org/role", theirs);
+    let closed_numbers = |w: &World, task: &Task| -> Vec<u64> {
+        let attempt = w.orchestrator.db.latest_attempt(&task.id).unwrap().unwrap();
+        w.orchestrator
+            .load_job(&attempt)
+            .unwrap()
+            .improvements
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .repositories
+            .iter()
+            .find(|r| r.id.as_str() == "role")
+            .unwrap()
+            .closed
+            .iter()
+            .map(|issue| issue.number)
+            .collect()
+    };
+    // The listing leaves the fixed issue out.
+    let next = assess_branch(&mut w, "renovate/next");
+    assert_eq!(closed_numbers(&w, &next), vec![70]);
+    let cached = w
+        .orchestrator
+        .db
+        .improvement_issue_snapshot("fake", "org/role", "artidezi-improvement")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cached
+            .closed_issues
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|issue| issue.number)
+            .collect::<Vec<_>>(),
+        vec![70]
+    );
+
+    // So does preparation, for a listing taken before the fix was recorded.
+    let mut stale = cached.clone();
+    let mut fixed = stale.closed_issues.as_ref().unwrap()[0].clone();
+    fixed.number = number;
+    stale.closed_issues.as_mut().unwrap().push(fixed);
+    w.orchestrator
+        .db
+        .store_improvement_issue_snapshot(&stale)
+        .unwrap();
+    let script = agent(
+        &w,
+        "approve_untouched",
+        Some(r#"{"schema_version": 1, "improvements": []}"#),
+    );
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    let last = super::improvements::scan_update(&mut w, "renovate/last");
+    assert_eq!(closed_numbers(&w, &last), vec![70]);
 }
 
 #[test]

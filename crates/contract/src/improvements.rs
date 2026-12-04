@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{RepositoryId, SCHEMA_VERSION};
 use crate::result::Evidence;
+use crate::time::Timestamp;
 use crate::validate::Problem;
 
 /// Largest `improvements.json` the supervisor offers and the controller accepts.
@@ -27,10 +28,15 @@ pub const TITLE_MAX_CHARS: usize = 120;
 pub const TEXT_MAX_BYTES: usize = 4 * 1024;
 pub const MAX_ANCHORS: usize = 20;
 pub const MAX_EVIDENCE: usize = 5;
-/// Snapshot bounds: issues per repository, body excerpt bytes per issue and serialized total.
+/// Snapshot bounds: open issues per repository, body excerpt bytes per issue and serialized total.
 pub const SNAPSHOT_MAX_ISSUES_PER_REPOSITORY: usize = 100;
 pub const SNAPSHOT_MAX_BODY_BYTES: usize = 2 * 1024;
-pub const SNAPSHOT_MAX_TOTAL_BYTES: usize = 64 * 1024;
+pub const SNAPSHOT_MAX_TOTAL_BYTES: usize = 96 * 1024;
+/// The part of the total that open issues may fill; closed issues fill the rest.
+pub const SNAPSHOT_MAX_OPEN_BYTES: usize = 64 * 1024;
+/// Closed issues per repository, and how long ago they may have closed.
+pub const SNAPSHOT_MAX_CLOSED_PER_REPOSITORY: usize = 50;
+pub const SNAPSHOT_CLOSED_DAYS: i64 = 180;
 const PATH_MAX_BYTES: usize = 1024;
 const ANCHOR_MAX_BYTES: usize = 512;
 pub const SNAPSHOT_TITLE_MAX_BYTES: usize = 1024;
@@ -60,13 +66,15 @@ pub struct JobImprovements {
     pub max_issues: u32,
     /// Repositories that may receive issues. Findings elsewhere are not reported.
     pub repositories: Vec<RepositoryId>,
-    /// Open issues carrying the improvement label when the task was prepared. Untrusted forge
-    /// data. Absent when no listing was taken; `covered` entries then have nothing to name.
+    /// Issues carrying the improvement label when the task was prepared: the open ones, and those
+    /// closed recently without a fix (since job schema version 6). Untrusted forge data. Absent
+    /// when no listing was taken; `covered` and `reraises` then have nothing to name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<IssueSnapshot>,
 }
 
-/// A bounded, point-in-time listing of labelled open issues, newest first.
+/// A bounded, point-in-time listing of labelled issues: open ones newest first, closed ones
+/// newest closed first.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssueSnapshot {
@@ -77,10 +85,22 @@ pub struct IssueSnapshot {
 #[serde(deny_unknown_fields)]
 pub struct SnapshotRepository {
     pub id: RepositoryId,
+    /// Open issues.
     pub issues: Vec<SnapshotIssue>,
     /// Open labelled issues left out to stay within the bounds.
     #[serde(default)]
     pub omitted: u32,
+    /// Issues that closed in the last [`SNAPSHOT_CLOSED_DAYS`] days without a fix ArtiDezi knows
+    /// of, each with its `closed_at`. Since job schema version 6.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<SnapshotIssue>,
+    /// Such closed issues left out to stay within the bounds.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub closed_omitted: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -95,14 +115,27 @@ pub struct SnapshotIssue {
     pub body: String,
     #[serde(default)]
     pub body_truncated: bool,
+    /// When a closed issue closed; absent for open ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<Timestamp>,
 }
 
 impl IssueSnapshot {
+    /// Whether the snapshot lists `number` as an open issue of `repository`.
     pub fn contains(&self, repository: &RepositoryId, number: u64) -> bool {
         self.repositories
             .iter()
             .filter(|r| &r.id == repository)
             .any(|r| r.issues.iter().any(|issue| issue.number == number))
+    }
+
+    /// The closed issue `number` of `repository`, if the snapshot lists it.
+    pub fn closed_issue(&self, repository: &RepositoryId, number: u64) -> Option<&SnapshotIssue> {
+        self.repositories
+            .iter()
+            .filter(|r| &r.id == repository)
+            .flat_map(|r| &r.closed)
+            .find(|issue| issue.number == number)
     }
 }
 
@@ -138,6 +171,12 @@ pub struct NewFinding {
     pub suggested_fix: String,
     #[serde(default)]
     pub evidence: Vec<Evidence>,
+    /// A closed snapshot issue of the same repository that this finding raises again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reraises: Option<u64>,
+    /// With `reraises`: what is new since that issue closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_evidence: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -233,7 +272,21 @@ pub fn validate_job_improvements(
                     repository.id
                 )));
             }
-            for issue in &repository.issues {
+            if repository.closed.len() > SNAPSHOT_MAX_CLOSED_PER_REPOSITORY {
+                problems.push(problem(format!(
+                    "improvements snapshot of {} lists more than {SNAPSHOT_MAX_CLOSED_PER_REPOSITORY} closed issues",
+                    repository.id
+                )));
+            }
+            let open = repository.issues.iter().map(|issue| (issue, false));
+            let closed = repository.closed.iter().map(|issue| (issue, true));
+            for (issue, closed) in open.chain(closed) {
+                if issue.closed_at.is_some() != closed {
+                    problems.push(problem(format!(
+                        "improvements snapshot issue {}#{} needs closed_at exactly when it is listed as closed",
+                        repository.id, issue.number
+                    )));
+                }
                 if issue.body.len() > SNAPSHOT_MAX_BODY_BYTES
                     || issue.title.len() > SNAPSHOT_TITLE_MAX_BYTES
                     || issue.author.len() > SNAPSHOT_AUTHOR_MAX_BYTES
@@ -347,13 +400,44 @@ pub fn validate_improvements(
                         )));
                     }
                 }
+                match (finding.reraises, &finding.new_evidence) {
+                    (Some(number), evidence) => {
+                        if section
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.closed_issue(&finding.repository, number))
+                            .is_none()
+                        {
+                            problems.push(problem(format!(
+                                "improvement {index}: reraises {}#{number}, which is not a closed issue of the snapshot",
+                                finding.repository
+                            )));
+                        }
+                        text_problem(
+                            &mut problems,
+                            index,
+                            "new_evidence",
+                            evidence.as_deref().unwrap_or_default(),
+                        );
+                    }
+                    (None, Some(_)) => problems.push(problem(format!(
+                        "improvement {index}: new_evidence of a new entry needs reraises"
+                    ))),
+                    (None, None) => {}
+                }
             }
             Finding::Covered(finding) => {
-                if !section
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.contains(&finding.repository, finding.issue))
+                let snapshot = section.snapshot.as_ref();
+                if snapshot.is_some_and(|s| s.contains(&finding.repository, finding.issue)) {
+                } else if snapshot
+                    .and_then(|s| s.closed_issue(&finding.repository, finding.issue))
+                    .is_some()
                 {
+                    problems.push(problem(format!(
+                        "improvement {index}: issue {}#{} is closed; covered names open issues only",
+                        finding.repository, finding.issue
+                    )));
+                } else {
                     problems.push(problem(format!(
                         "improvement {index}: issue {}#{} is not in the snapshot",
                         finding.repository, finding.issue
@@ -389,8 +473,19 @@ mod tests {
                         opened_by_artidezi: true,
                         body: "…".into(),
                         body_truncated: false,
+                        closed_at: None,
                     }],
                     omitted: 0,
+                    closed: vec![SnapshotIssue {
+                        number: 4,
+                        title: "Drop the ignored legacy option".into(),
+                        author: "ann".into(),
+                        opened_by_artidezi: false,
+                        body: "Not wanted.".into(),
+                        body_truncated: false,
+                        closed_at: Some(Timestamp::now()),
+                    }],
+                    closed_omitted: 0,
                 }],
             }),
         }
@@ -484,5 +579,82 @@ mod tests {
             snapshot.repositories[0].issues[0].body = "b".repeat(SNAPSHOT_MAX_BODY_BYTES + 1);
         }
         assert_eq!(validate_job_improvements(&wide, &repositories).len(), 3);
+        // Closed issues carry their closing time, open ones none.
+        let mut mixed = section();
+        if let Some(snapshot) = &mut mixed.snapshot {
+            snapshot.repositories[0].issues[0].closed_at = Some(Timestamp::now());
+            snapshot.repositories[0].closed[0].closed_at = None;
+        }
+        assert_eq!(validate_job_improvements(&mixed, &repositories).len(), 2);
+    }
+
+    fn reraising() -> ImprovementsDocument {
+        decode_improvements(
+            br#"{"schema_version": 1, "improvements": [
+              {"kind": "new", "repository": "app", "title": "Drop the ignored legacy option",
+               "what": "The option has no effect.", "why": "It now fails the build.",
+               "where": [{"path": "config/settings.php", "anchor": "$legacyOption"}],
+               "suggested_fix": "Remove it.", "reraises": 4,
+               "new_evidence": "The new release refuses the option."}
+            ]}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reraising_needs_a_closed_snapshot_issue_and_new_evidence() {
+        assert!(validate_improvements(&section(), &reraising()).is_empty());
+        let problems = |edit: &dyn Fn(&mut NewFinding)| {
+            let mut document = reraising();
+            let Finding::New(new) = &mut document.improvements[0] else {
+                panic!("new entry");
+            };
+            edit(new);
+            validate_improvements(&section(), &document)
+                .into_iter()
+                .map(|p| p.0)
+                .collect::<Vec<_>>()
+        };
+        for (edit, needle) in [
+            (
+                &(|new: &mut NewFinding| new.new_evidence = None) as &dyn Fn(&mut NewFinding),
+                "new_evidence must not be empty",
+            ),
+            (
+                &|new| new.new_evidence = Some(" ".into()),
+                "new_evidence must not be empty",
+            ),
+            (
+                &|new| new.new_evidence = Some("e".repeat(TEXT_MAX_BYTES + 1)),
+                "new_evidence is above",
+            ),
+            // An open issue, or one the snapshot does not list, cannot be raised again.
+            (&|new| new.reraises = Some(9), "not a closed issue"),
+            (&|new| new.reraises = Some(5), "not a closed issue"),
+            (&|new| new.reraises = None, "needs reraises"),
+        ] {
+            let problems = problems(edit);
+            assert!(
+                problems.iter().any(|p| p.contains(needle)),
+                "{needle}: {problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn covered_names_open_snapshot_issues_only() {
+        let document = decode_improvements(
+            br#"{"schema_version": 1, "improvements": [
+              {"kind": "covered", "repository": "app", "issue": 4}
+            ]}"#,
+        )
+        .unwrap();
+        let problems = validate_improvements(&section(), &document);
+        assert!(
+            problems[0]
+                .0
+                .contains("is closed; covered names open issues only"),
+            "{problems:?}"
+        );
     }
 }

@@ -20,9 +20,10 @@ use crate::common::{
 /// Version 3 permits the `retry_later` outcome.
 /// Version 4 requires its `retry_hint`.
 /// Version 5 permits the `improvements` section.
+/// Version 6 permits closed issues in its snapshot.
 /// Existing jobs of earlier versions remain readable and retain their original validation rules.
-pub const JOB_SCHEMA_VERSION: u32 = 5;
-pub const SUPPORTED_JOB_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3, 4, JOB_SCHEMA_VERSION];
+pub const JOB_SCHEMA_VERSION: u32 = 6;
+pub const SUPPORTED_JOB_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, JOB_SCHEMA_VERSION];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

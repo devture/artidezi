@@ -120,6 +120,52 @@ fn issue_title(finding: &NewFinding) -> String {
     limited(&finding.title.replace(['\n', '\r'], " "), TITLE_MAX_CHARS)
 }
 
+/// A closed issue that a finding raises again: its number and when it closed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Reraised {
+    number: u64,
+    closed_at: Timestamp,
+}
+
+/// The closed snapshot issue of the row's repository that `finding` raises again, if any.
+fn reraised(
+    section: &JobImprovements,
+    repository_id: &str,
+    finding: &NewFinding,
+) -> Option<Reraised> {
+    let number = finding.reraises?;
+    let issue = section
+        .snapshot
+        .as_ref()?
+        .closed_issue(&repository_id.into(), number)?;
+    Some(Reraised {
+        number,
+        closed_at: issue.closed_at?,
+    })
+}
+
+/// The most recently closed snapshot issue of the row's repository with exactly the title the
+/// finding's issue would have, unless the finding raises that very issue again: a person decided
+/// against it. Raising the latest closure again supersedes earlier ones with the same title.
+fn closed_title_issue(
+    section: &JobImprovements,
+    repository_id: &str,
+    finding: &NewFinding,
+) -> Option<u64> {
+    let title = issue_title(finding);
+    section
+        .snapshot
+        .as_ref()?
+        .repositories
+        .iter()
+        .filter(|r| r.id.as_str() == repository_id)
+        .flat_map(|r| &r.closed)
+        .filter(|issue| issue.title == title)
+        .max_by_key(|issue| (issue.closed_at, issue.number))
+        .map(|issue| issue.number)
+        .filter(|number| finding.reraises != Some(*number))
+}
+
 /// The issue body, rendered from the structured fields with the same sanitizing as reviews.
 fn issue_body(
     finding: &NewFinding,
@@ -127,9 +173,23 @@ fn issue_body(
     repository: &ResolvedRepository,
     forge: &artidezi_config::model::Forge,
     report_only: bool,
+    reraised: Option<Reraised>,
     finding_id: &str,
 ) -> String {
     let mut body = format!("{}\n\n", found.first_line());
+    if let Some(reraised) = reraised {
+        let closed: String = reraised.closed_at.to_rfc3339().chars().take(10).collect();
+        writeln!(
+            body,
+            "Previously reported in #{}, closed {closed}. What is new since:\n\n{}\n",
+            reraised.number,
+            markdown_prose(
+                finding.new_evidence.as_deref().unwrap_or_default(),
+                TEXT_MAX_BYTES
+            )
+        )
+        .unwrap();
+    }
     for (heading, text) in [("What", &finding.what), ("Why it matters", &finding.why)] {
         writeln!(
             body,
@@ -229,6 +289,10 @@ pub fn improvement_issue_preview(
     let found = Pass::found(&policy, &job, &row.repository_id)?;
     match &finding {
         Finding::New(new) => {
+            let reraised = job
+                .improvements
+                .as_ref()
+                .and_then(|section| reraised(section, &row.repository_id, new));
             let repository = policy
                 .repositories
                 .get(&row.repository_id)
@@ -246,6 +310,7 @@ pub fn improvement_issue_preview(
                     repository,
                     forge,
                     row.kind == ImprovementIssueKind::ReportOnly,
+                    reraised,
                     &row.finding_id,
                 ),
             ))
@@ -930,6 +995,16 @@ impl Pass<'_> {
                 ));
             }
         }
+        // Writes nothing either. The frozen snapshot decides, so a retry decides the same.
+        if let Finding::New(new) = &finding
+            && let Some(number) = closed_title_issue(&section, &row.repository_id, new)
+        {
+            return Ok(settle(
+                ImprovementIssueState::ClosedTitle,
+                "improvement.closed_title",
+                serde_json::json!({"repository": row.repository_id, "number": number}),
+            ));
+        }
         if let Err(reason) = self.improvement_write_authority(row) {
             return Ok(settle(
                 ImprovementIssueState::Refused,
@@ -940,7 +1015,8 @@ impl Pass<'_> {
         let found = Self::found(&policy, &job, &row.repository_id)?;
         match &finding {
             Finding::New(new) => {
-                self.open_improvement_issue(forge, task, row, new, &found, &policy)
+                let reraised = reraised(&section, &row.repository_id, new);
+                self.open_improvement_issue(forge, task, row, new, &found, &policy, reraised)
             }
             Finding::Covered(covered) => {
                 self.comment_covered_issue(forge, task, row, covered, &found)
@@ -948,6 +1024,7 @@ impl Pass<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_improvement_issue(
         &self,
         forge: &FrozenForge<'_>,
@@ -956,6 +1033,7 @@ impl Pass<'_> {
         finding: &NewFinding,
         found: &Found<'_>,
         policy: &ResolvedProjectPolicy,
+        reraised: Option<Reraised>,
     ) -> Result<ImprovementIssueChange> {
         let marker = finding_marker(&row.finding_id);
         let bot_login = row.forge_bot_login.clone().unwrap_or_default();
@@ -1025,6 +1103,7 @@ impl Pass<'_> {
             repository,
             configured,
             row.kind == ImprovementIssueKind::ReportOnly,
+            reraised,
             &row.finding_id,
         );
         self.before_write()?;
@@ -1257,6 +1336,8 @@ mod tests {
                 source: "https://example.org/changelog".into(),
                 note: "Deprecated in 2.0.".into(),
             }],
+            reraises: None,
+            new_evidence: None,
         }
     }
 
@@ -1288,7 +1369,15 @@ mod tests {
         };
         let title = issue_title(&finding());
         assert_eq!(title, "Drop the ignored @\u{200b}legacy option");
-        let body = issue_body(&finding(), &found, &repository, &forge, false, "att_1:0");
+        let body = issue_body(
+            &finding(),
+            &found,
+            &repository,
+            &forge,
+            false,
+            None,
+            "att_1:0",
+        );
         assert!(!crate::source_publish::tests::assert_http_only(&body).is_empty());
         assert!(body.starts_with(
             "Found while assessing https://github.com/org/app/pull/12 at `0123456789ab`. The change was not held back for it.\n\n### What\n\n"
@@ -1308,7 +1397,7 @@ mod tests {
         // Report-only issues promise nothing, and other repositories name the source in full.
         let mut playbook = repository.clone();
         playbook.remote = "org/playbook".into();
-        let body = issue_body(&finding(), &found, &playbook, &forge, true, "att_1:1");
+        let body = issue_body(&finding(), &found, &playbook, &forge, true, None, "att_1:1");
         assert!(body.contains(
             "ArtiDezi does not change this repository.\n\n<!-- artidezi:improvement:att_1:1 -->"
         ));
@@ -1336,7 +1425,7 @@ mod tests {
             source: "https://example.org/<!-- artidezi:improvement:att_1:1 -->/commit/abc".into(),
             note: String::new(),
         });
-        let body = issue_body(&forged, &found, &repository, &forge, false, "att_1:0");
+        let body = issue_body(&forged, &found, &repository, &forge, false, None, "att_1:0");
         let lowercase = body
             .to_ascii_lowercase()
             .replace("<!--artidezi", "<!-- artidezi");
@@ -1355,5 +1444,95 @@ mod tests {
             "att_1:2",
         );
         assert_eq!(comment.matches("<!-- artidezi").count(), 1);
+
+        // A re-raised issue names the closed one and what is new, sanitized like other fields.
+        let mut again = finding();
+        again.reraises = Some(4);
+        again.new_evidence = Some("Now fails for @ops <b>.".into());
+        let reraised = Reraised {
+            number: 4,
+            closed_at: Timestamp::parse_rfc3339("2026-11-02T10:00:00Z").unwrap(),
+        };
+        let body = issue_body(
+            &again,
+            &found,
+            &repository,
+            &forge,
+            false,
+            Some(reraised),
+            "att_1:3",
+        );
+        assert!(body.contains(
+            "The change was not held back for it.\n\nPreviously reported in #4, closed 2026-11-02. What is new since:\n\nNow fails for @\u{200b}ops &lt;b&gt;.\n\n### What\n\n"
+        ), "{body}");
+    }
+
+    #[test]
+    fn closed_issues_block_their_title_unless_raised_again() {
+        use artidezi_contract::improvements::{
+            ImprovementLevel, IssueSnapshot, SnapshotIssue, SnapshotRepository,
+        };
+        let closed = |number: u64, title: &str| SnapshotIssue {
+            number,
+            title: title.into(),
+            author: "ann".into(),
+            opened_by_artidezi: false,
+            body: String::new(),
+            body_truncated: false,
+            closed_at: Some(Timestamp::parse_rfc3339("2026-11-02T10:00:00Z").unwrap()),
+        };
+        let title = issue_title(&finding());
+        let section = JobImprovements {
+            level: ImprovementLevel::Important,
+            instructions: String::new(),
+            max_issues: 5,
+            repositories: vec!["app".into(), "lib".into()],
+            snapshot: Some(IssueSnapshot {
+                repositories: vec![
+                    SnapshotRepository {
+                        id: "app".into(),
+                        issues: vec![],
+                        omitted: 0,
+                        closed: vec![closed(4, &title), closed(5, "Other debt")],
+                        closed_omitted: 0,
+                    },
+                    SnapshotRepository {
+                        id: "lib".into(),
+                        issues: vec![],
+                        omitted: 0,
+                        closed: vec![closed(6, &title)],
+                        closed_omitted: 0,
+                    },
+                ],
+            }),
+        };
+        let mut new = finding();
+        assert_eq!(closed_title_issue(&section, "app", &new), Some(4));
+        assert_eq!(closed_title_issue(&section, "lib", &new), Some(6));
+        // Raising another closed issue again does not lift the guard of this one.
+        new.reraises = Some(5);
+        assert_eq!(closed_title_issue(&section, "app", &new), Some(4));
+        assert_eq!(reraised(&section, "app", &new).map(|r| r.number), Some(5));
+        new.reraises = Some(4);
+        assert_eq!(closed_title_issue(&section, "app", &new), None);
+        assert_eq!(reraised(&section, "app", &new).map(|r| r.number), Some(4));
+        // Only a closed issue of the finding's own repository can be raised again.
+        assert!(reraised(&section, "lib", &new).is_none());
+        new.title = "Something else".into();
+        new.reraises = None;
+        assert_eq!(closed_title_issue(&section, "app", &new), None);
+
+        // A re-raised issue that was closed again: only raising the latest closure lifts the guard.
+        let mut section = section;
+        let repository = &mut section.snapshot.as_mut().unwrap().repositories[0];
+        let mut later = closed(80, &title);
+        later.closed_at = Some(Timestamp::parse_rfc3339("2026-11-20T10:00:00Z").unwrap());
+        repository.closed.insert(0, later);
+        let mut new = finding();
+        assert_eq!(closed_title_issue(&section, "app", &new), Some(80));
+        new.reraises = Some(4);
+        assert_eq!(closed_title_issue(&section, "app", &new), Some(80));
+        new.reraises = Some(80);
+        assert_eq!(closed_title_issue(&section, "app", &new), None);
     }
 }

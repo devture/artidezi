@@ -78,6 +78,8 @@ finding, carries the label, and its body is written by ArtiDezi from the finding
 
 - a first line naming the change it was found on and the assessed commit, saying the change was not
   held back for it;
+- for debt raised again after its issue was closed: "Previously reported in #N, closed <date>." and
+  what is new since;
 - **What**, **Why it matters** and **Suggested fix**;
 - **Where**, "As of" the assessed commit: each place as a stable anchor, such as a file plus a
   setting, function or heading, linked to that file (and line, when the agent gave one) at that
@@ -92,12 +94,19 @@ of reporting the same debt twice. When it has new evidence for one of ArtiDezi's
 ArtiDezi adds it as a comment; it never comments on issues people opened. A finding whose title
 equals an open labelled issue's is skipped.
 
+The agent also sees the label's issues closed in the last 180 days, except those a fix PR of
+ArtiDezi fixed. It does not report their debt again, and a finding whose title equals such a closed
+issue's is not raised again.
+
 An opened issue gives no [Attention](#attention-and-digests) item by itself: the fix PR that follows
 is what asks for review.
 
 ### Skip a finding
 
 To skip a finding, close its issue. Removing the label or deleting the issue does the same.
+Closing also tells ArtiDezi not to raise the debt again for 180 days, unless something materially
+changes, such as the debt now failing, an announced removal coming close or a security impact
+appearing. Then it opens a new issue that names the closed one and says what is new.
 ArtiDezi then starts no fix for it, cancels a fix task still working on it, and closes its open fix
 PR with "Closed because #N was closed" (or "… no longer carries the label", "… was deleted"). A fix
 PR someone else pushed to is left open for a person.
@@ -163,6 +172,7 @@ instead:
 | **Would open** | A dry-run handler assessed the change; nothing was opened |
 | **Already covered** | The finding names an issue that is already open |
 | **Skipped as duplicate** | An open labelled issue has the same title |
+| **Not raised again** | A recently closed labelled issue has the same title |
 | **Dropped as superseded** | The assessment was retired before its verdict was delivered; the next one reports the debt again |
 
 A task offered the feature that found nothing says "None found" with the level; one whose findings

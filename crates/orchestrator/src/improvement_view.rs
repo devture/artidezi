@@ -469,6 +469,7 @@ pub fn state_label(row: &ImprovementIssue) -> &'static str {
         ImprovementIssueState::Open => "Opened",
         ImprovementIssueState::Covered => "Already covered",
         ImprovementIssueState::DuplicateTitle => "Skipped as duplicate",
+        ImprovementIssueState::ClosedTitle => "Not raised again",
         ImprovementIssueState::Superseded => "Dropped as superseded",
         ImprovementIssueState::Refused => "Refused",
         ImprovementIssueState::Failed => "Failed",

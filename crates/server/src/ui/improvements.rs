@@ -495,6 +495,7 @@ pub(in super::super) fn badge_pill(view: &RowView) -> String {
         ImprovementIssueState::WouldOpen
             | ImprovementIssueState::Covered
             | ImprovementIssueState::DuplicateTitle
+            | ImprovementIssueState::ClosedTitle
             | ImprovementIssueState::Superseded
     ) {
         return state_pill(&view.row);
@@ -792,6 +793,10 @@ pub(in super::super) fn event_label(
             format!("Finding skipped: open issue{number} has the same title"),
             "neutral",
         ),
+        "improvement.closed_title" => (
+            format!("Finding not raised again: closed issue{number} has the same title"),
+            "neutral",
+        ),
         "improvement.superseded" if event.payload["delivery"] == "unconfirmed" => (
             "Findings dropped: the verdict's delivery could not be confirmed".into(),
             "neutral",
@@ -960,6 +965,16 @@ mod tests {
             )
             .0,
             "Change closed without landing; fixes queued"
+        );
+        assert_eq!(
+            label(
+                "improvement.closed_title",
+                serde_json::json!({"number": 80})
+            ),
+            (
+                "Finding not raised again: closed issue #80 has the same title".into(),
+                "neutral"
+            )
         );
         assert!(event_label(&event("task.created", serde_json::json!({})), None).is_none());
     }

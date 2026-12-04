@@ -6,7 +6,7 @@
 //! processing of findings documents. Processing works only from stored rows, so a restart
 //! continues where it stopped, and never affects the verdict or writes to a forge.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use artidezi_config::ResolvedProjectPolicy;
 use artidezi_config::model::{
@@ -15,9 +15,11 @@ use artidezi_config::model::{
 use artidezi_config::resolve::ResolvedRepository;
 use artidezi_contract::common::{Outcome, RepositoryAccess, RepositoryId};
 use artidezi_contract::improvements::{
-    Finding, IssueSnapshot, SNAPSHOT_AUTHOR_MAX_BYTES, SNAPSHOT_MAX_BODY_BYTES,
-    SNAPSHOT_MAX_ISSUES_PER_REPOSITORY, SNAPSHOT_MAX_TOTAL_BYTES, SNAPSHOT_TITLE_MAX_BYTES,
-    SnapshotIssue, SnapshotRepository, decode_improvements, validate_improvements,
+    Finding, IssueSnapshot, SNAPSHOT_AUTHOR_MAX_BYTES, SNAPSHOT_CLOSED_DAYS,
+    SNAPSHOT_MAX_BODY_BYTES, SNAPSHOT_MAX_CLOSED_PER_REPOSITORY,
+    SNAPSHOT_MAX_ISSUES_PER_REPOSITORY, SNAPSHOT_MAX_OPEN_BYTES, SNAPSHOT_MAX_TOTAL_BYTES,
+    SNAPSHOT_TITLE_MAX_BYTES, SnapshotIssue, SnapshotRepository, decode_improvements,
+    validate_improvements,
 };
 use artidezi_contract::time::{SignedDuration, Timestamp};
 use artidezi_forge::{ForgeError, RetryCause};
@@ -80,6 +82,7 @@ fn snapshot_issue(issue: artidezi_forge::Issue, bot_login: &str) -> SnapshotIssu
         opened_by_artidezi,
         body,
         body_truncated,
+        closed_at: issue.closed_at(),
     }
 }
 
@@ -87,11 +90,13 @@ fn serialized_len<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
-/// A repository's listed issues, newest first, and how many open labelled issues the listing
-/// already left out.
+/// A repository's listed issues: open ones newest first and closed ones newest closed first, and
+/// how many of each the listing already left out.
 pub(crate) struct Listing {
     pub(crate) issues: Vec<SnapshotIssue>,
     pub(crate) omitted: u32,
+    pub(crate) closed: Vec<SnapshotIssue>,
+    pub(crate) closed_omitted: u32,
 }
 
 /// The forge instance that issue reads belong to: an issue number, its author and ArtiDezi's
@@ -177,7 +182,9 @@ fn current_listing(
     if let Some(other) = ForgeInstance::of_listing(&cached).mismatch(instance) {
         return Err(format!("the issue listing of {id} was taken for {other}"));
     }
-    let (Some(issues), Some(listed_at)) = (cached.issues, cached.listed_at) else {
+    let (Some(issues), Some(closed), Some(listed_at)) =
+        (cached.issues, cached.closed_issues, cached.listed_at)
+    else {
         return Err(format!("the issue listing of {id} failed{failure}"));
     };
     if listed_at > now || now.duration_since(listed_at) > SNAPSHOT_MAX_AGE {
@@ -188,12 +195,50 @@ fn current_listing(
     Ok(Listing {
         issues,
         omitted: cached.omitted,
+        closed,
+        closed_omitted: cached.closed_omitted,
     })
 }
 
-/// A complete listing of a label's open issues, as the reporting job caches it: newest first, at
-/// most [`SNAPSHOT_MAX_ISSUES_PER_REPOSITORY`] issues, each cut to the snapshot limits.
-pub(crate) fn cached_listing(mut issues: Vec<artidezi_forge::Issue>, bot_login: &str) -> Listing {
+/// How long ago a closed issue may have closed to be listed.
+pub(crate) const SNAPSHOT_CLOSED_WINDOW: SignedDuration =
+    SignedDuration::from_secs(SNAPSHOT_CLOSED_DAYS * 24 * 60 * 60);
+
+/// The issue numbers in `remote` on `forge` that ArtiDezi fixed on `instance`: a fix PR for them
+/// merged, so the debt is gone and their closed issues are left out of snapshots. Rows frozen
+/// before the API base URL and bot login were recorded count for the current ones.
+pub(crate) fn fixed_issue_numbers(
+    db: &artidezi_store::Db,
+    forge: &str,
+    remote: &str,
+    instance: &ForgeInstance,
+) -> Result<BTreeSet<u64>> {
+    Ok(db
+        .fixed_improvement_issues(forge, remote)?
+        .into_iter()
+        .filter(|row| {
+            row.forge_api_base_url
+                .as_deref()
+                .is_none_or(|url| same_api_base_url(url, &instance.api_base_url))
+                && row
+                    .forge_bot_login
+                    .as_deref()
+                    .is_none_or(|login| same_bot_login(login, &instance.bot_login))
+        })
+        .filter_map(|row| row.issue_number)
+        .collect())
+}
+
+/// A complete listing of a label's open and recently closed issues, as the reporting job caches
+/// it: open ones newest first, at most [`SNAPSHOT_MAX_ISSUES_PER_REPOSITORY`], and closed ones
+/// that ArtiDezi did not fix (`fixed`) newest closed first, at most
+/// [`SNAPSHOT_MAX_CLOSED_PER_REPOSITORY`]; each cut to the snapshot limits.
+pub(crate) fn cached_listing(
+    mut issues: Vec<artidezi_forge::Issue>,
+    closed: Vec<artidezi_forge::Issue>,
+    fixed: &BTreeSet<u64>,
+    bot_login: &str,
+) -> Listing {
     issues.sort_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
@@ -202,6 +247,18 @@ pub(crate) fn cached_listing(mut issues: Vec<artidezi_forge::Issue>, bot_login: 
     let omitted = issues
         .len()
         .saturating_sub(SNAPSHOT_MAX_ISSUES_PER_REPOSITORY) as u32;
+    let mut closed: Vec<_> = closed
+        .into_iter()
+        .filter(|issue| !fixed.contains(&issue.number))
+        .collect();
+    closed.sort_by(|a, b| {
+        b.closed_at()
+            .cmp(&a.closed_at())
+            .then(b.number.cmp(&a.number))
+    });
+    let closed_omitted = closed
+        .len()
+        .saturating_sub(SNAPSHOT_MAX_CLOSED_PER_REPOSITORY) as u32;
     Listing {
         issues: issues
             .into_iter()
@@ -209,33 +266,25 @@ pub(crate) fn cached_listing(mut issues: Vec<artidezi_forge::Issue>, bot_login: 
             .map(|issue| snapshot_issue(issue, bot_login))
             .collect(),
         omitted,
+        closed: closed
+            .into_iter()
+            .take(SNAPSHOT_MAX_CLOSED_PER_REPOSITORY)
+            .map(|issue| snapshot_issue(issue, bot_login))
+            .collect(),
+        closed_omitted,
     }
 }
 
-/// Bounds listed issues (newest first per repository) to the snapshot limits. Repositories take
-/// turns, so one with many issues cannot crowd out the others; each keeps its newest issues and
-/// counts the rest as omitted, with those its listing already left out.
-pub(crate) fn bound_snapshot(listed: Vec<(RepositoryId, Listing)>) -> IssueSnapshot {
-    let mut snapshot = IssueSnapshot {
-        repositories: listed
-            .iter()
-            .map(|(id, listing)| SnapshotRepository {
-                id: id.clone(),
-                issues: Vec::new(),
-                omitted: listing.issues.len() as u32 + listing.omitted,
-            })
-            .collect(),
-    };
-    let mut queues: Vec<VecDeque<SnapshotIssue>> = listed
-        .into_iter()
-        .map(|(_, Listing { issues, .. })| {
-            issues
-                .into_iter()
-                .take(SNAPSHOT_MAX_ISSUES_PER_REPOSITORY)
-                .collect()
-        })
-        .collect();
-    let mut size = serialized_len(&snapshot);
+/// Moves issues from `queues` into the snapshot's open (or `closed`) lists while the estimated
+/// size stays within `limit`. Repositories take turns, so one with many issues cannot crowd out
+/// the others; each keeps its first issues and counts the rest as omitted.
+fn fill_snapshot(
+    snapshot: &mut IssueSnapshot,
+    mut queues: Vec<VecDeque<SnapshotIssue>>,
+    closed: bool,
+    limit: usize,
+    size: &mut usize,
+) {
     loop {
         let mut added = false;
         for (repository, queue) in snapshot.repositories.iter_mut().zip(&mut queues) {
@@ -244,20 +293,87 @@ pub(crate) fn bound_snapshot(listed: Vec<(RepositoryId, Listing)>) -> IssueSnaps
             };
             // The separating comma; fewer omitted digits only make the estimate larger.
             let cost = serialized_len(&issue) + 1;
-            if size + cost > SNAPSHOT_MAX_TOTAL_BYTES {
+            if *size + cost > limit {
                 queue.clear();
                 continue;
             }
-            size += cost;
-            repository.issues.push(issue);
-            repository.omitted -= 1;
+            *size += cost;
+            if closed {
+                repository.closed.push(issue);
+                repository.closed_omitted -= 1;
+            } else {
+                repository.issues.push(issue);
+                repository.omitted -= 1;
+            }
             added = true;
         }
         if !added {
             break;
         }
     }
+}
+
+/// Bounds listed issues to the snapshot limits. Open issues come first and fill at most
+/// [`SNAPSHOT_MAX_OPEN_BYTES`]; closed issues fill the rest of [`SNAPSHOT_MAX_TOTAL_BYTES`]. Within
+/// each, repositories take turns, so one with many issues cannot crowd out the others; each keeps
+/// its newest issues and counts the rest as omitted, with those its listing already left out.
+pub(crate) fn bound_snapshot(listed: Vec<(RepositoryId, Listing)>) -> IssueSnapshot {
+    let mut snapshot = IssueSnapshot {
+        repositories: listed
+            .iter()
+            .map(|(id, listing)| SnapshotRepository {
+                id: id.clone(),
+                issues: Vec::new(),
+                omitted: listing.issues.len() as u32 + listing.omitted,
+                closed: Vec::new(),
+                closed_omitted: listing.closed.len() as u32 + listing.closed_omitted,
+            })
+            .collect(),
+    };
+    let (open, closed): (Vec<VecDeque<_>>, Vec<VecDeque<_>>) = listed
+        .into_iter()
+        .map(|(_, listing)| {
+            (
+                listing
+                    .issues
+                    .into_iter()
+                    .take(SNAPSHOT_MAX_ISSUES_PER_REPOSITORY)
+                    .collect(),
+                listing
+                    .closed
+                    .into_iter()
+                    .take(SNAPSHOT_MAX_CLOSED_PER_REPOSITORY)
+                    .collect(),
+            )
+        })
+        .unzip();
+    let mut size = serialized_len(&snapshot);
+    fill_snapshot(
+        &mut snapshot,
+        open,
+        false,
+        SNAPSHOT_MAX_OPEN_BYTES,
+        &mut size,
+    );
+    fill_snapshot(
+        &mut snapshot,
+        closed,
+        true,
+        SNAPSHOT_MAX_TOTAL_BYTES,
+        &mut size,
+    );
+    // The estimate leaves out the keys of lists that were empty: drop closed issues first.
     while serialized_len(&snapshot) > SNAPSHOT_MAX_TOTAL_BYTES {
+        if let Some(repository) = snapshot
+            .repositories
+            .iter_mut()
+            .max_by_key(|r| r.closed.len())
+            .filter(|r| !r.closed.is_empty())
+        {
+            repository.closed.pop();
+            repository.closed_omitted += 1;
+            continue;
+        }
         let Some(repository) = snapshot
             .repositories
             .iter_mut()
@@ -280,8 +396,8 @@ pub(crate) const SNAPSHOT_MAX_AGE: SignedDuration = SignedDuration::from_secs(60
 pub(crate) const SNAPSHOT_REFRESH: SignedDuration = SignedDuration::from_secs(5 * 60);
 
 impl Orchestrator {
-    /// The label's open issues in each repository that may receive issues, from the reporting
-    /// job's cached listings, bounded. Makes no forge request: a missing, failed or too old listing
+    /// The label's open and recently closed issues in each repository that may receive issues,
+    /// from the reporting job's cached listings, without those ArtiDezi fixed, bounded. Makes no forge request: a missing, failed or too old listing
     /// fails the snapshot with a reason, and the job goes without improvements.
     pub(crate) fn issue_snapshot(
         &self,
@@ -309,7 +425,15 @@ impl Orchestrator {
                     &improvements.label,
                 )
                 .map_err(|error| format!("the issue listing of {id} cannot be read: {error}"))?;
-            listed.push((id.clone(), current_listing(id, cached, &instance, now)?));
+            let mut listing = current_listing(id, cached, &instance, now)?;
+            // A fix that merged after the listing was taken: its issue closed for good.
+            let fixed =
+                fixed_issue_numbers(&self.db, &repository.forge, &repository.remote, &instance)
+                    .map_err(|error| format!("the fixed issues of {id} cannot be read: {error}"))?;
+            listing
+                .closed
+                .retain(|issue| !fixed.contains(&issue.number));
+            listed.push((id.clone(), listing));
         }
         Ok(bound_snapshot(listed))
     }
@@ -456,7 +580,8 @@ impl Orchestrator {
 }
 
 impl Pass<'_> {
-    /// Lists the label's open issues again in each repository that may receive issues, for task
+    /// Lists the label's open and recently closed issues again in each repository that may receive
+    /// issues, for task
     /// preparation to freeze into jobs: when a refresh was requested (after this job opened or
     /// closed an issue there), and otherwise at most every [`SNAPSHOT_REFRESH`]. A failed listing
     /// keeps the last complete one and records why. Listings that configuration no longer asks
@@ -526,28 +651,39 @@ impl Pass<'_> {
                 continue;
             };
             let started = now;
-            let listed = self
-                .listing_client(&forge)
-                .and_then(|client| Ok(client.list_open_issues_with_label(&remote, &label)?));
+            let listed = self.listing_client(&forge).and_then(|client| {
+                let open = client.list_open_issues_with_label(&remote, &label)?;
+                let closed = client.list_closed_issues_with_label(
+                    &remote,
+                    &label,
+                    started - SNAPSHOT_CLOSED_WINDOW,
+                )?;
+                Ok((open, closed))
+            });
             let mut snapshot = ImprovementIssueSnapshot {
                 forge,
                 remote: remote.clone(),
                 label,
-                bot_login: instance.bot_login,
-                provider: instance.provider,
-                api_base_url: instance.api_base_url,
+                bot_login: instance.bot_login.clone(),
+                provider: instance.provider.clone(),
+                api_base_url: instance.api_base_url.clone(),
                 issues: None,
                 omitted: 0,
+                closed_issues: None,
+                closed_omitted: 0,
                 listed_at: None,
                 attempted_at: started,
                 failure: None,
                 refresh_due: false,
             };
             match listed {
-                Ok(issues) => {
-                    let listing = cached_listing(issues, &snapshot.bot_login);
+                Ok((open, closed)) => {
+                    let fixed = fixed_issue_numbers(db, &snapshot.forge, &remote, &instance)?;
+                    let listing = cached_listing(open, closed, &fixed, &snapshot.bot_login);
                     snapshot.issues = Some(listing.issues);
                     snapshot.omitted = listing.omitted;
+                    snapshot.closed_issues = Some(listing.closed);
+                    snapshot.closed_omitted = listing.closed_omitted;
                     snapshot.listed_at = Some(started);
                 }
                 Err(error @ OrchestratorError::Store(_)) => return Err(error),
@@ -585,6 +721,14 @@ mod tests {
             opened_by_artidezi: false,
             body: "b".repeat(body_bytes),
             body_truncated: false,
+            closed_at: None,
+        }
+    }
+
+    fn closed(number: u64, body_bytes: usize) -> SnapshotIssue {
+        SnapshotIssue {
+            closed_at: Some(Timestamp::now()),
+            ..issue(number, body_bytes)
         }
     }
 
@@ -605,6 +749,8 @@ mod tests {
             api_base_url: "https://forge.example.org/api/v1".into(),
             issues: Some(vec![issue(1, 10)]),
             omitted: 0,
+            closed_issues: Some(vec![closed(2, 10)]),
+            closed_omitted: 0,
             listed_at: Some(now),
             attempted_at: now,
             failure: None,
@@ -672,6 +818,15 @@ mod tests {
             ..cached.clone()
         };
         assert!(current_listing(&id, Some(legacy), &instance, now).is_err());
+        // Listings taken before closed issues were listed are not complete.
+        let open_only = ImprovementIssueSnapshot {
+            closed_issues: None,
+            ..cached.clone()
+        };
+        let error = current_listing(&id, Some(open_only), &instance, now)
+            .err()
+            .unwrap();
+        assert!(error.contains("failed"), "{error}");
     }
 
     #[test]
@@ -682,6 +837,8 @@ mod tests {
             Listing {
                 issues: many,
                 omitted: 0,
+                closed: vec![],
+                closed_omitted: 0,
             },
         )]);
         let app = &snapshot.repositories[0];
@@ -695,7 +852,12 @@ mod tests {
                 .map(|n| issue(base + n, SNAPSHOT_MAX_BODY_BYTES))
                 .collect()
         };
-        let listing = |issues| Listing { issues, omitted: 0 };
+        let listing = |issues| Listing {
+            issues,
+            omitted: 0,
+            closed: vec![],
+            closed_omitted: 0,
+        };
         let snapshot = bound_snapshot(vec![
             ("app".into(), listing(large(0))),
             ("lib".into(), listing(large(100))),
@@ -706,6 +868,120 @@ mod tests {
             assert!(repository.issues.len() >= 10, "{}", repository.issues.len());
             assert_eq!(repository.issues.len() as u32 + repository.omitted, 40);
         }
+    }
+
+    #[test]
+    fn closed_issues_fill_what_open_ones_leave_of_the_budget() {
+        let large = |make: fn(u64, usize) -> SnapshotIssue, base: u64, count: u64| -> Vec<_> {
+            (0..count)
+                .map(|n| make(base + n, SNAPSHOT_MAX_BODY_BYTES))
+                .collect()
+        };
+        // Open issues fill their share; closed ones still get the rest, in both repositories.
+        let snapshot = bound_snapshot(vec![
+            (
+                "app".into(),
+                Listing {
+                    issues: large(issue, 0, 40),
+                    omitted: 0,
+                    closed: large(closed, 1000, 40),
+                    closed_omitted: 7,
+                },
+            ),
+            (
+                "lib".into(),
+                Listing {
+                    issues: large(issue, 100, 40),
+                    omitted: 0,
+                    closed: large(closed, 2000, 40),
+                    closed_omitted: 0,
+                },
+            ),
+        ]);
+        assert!(serialized_len(&snapshot) <= SNAPSHOT_MAX_TOTAL_BYTES);
+        let open_only = IssueSnapshot {
+            repositories: snapshot
+                .repositories
+                .iter()
+                .map(|r| SnapshotRepository {
+                    closed: vec![],
+                    closed_omitted: 0,
+                    ..r.clone()
+                })
+                .collect(),
+        };
+        assert!(serialized_len(&open_only) <= SNAPSHOT_MAX_OPEN_BYTES);
+        for (repository, (open, first, listed_omitted)) in snapshot
+            .repositories
+            .iter()
+            .zip([(0, 1000, 7), (100, 2000, 0)])
+        {
+            assert_eq!(repository.issues[0].number, open);
+            assert_eq!(repository.closed[0].number, first);
+            assert!(repository.closed.len() >= 4, "{}", repository.closed.len());
+            assert_eq!(
+                repository.closed.len() as u32 + repository.closed_omitted,
+                40 + listed_omitted
+            );
+        }
+
+        // Few open issues leave more room for closed ones.
+        let snapshot = bound_snapshot(vec![(
+            "app".into(),
+            Listing {
+                issues: vec![issue(1, 10)],
+                omitted: 0,
+                closed: large(closed, 1000, SNAPSHOT_MAX_CLOSED_PER_REPOSITORY as u64 + 5),
+                closed_omitted: 0,
+            },
+        )]);
+        let app = &snapshot.repositories[0];
+        assert_eq!(app.issues.len(), 1);
+        assert!(app.closed.len() > 30, "{}", app.closed.len());
+        assert_eq!(
+            app.closed.len() + app.closed_omitted as usize,
+            SNAPSHOT_MAX_CLOSED_PER_REPOSITORY + 5
+        );
+        assert!(serialized_len(&snapshot) <= SNAPSHOT_MAX_TOTAL_BYTES);
+    }
+
+    #[test]
+    fn cached_listings_order_closed_issues_and_leave_out_fixed_ones() {
+        let forge_issue = |number: u64, closed_days_ago: Option<i64>| {
+            let now = Timestamp::now();
+            artidezi_forge::Issue {
+                number,
+                url: format!("https://forge.example.org/org/app/issues/{number}"),
+                title: format!("Issue {number}"),
+                body: String::new(),
+                author: artidezi_forge::Actor {
+                    login: "ann".into(),
+                    bot: false,
+                },
+                labels: vec!["artidezi-improvement".into()],
+                state: match closed_days_ago {
+                    Some(days) => artidezi_forge::IssueState::Closed {
+                        at: now - SignedDuration::from_secs(days * 86_400),
+                    },
+                    None => artidezi_forge::IssueState::Open,
+                },
+                created_at: now - SignedDuration::from_secs(number as i64),
+                updated_at: now,
+            }
+        };
+        let mut closed: Vec<_> = (0..60)
+            .map(|n| forge_issue(100 + n, Some(n as i64)))
+            .collect();
+        closed.reverse();
+        let fixed = BTreeSet::from([100, 101]);
+        let listing = cached_listing(vec![forge_issue(1, None)], closed, &fixed, "artidezi");
+        assert_eq!(listing.issues.len(), 1);
+        assert!(listing.issues[0].closed_at.is_none());
+        // Newest closed first, the fixed ones left out, at most 50 and the rest counted.
+        assert_eq!(listing.closed.len(), SNAPSHOT_MAX_CLOSED_PER_REPOSITORY);
+        assert_eq!(listing.closed[0].number, 102);
+        assert!(listing.closed.iter().all(|issue| issue.closed_at.is_some()));
+        assert_eq!(listing.closed_omitted, 8);
     }
 
     #[test]

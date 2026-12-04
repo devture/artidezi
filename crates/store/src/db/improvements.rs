@@ -998,7 +998,7 @@ impl ConnectionDb {
             .conn
             .query_row(
                 "SELECT forge, remote, label, bot_login, issues, omitted, listed_at, attempted_at,
-                     failure, refresh_due, provider, api_base_url
+                     failure, refresh_due, provider, api_base_url, closed_issues, closed_omitted
                  FROM improvement_issue_snapshots
                  WHERE forge = ?1 AND remote = ?2 AND label = ?3",
                 params![forge, remote.to_lowercase(), label],
@@ -1016,6 +1016,8 @@ impl ConnectionDb {
                         row.get::<_, bool>(9)?,
                         row.get::<_, String>(10)?,
                         row.get::<_, String>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                        row.get::<_, u32>(13)?,
                     ))
                 },
             )
@@ -1033,6 +1035,8 @@ impl ConnectionDb {
             refresh_due,
             provider,
             api_base_url,
+            closed_issues,
+            closed_omitted,
         )) = row
         else {
             return Ok(None);
@@ -1048,6 +1052,10 @@ impl ConnectionDb {
                 .map(|issues| serde_json::from_str(&issues))
                 .transpose()?,
             omitted,
+            closed_issues: closed_issues
+                .map(|issues| serde_json::from_str(&issues))
+                .transpose()?,
+            closed_omitted,
             listed_at: listed_at.as_deref().map(parse_ts).transpose()?,
             attempted_at: parse_ts(&attempted_at)?,
             failure,
@@ -1055,9 +1063,9 @@ impl ConnectionDb {
         }))
     }
 
-    /// Stores a complete listing, or records a failed one while keeping the last complete
-    /// listing with the instance and login it was taken for. Either way the requested refresh is
-    /// done.
+    /// Stores a complete listing, or records a failed one (without `issues`) while keeping the
+    /// last complete listing with the instance and login it was taken for. Either way the
+    /// requested refresh is done.
     pub fn store_improvement_issue_snapshot(
         &self,
         snapshot: &ImprovementIssueSnapshot,
@@ -1067,11 +1075,16 @@ impl ConnectionDb {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let closed_issues = snapshot
+            .closed_issues
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         self.conn.execute(
             "INSERT INTO improvement_issue_snapshots
                  (forge, remote, label, bot_login, issues, omitted, listed_at, attempted_at, failure,
-                  refresh_due, provider, api_base_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)
+                  refresh_due, provider, api_base_url, closed_issues, closed_omitted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13)
              ON CONFLICT (forge, remote, label) DO UPDATE SET
                  bot_login = CASE WHEN excluded.issues IS NULL THEN bot_login ELSE excluded.bot_login END,
                  provider = CASE WHEN excluded.issues IS NULL THEN provider ELSE excluded.provider END,
@@ -1079,6 +1092,10 @@ impl ConnectionDb {
                      CASE WHEN excluded.issues IS NULL THEN api_base_url ELSE excluded.api_base_url END,
                  issues = COALESCE(excluded.issues, issues),
                  omitted = CASE WHEN excluded.issues IS NULL THEN omitted ELSE excluded.omitted END,
+                 closed_issues =
+                     CASE WHEN excluded.issues IS NULL THEN closed_issues ELSE excluded.closed_issues END,
+                 closed_omitted =
+                     CASE WHEN excluded.issues IS NULL THEN closed_omitted ELSE excluded.closed_omitted END,
                  listed_at = COALESCE(excluded.listed_at, listed_at),
                  attempted_at = excluded.attempted_at,
                  failure = excluded.failure,
@@ -1095,9 +1112,28 @@ impl ConnectionDb {
                 snapshot.failure,
                 snapshot.provider,
                 snapshot.api_base_url.trim_end_matches('/'),
+                closed_issues,
+                snapshot.closed_omitted,
             ],
         )?;
         Ok(())
+    }
+
+    /// Rows whose issue in `remote` on `forge` (compared ignoring case) was fixed: a fix PR for it
+    /// merged.
+    pub fn fixed_improvement_issues(
+        &self,
+        forge: &str,
+        remote: &str,
+    ) -> Result<Vec<ImprovementIssue>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ISSUE_COLUMNS} FROM improvement_issues
+             WHERE forge = ?1 AND lower(remote) = lower(?2) AND fixed = 1
+                 AND issue_number IS NOT NULL"
+        ))?;
+        Ok(stmt
+            .query_map(params![forge, remote], issue_from_row)?
+            .collect::<std::result::Result<_, _>>()?)
     }
 
     /// Drops one cached listing, for example one taken from another forge instance than the one

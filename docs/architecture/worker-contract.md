@@ -26,16 +26,19 @@ artidezi schema improvements
 | Series bundles/patches/logs | Supervisor → controller | Candidate changes and supporting evidence |
 | `improvements.json` | Agent → controller through supervisor | Optional [improvement findings](improvements.md), only for jobs that offer them |
 
-New jobs carry schema version 5; stored jobs of versions 1 to 4 remain supported. Version 2 permits a
+New jobs carry schema version 6; stored jobs of versions 1 to 5 remain supported. Version 2 permits a
 revision without `previous_attempt` artifacts when the prior execution returned no record; version 1
 retains its requirement for them. Version 3 permits the `retry_later` outcome, whose result carries a
 `retry_reason`. Version 4 also requires a `retry_hint` of `soon` or `slow` there; without one, as in
 version 3, `soon` applies. Version 5 permits the optional `improvements` section: the level, trusted
 instructions, the runaway limit, the repositories that may receive issues and an optional bounded
 snapshot of the label's open issues (at most 100 per repository, 2 KiB of each body and 64 KiB in
-total). Result and attempt records still use version 1: a result can only use what its job
+total). Version 6 adds the label's issues closed in the last 180 days without a fix to that snapshot
+(`closed` with their `closed_at`, at most 50 per repository, 96 KiB in total with the open ones).
+Result and attempt records still use version 1: a result can only use what its job
 allows. The findings document `improvements.json` (version 1) holds `new` and `covered` entries and
-is limited to 256 KiB, the job's runaway limit, its repositories and, for `covered`, its snapshot. Workers advertise the job versions they support; the controller rejects workers that lack one
+is limited to 256 KiB, the job's runaway limit, its repositories and its snapshot: `covered` names
+an open snapshot issue, a `new` entry's optional `reraises` a closed one. Workers advertise the job versions they support; the controller rejects workers that lack one
 before leasing work. Upgrade workers alongside the controller.
 
 The prompt template version is recorded separately in the job. It distinguishes globally enforced

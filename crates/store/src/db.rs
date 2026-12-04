@@ -139,6 +139,14 @@ impl Db {
         self.connection().store_improvement_issue_snapshot(snapshot)
     }
 
+    pub fn fixed_improvement_issues(
+        &self,
+        forge: &str,
+        remote: &str,
+    ) -> Result<Vec<ImprovementIssue>> {
+        self.connection().fixed_improvement_issues(forge, remote)
+    }
+
     pub fn forget_improvement_issue_snapshot(
         &self,
         forge: &str,

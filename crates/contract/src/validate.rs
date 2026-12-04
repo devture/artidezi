@@ -84,6 +84,20 @@ pub fn validate_job(job: &Job) -> Vec<Problem> {
         if job.schema_version < 5 {
             problems.push(problem("improvements require job schema_version 5"));
         }
+        let closed = section
+            .snapshot
+            .iter()
+            .flat_map(|s| &s.repositories)
+            .any(|r| {
+                !r.closed.is_empty()
+                    || r.closed_omitted > 0
+                    || r.issues.iter().any(|i| i.closed_at.is_some())
+            });
+        if closed && job.schema_version < 6 {
+            problems.push(problem(
+                "closed issues in the improvements snapshot require job schema_version 6",
+            ));
+        }
         let ids = job.repositories.iter().map(|r| &r.id).collect();
         problems.extend(crate::improvements::validate_job_improvements(
             section, &ids,
@@ -495,7 +509,9 @@ mod tests {
 
     #[test]
     fn improvements_need_job_version_five_and_job_repositories() {
-        use crate::improvements::{ImprovementLevel, JobImprovements};
+        use crate::improvements::{
+            ImprovementLevel, IssueSnapshot, JobImprovements, SnapshotIssue, SnapshotRepository,
+        };
         let mut j = job();
         j.schema_version = crate::job::JOB_SCHEMA_VERSION;
         j.improvements = Some(JobImprovements {
@@ -513,6 +529,32 @@ mod tests {
             validate_job(&stored)
                 .iter()
                 .any(|p| p.0.contains("schema_version 5"))
+        );
+        // Closed issues came with version 6.
+        let mut closed = j.clone();
+        closed.improvements.as_mut().unwrap().snapshot = Some(IssueSnapshot {
+            repositories: vec![SnapshotRepository {
+                id: "rw".into(),
+                issues: vec![],
+                omitted: 0,
+                closed: vec![SnapshotIssue {
+                    number: 4,
+                    title: "Not wanted".into(),
+                    author: "ann".into(),
+                    opened_by_artidezi: false,
+                    body: String::new(),
+                    body_truncated: false,
+                    closed_at: Some(crate::time::Timestamp::now()),
+                }],
+                closed_omitted: 0,
+            }],
+        });
+        assert!(validate_job(&closed).is_empty());
+        closed.schema_version = 5;
+        assert!(
+            validate_job(&closed)
+                .iter()
+                .any(|p| p.0.contains("schema_version 6"))
         );
         j.improvements.as_mut().unwrap().repositories = vec!["other".into()];
         assert!(

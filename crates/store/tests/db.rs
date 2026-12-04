@@ -1481,6 +1481,25 @@ fn a_fix_pr_outcome_is_stored_whole_or_not_at_all() {
     );
     let row = db.fix_row_of(&fix.id).unwrap().unwrap();
     assert!(!row.fixed && row.close_comment.is_none());
+    db.change_improvement_issue(
+        &finding_id,
+        ImprovementIssueState::Open,
+        &ImprovementIssueChange {
+            state: ImprovementIssueState::Open,
+            issue: Some((12, "https://forge.example.org/org/role/issues/12".into())),
+            retry_count: None,
+            next_attempt_at: None,
+            event: "improvement.issue_opened".into(),
+            payload: serde_json::json!({"number": 12}),
+        },
+        Timestamp::now(),
+    )
+    .unwrap();
+    assert!(
+        db.fixed_improvement_issues("local", "Org/Role")
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         db.get_task(&fix.id).unwrap().state,
         TaskState::AwaitingReview
@@ -1500,9 +1519,76 @@ fn a_fix_pr_outcome_is_stored_whole_or_not_at_all() {
     );
     let row = db.fix_row_of(&fix.id).unwrap().unwrap();
     assert!(row.fixed);
+    // Snapshots leave the fixed issue out of the closed ones.
+    let fixed = db.fixed_improvement_issues("local", "Org/Role").unwrap();
+    assert_eq!(fixed.len(), 1);
+    assert_eq!(fixed[0].issue_number, Some(12));
+    assert!(
+        db.fixed_improvement_issues("other", "org/role")
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(row.close_comment.as_deref(), Some("Fixed by #9."));
     assert_eq!(db.get_task(&fix.id).unwrap().state, TaskState::Done);
     assert_eq!(events(&db, "merge_request.merged"), 1);
     assert_eq!(events(&db, "fix.merged"), 1);
     assert_eq!(db.due_branch_cleanups(later, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn issue_snapshots_keep_their_closed_issues_until_a_complete_listing() {
+    use artidezi_contract::improvements::SnapshotIssue;
+    let db = Db::open_in_memory().unwrap();
+    let now = Timestamp::now();
+    let issue = |number: u64, closed: bool| SnapshotIssue {
+        number,
+        title: format!("Issue {number}"),
+        author: "ann".into(),
+        opened_by_artidezi: false,
+        body: String::new(),
+        body_truncated: false,
+        closed_at: closed.then_some(now),
+    };
+    let listed = ImprovementIssueSnapshot {
+        forge: "local".into(),
+        remote: "Org/Role".into(),
+        label: "artidezi-improvement".into(),
+        bot_login: "bot".into(),
+        provider: "forgejo".into(),
+        api_base_url: "https://forge.example.org/api/v1/".into(),
+        issues: Some(vec![issue(1, false)]),
+        omitted: 0,
+        closed_issues: Some(vec![issue(2, true)]),
+        closed_omitted: 3,
+        listed_at: Some(now),
+        attempted_at: now,
+        failure: None,
+        refresh_due: false,
+    };
+    db.store_improvement_issue_snapshot(&listed).unwrap();
+    let read = || {
+        db.improvement_issue_snapshot("local", "org/role", "artidezi-improvement")
+            .unwrap()
+            .unwrap()
+    };
+    let stored = read();
+    assert_eq!(stored.closed_issues, listed.closed_issues);
+    assert_eq!(stored.closed_omitted, 3);
+    // A failed listing keeps the last complete one, closed issues included.
+    let later = now + SignedDuration::from_secs(60);
+    db.store_improvement_issue_snapshot(&ImprovementIssueSnapshot {
+        issues: None,
+        omitted: 0,
+        closed_issues: None,
+        closed_omitted: 0,
+        listed_at: None,
+        attempted_at: later,
+        failure: Some("timed out".into()),
+        ..listed.clone()
+    })
+    .unwrap();
+    let failed = read();
+    assert_eq!(failed.closed_issues, listed.closed_issues);
+    assert_eq!(failed.closed_omitted, 3);
+    assert_eq!(failed.failure.as_deref(), Some("timed out"));
 }
