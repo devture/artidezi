@@ -3012,18 +3012,193 @@ async fn publication_retry_requires_a_session_and_csrf_before_accessing_a_task()
         (Some(cookie.as_str()), None),
         (Some(cookie.as_str()), Some(w.base_url.as_str())),
     ] {
-        let (code, _, _) = browser_request(
-            &w.base_url,
+        for path in [
             "/tasks/unknown/retry-publication",
-            cookie,
-            origin,
-            Some(&[("csrf", "invalid")]),
-        );
-        assert!(
-            code == 303 || code == 403,
-            "unauthorized request must not reach task lookup: {code}"
-        );
+            "/tasks/unknown/authorize-workflow-changes",
+        ] {
+            let (code, _, _) = browser_request(
+                &w.base_url,
+                path,
+                cookie,
+                origin,
+                Some(&[
+                    ("csrf", "invalid"),
+                    ("attempt_id", "a"),
+                    ("attempt_record_sha256", "b"),
+                ]),
+            );
+            assert!(
+                code == 303 || code == 403,
+                "unauthorized request must not reach task lookup: {code}"
+            );
+        }
     }
+}
+
+/// A task held for its attempt's workflow changes, made by `files` (shell commands that also
+/// `git add` CHANGES.md and the files). Returns its ID and number.
+async fn held_workflow_task(w: &World, files: &str) -> (String, u64) {
+    let (status, task) = admin(
+        &w.base_url,
+        "POST",
+        "/admin/v1/tasks",
+        Some(
+            serde_json::json!({"project": "roles", "instructions": "Record a change.", "created_by": "slavi"}),
+        ),
+        "admin-secret",
+    );
+    assert_eq!(status, 200, "{task}");
+    let task_id = task["id"].as_str().unwrap().to_owned();
+    let number = task["number"].as_u64().unwrap();
+    let agent = proposal_script().replace("git add CHANGES.md", files);
+    let d = daemon_running(w, "worker-secret", &agent);
+    assert!(
+        tokio::task::spawn_blocking(move || d.run_once())
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    (task_id, number)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_changes_are_shown_and_authorized_from_the_task_page() {
+    let w = world_with_ui(Some(UiConfig::new(false))).await;
+    let base = w.base_url.clone();
+    let (task_id, number) = held_workflow_task(
+        &w,
+        "mkdir -p .github/workflows\nprintf 'name: <b>ci</b>\\non: [push]\\n' > .github/workflows/ci.yml\nprintf 'name: dé\\n' > '.github/workflows/de\"ploy ✓.yml'\ngit add CHANGES.md .github/workflows",
+    )
+    .await;
+    let state = |w: &World| {
+        let o = w.state.orchestrator.lock().unwrap();
+        (
+            o.db.get_task(&task_id).unwrap().state,
+            o.db.list_merge_requests(&task_id).unwrap().len(),
+        )
+    };
+    assert_eq!(state(&w), (artidezi_store::model::TaskState::NeedsHuman, 0));
+
+    let cookie = login_browser(&base);
+    let (status, _, page) = browser_request(
+        &base,
+        &format!("/tasks/{number}"),
+        Some(&cookie),
+        None,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(
+        page.contains("<h2>Authorize workflow changes</h2>"),
+        "{page}"
+    );
+    assert!(page.contains("They are shown below."));
+    assert!(!page.contains("task-specific human authorization"));
+    assert!(page.contains("<code>.github/workflows/ci.yml</code>"));
+    assert!(page.contains("name: &lt;b&gt;ci&lt;/b&gt;"));
+    assert!(page.contains("<code>.github/workflows/de&quot;ploy ✓.yml</code>"));
+    assert!(page.contains("<h2>.github/workflows/de&quot;ploy ✓.yml</h2>"));
+    assert!(page.contains("name: dé"));
+    assert!(!page.contains("<b>ci</b>"));
+    assert!(
+        !page.contains("CHANGES.md</h2>"),
+        "only workflow files are shown"
+    );
+    assert!(page.contains(&format!(
+        r#"action="/tasks/{number}/authorize-workflow-changes""#
+    )));
+    let value = |name: &str| {
+        let marker = format!(r#"name="{name}" value=""#);
+        let start = page.find(&marker).unwrap() + marker.len();
+        page[start..start + page[start..].find('"').unwrap()].to_owned()
+    };
+    let attempt_id = value("attempt_id");
+    let digest = value("attempt_record_sha256");
+    let csrf = page_csrf(&page);
+    let path = format!("/tasks/{number}/authorize-workflow-changes");
+
+    // Another attempt's digest is refused and changes nothing.
+    let (status, _, _) = browser_request(
+        &base,
+        &path,
+        Some(&cookie),
+        Some(&base),
+        Some(&[
+            ("csrf", csrf.as_str()),
+            ("attempt_id", attempt_id.as_str()),
+            ("attempt_record_sha256", &"0".repeat(64)),
+        ]),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(state(&w), (artidezi_store::model::TaskState::NeedsHuman, 0));
+
+    let (status, headers, _) = browser_request(
+        &base,
+        &path,
+        Some(&cookie),
+        Some(&base),
+        Some(&[
+            ("csrf", csrf.as_str()),
+            ("attempt_id", attempt_id.as_str()),
+            ("attempt_record_sha256", digest.as_str()),
+        ]),
+    );
+    assert_eq!(status, 303);
+    assert_eq!(headers["location"], format!("/tasks/{number}"));
+    assert_eq!(
+        state(&w),
+        (artidezi_store::model::TaskState::AwaitingReview, 1)
+    );
+    let o = w.state.orchestrator.lock().unwrap();
+    let grant =
+        o.db.list_events(&task_id)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.kind == "publication.workflow_authorized")
+            .unwrap();
+    assert_eq!(grant.actor, "user:test-admin (Test admin)");
+    assert_eq!(grant.attempt_id.as_deref(), Some(attempt_id.as_str()));
+    assert_eq!(grant.payload["attempt_record_sha256"], digest.as_str());
+    drop(o);
+    let (_, _, page) = browser_request(
+        &base,
+        &format!("/tasks/{number}"),
+        Some(&cookie),
+        None,
+        None,
+    );
+    assert!(!page.contains("<h2>Authorize workflow changes</h2>"));
+    assert!(page.contains("Workflow changes authorized"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_changes_that_cant_be_shown_cant_be_authorized_from_the_task_page() {
+    let w = world_with_ui(Some(UiConfig::new(false))).await;
+    let (_, number) = held_workflow_task(
+        &w,
+        "mkdir -p .github/workflows\nprintf 'name: ci\\n' > .github/workflows/ci.yml\nprintf 'a\\000b\\n' > .github/workflows/blob.yml\ngit add CHANGES.md .github/workflows",
+    )
+    .await;
+    let cookie = login_browser(&w.base_url);
+    let (status, _, page) = browser_request(
+        &w.base_url,
+        &format!("/tasks/{number}"),
+        Some(&cookie),
+        None,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(
+        page.contains("<h2>Authorize workflow changes</h2>"),
+        "{page}"
+    );
+    assert!(page.contains("<code>.github/workflows/blob.yml</code>"));
+    assert!(
+        page.contains("can't show all of these changes here"),
+        "{page}"
+    );
+    assert!(!page.contains("authorize-workflow-changes\""));
+    assert!(!page.contains(r#"name="attempt_record_sha256""#));
 }
 
 #[tokio::test(flavor = "multi_thread")]

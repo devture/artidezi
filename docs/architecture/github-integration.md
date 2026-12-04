@@ -121,7 +121,11 @@ resolves their ref through the action's repository, where a branch can look like
 a fork's commits resolve through the upstream name, while a registry tag or digest resolves only
 inside that image repository.
 Either check refusing records `publication.workflow_review_required` with the changed files, once
-per attempt record, and holds the task. Retry still uses the original validation, fresh scope/freshness gates,
+per attempt record, and holds the task. While no grant follows it, the task page shows those files'
+sections of the attempt's collected diff, which libgit2 parses so that quoted or escaped paths match
+the recorded ones. It offers its form only when every recorded file has a text section it shows in
+full; otherwise it shows a warning and leaves authorization to the admin API. The form calls `authorize_workflow_publication` with
+the attempt ID and record digest the page rendered, so a newer attempt refuses a stale form. Retry still uses the original validation, fresh scope/freshness gates,
 durable plan and proposal receipts; a failed or lost response never authorizes a second candidate.
 These checks bound
 authority; they do not prove semantic correctness of agent reasoning or patches.

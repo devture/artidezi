@@ -271,8 +271,13 @@ references, bound to the attempt record like a person's authorization. A new ima
 with the same secrets as the old one, so only enroll repositories whose image publishers you
 already trust with them. A held task is checked again when its publication is retried.
 
-For any other workflow change, review the exact attempt and patch, then use the admin API to
-authorize that attempt and retry it:
+For any other workflow change, the task page shows an **Authorize workflow changes** panel with the
+changed workflow files and their diff. Check them, then select **Authorize workflow changes**: it
+authorizes that exact attempt record and retries publication. It is available to people who can
+change the project's tasks and is recorded under their name. The panel offers the button only when
+it shows the full diff of every changed workflow file; when it can't, for example for a binary or
+very large file, it says so, and you check the attempt's patches and authorize through the admin
+API, which does the same:
 
 ```http
 POST /admin/v1/tasks/{task_id}/authorize-workflow-publication
@@ -283,6 +288,7 @@ Content-Type: application/json
 
 Read `attempt_id` and `attempt_record.sha256` from `GET /admin/v1/tasks/{task_id}`. The actor and
 reason are recorded in `publication.workflow_authorized`, bound to that immutable attempt record.
+The task page's button records the same event.
 The endpoint immediately uses normal publication retry; it does not run the worker again. A wrong
 attempt or digest is rejected. A later evaluation needs its own authorization. If a forge response
 is lost after the grant, ordinary delivery retries reconcile the existing branch and PR.

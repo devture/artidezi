@@ -279,6 +279,13 @@ dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
 .revision-panel p { font-size: 1rem; color: var(--muted); margin-bottom: 16px; }
 .revision-panel .button { margin-top: 12px; }
+.workflow-review > p { color: var(--muted); margin: 0 0 14px; }
+.workflow-review > h3 { margin: 20px 0 10px; overflow-wrap: anywhere; }
+.workflow-files { list-style: none; margin: 0 0 16px; padding: 0; display: grid; gap: 8px; }
+.workflow-files li { display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.workflow-files svg { flex-shrink: 0; color: #61778a; }
+.workflow-review .diff-file { margin-bottom: 16px; }
+.workflow-review form { margin: 4px 0 10px; }
 #task-actions > .button, #task-actions > .text-link { display: inline-flex; margin-bottom: 20px; }
 .activity { font-size: 1rem; }
 .activity ol { list-style: none; padding: 22px 0 0; margin: 0; }

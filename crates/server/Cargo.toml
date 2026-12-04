@@ -17,6 +17,7 @@ artidezi-store.workspace = true
 artidezi-config.workspace = true
 axum = "0.8"
 futures-util = "0.3"
+git2.workspace = true
 jiff.workspace = true
 hex.workspace = true
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
@@ -32,7 +33,6 @@ tracing.workspace = true
 [dev-dependencies]
 artidezi-git.workspace = true
 artidezi-forge.workspace = true
-git2.workspace = true
 ureq = { version = "3.5", features = ["json"] }
 artidezi-harness.workspace = true
 artidezi-worker.workspace = true

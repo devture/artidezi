@@ -1074,6 +1074,103 @@ pub(super) fn confirm_close(task: &Task, config: &Config, token: &Session) -> St
     shell("Close task", config, token, "tasks", &content)
 }
 
+/// A changed file's path and its section of a diff.
+pub(super) type FileDiff = (String, Vec<u8>);
+
+/// Workflow changes of a held task's latest attempt that wait for a person's check.
+pub(super) struct WorkflowReview {
+    pub attempt_id: String,
+    pub attempt_record_sha256: String,
+    /// (repository, path) of each changed workflow file.
+    pub files: Vec<(String, String)>,
+    /// Each repository's (path, patch) sections of those files, when all of them are available.
+    pub diffs: Vec<(String, Option<Vec<FileDiff>>)>,
+}
+
+/// Each `paths` file's section of a collected diff, or `None` unless all of them have one.
+pub(super) fn workflow_sections(bytes: &[u8], paths: &[&str]) -> Option<Vec<FileDiff>> {
+    diff::files(bytes, paths)
+}
+
+/// The diffs of every changed workflow file, or `None` if any of them can't be shown in full.
+fn workflow_diffs(review: &WorkflowReview) -> Option<String> {
+    if review.files.is_empty() {
+        return None;
+    }
+    let several = review.diffs.len() > 1;
+    let mut body = String::new();
+    for (repository, sections) in &review.diffs {
+        if several {
+            write!(body, "<h3>{}</h3>", e(repository)).unwrap();
+        }
+        for (path, patch) in sections.as_ref()? {
+            body.push_str(&diff::render_file(path, patch)?);
+        }
+    }
+    Some(body)
+}
+
+/// Whether the task's kind and delivery accept a workflow authorization, as
+/// `authorize_workflow_publication` does.
+fn accepts_workflow_authorization(task: &Task) -> bool {
+    task.delivery_mode == DeliveryMode::MergeRequest
+        && matches!(
+            task.kind,
+            artidezi_store::model::TaskKind::PullRequest
+                | artidezi_store::model::TaskKind::Manual
+                | artidezi_store::model::TaskKind::Improvement
+        )
+}
+
+fn workflow_review_panel(
+    task: &Task,
+    review: &WorkflowReview,
+    can_write: bool,
+    token: &Session,
+) -> String {
+    let mut body = String::from(
+        r#"<section class="panel workflow-review" id="workflow-review"><header class="card-header"><h2>Authorize workflow changes</h2></header><p>This change edits CI workflow files. Once pushed, they run with the repository's CI secrets, so a person must check them before ArtiDezi publishes the change.</p><ul class="workflow-files">"#,
+    );
+    let several = review.diffs.len() > 1;
+    for (repository, path) in &review.files {
+        write!(
+            body,
+            r#"<li>{}<code>{}</code>{}</li>"#,
+            icon("file"),
+            e(path),
+            if several {
+                format!(r#" <span class="muted">in {}</span>"#, e(repository))
+            } else {
+                String::new()
+            }
+        )
+        .unwrap();
+    }
+    body.push_str("</ul>");
+    let Some(diffs) = workflow_diffs(review) else {
+        body.push_str(r#"<p class="notice">ArtiDezi can't show all of these changes here, so they can't be authorized from this page. Check the attempt's patches below; an administrator can authorize them through the admin API.</p></section>"#);
+        return body;
+    };
+    body.push_str(&diffs);
+    if !can_write {
+        body.push_str(r#"<p class="muted">Someone who can change this project's tasks can authorize them.</p>"#);
+    } else if accepts_workflow_authorization(task) {
+        write!(
+            body,
+            r#"<form method="post" action="/tasks/{}/authorize-workflow-changes">{}<input type="hidden" name="attempt_id" value="{}"><input type="hidden" name="attempt_record_sha256" value="{}"><button class="button primary">Authorize workflow changes</button></form><p class="muted">Authorizes these changes of this attempt only and publishes them. A later attempt needs its own check.</p>"#,
+            task.number,
+            csrf(token),
+            e(&review.attempt_id),
+            e(&review.attempt_record_sha256),
+        )
+        .unwrap();
+    } else {
+        body.push_str(r#"<p class="muted">This task's delivery mode can't publish workflow changes. Request a revision without them.</p>"#);
+    }
+    body.push_str("</section>");
+    body
+}
+
 pub(super) fn detail(
     detail: &Detail,
     token: &Session,
@@ -1245,6 +1342,12 @@ pub(super) fn detail(
                             )
                         }).unwrap_or_default();
                         format!("Automatic merge was not attempted.{details}")
+                    } else if reason.contains("Protected CI path changes require task-specific human authorization") {
+                        if detail.workflow_review.is_some() {
+                            "The change edits CI workflow files, so a person must check them before ArtiDezi publishes it. They are shown below.".to_owned()
+                        } else {
+                            "The change edits CI workflow files, so a person must check them before ArtiDezi publishes it. Retrying publication checks them again and shows them here.".to_owned()
+                        }
                     } else if reason == "could not apply accepted attempt outcome: target or context branch changed; evaluate again" {
                         "The assessment was valid, but the source or target branch changed before ArtiDezi could publish it. Evaluate again to assess the current revision.".to_owned()
                     } else {
@@ -1271,6 +1374,14 @@ pub(super) fn detail(
             )
             .unwrap();
         }
+    }
+    if let Some(review) = &detail.workflow_review {
+        body.push_str(&workflow_review_panel(
+            task,
+            review,
+            detail.can_write,
+            token,
+        ));
     }
     if task.state == TaskState::Closed
         && detail

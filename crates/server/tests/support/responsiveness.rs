@@ -147,6 +147,9 @@ impl ForgeAdapter for GatedForge {
     fn git_credentials(&self, remote: &str) -> Result<Option<HttpsCredentials>> {
         self.inner.git_credentials(remote)
     }
+    fn git_push_workflow_credentials(&self, remote: &str) -> Result<Option<HttpsCredentials>> {
+        self.inner.git_push_workflow_credentials(remote)
+    }
 
     fn branch_head(&self, remote: &str, branch: &str) -> Result<CommitSha> {
         self.inner.branch_head(remote, branch)

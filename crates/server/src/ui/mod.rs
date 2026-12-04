@@ -144,6 +144,10 @@ pub(super) fn router(api: SharedState, config: UiConfig) -> Router {
         .route("/tasks/{id}/proposal-revisions", post(revise_proposal))
         .route("/tasks/{id}/close", post(close))
         .route("/tasks/{id}/retry-publication", post(retry_publication))
+        .route(
+            "/tasks/{id}/authorize-workflow-changes",
+            post(authorize_workflow_changes),
+        )
         .route("/tasks/{id}/attempts/{attempt}/logs/{sha}", get(log))
         .route("/tasks/{id}/attempts/{attempt}/patches/{sha}", get(patch))
         .route("/projects", get(projects))
@@ -1025,6 +1029,8 @@ struct Detail {
     improvements: Option<render::TaskImprovements>,
     /// The issue a fix task fixes.
     fix_origin: Option<render::FixOrigin>,
+    /// Workflow changes that wait for a person's check before publication.
+    workflow_review: Option<render::WorkflowReview>,
 }
 
 async fn task_detail(
@@ -1154,6 +1160,7 @@ async fn load_detail(
             .collect();
         let improvements = render::task_improvements(o, &task, &numbers, &events)?;
         let fix_origin = render::fix_origin(o, &task)?;
+        let workflow_review = workflow_review(o, &task, &events)?;
         Ok(Detail {
             can_write,
             hold,
@@ -1166,9 +1173,95 @@ async fn load_detail(
             events,
             improvements,
             fix_origin,
+            workflow_review,
         })
     })
     .await?)
+}
+
+/// The workflow changes of a held task's latest attempt that publication withheld for a person,
+/// unless someone authorized them since.
+fn workflow_review(
+    o: &artidezi_orchestrator::state::StateAccess,
+    task: &Task,
+    events: &[Event],
+) -> Result<Option<render::WorkflowReview>, ApiError> {
+    if task.state != TaskState::NeedsHuman {
+        return Ok(None);
+    }
+    let Some(attempt) = o.db.latest_attempt(&task.id)? else {
+        return Ok(None);
+    };
+    let Some(record) = attempt
+        .attempt_record
+        .as_ref()
+        .filter(|_| attempt.state == AttemptState::Valid)
+    else {
+        return Ok(None);
+    };
+    let bound = |event: &&Event| {
+        event.attempt_id.as_deref() == Some(attempt.id.as_str())
+            && event.payload["attempt_record_sha256"] == record.sha256
+    };
+    let Some(required) = events
+        .iter()
+        .filter(bound)
+        .find(|event| event.kind == "publication.workflow_review_required")
+    else {
+        return Ok(None);
+    };
+    if events.iter().filter(bound).any(|event| {
+        matches!(
+            event.kind.as_str(),
+            "publication.workflow_authorized" | "publication.workflow_auto_authorized"
+        )
+    }) {
+        return Ok(None);
+    }
+    let files: Vec<(String, String)> = required.payload["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            Some((
+                file["repository"].as_str()?.to_owned(),
+                file["path"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    let collected: Option<AttemptRecord> = (record.size <= 4 * 1024 * 1024)
+        .then(|| o.artifacts.get_json(record).ok())
+        .flatten();
+    let mut diffs = Vec::new();
+    for (repository, _) in &files {
+        if diffs.iter().any(|(seen, _)| seen == repository) {
+            continue;
+        }
+        let paths: Vec<&str> = files
+            .iter()
+            .filter(|(id, _)| id == repository)
+            .map(|(_, path)| path.as_str())
+            .collect();
+        let diff = collected
+            .as_ref()
+            .and_then(|record| {
+                record
+                    .repositories
+                    .iter()
+                    .find(|collection| collection.id.as_str() == repository)
+            })
+            .and_then(|collection| collection.series.as_ref()?.diff.clone())
+            .filter(|diff| diff.size <= 2 * 1024 * 1024)
+            .and_then(|diff| o.artifacts.get(&diff).ok())
+            .and_then(|bytes| render::workflow_sections(&bytes, &paths));
+        diffs.push((repository.clone(), diff));
+    }
+    Ok(Some(render::WorkflowReview {
+        attempt_id: attempt.id.clone(),
+        attempt_record_sha256: record.sha256.clone(),
+        files,
+        diffs,
+    }))
 }
 
 fn ui_task(db: &artidezi_store::Db, id: &str) -> Result<Task, ApiError> {
@@ -1923,6 +2016,38 @@ async fn patch(
         return Err(ApiError::not_found("Patch not found.").into());
     }
     Ok(Html(render::patch(&artifact, &session)).into_response())
+}
+
+#[derive(Deserialize)]
+struct WorkflowAuthorizationForm {
+    csrf: String,
+    attempt_id: String,
+    attempt_record_sha256: String,
+}
+
+/// Authorizes the workflow changes of the exact attempt the page showed, then retries publication.
+async fn authorize_workflow_changes(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<WorkflowAuthorizationForm>,
+) -> Result<Response, UiError> {
+    let session = require_form(&state, &headers, &form.csrf).await?;
+    let access = session.access;
+    let number = with_orchestrator(&state.api, move |o| {
+        let access = fresh_access(o, &access)?;
+        let task = ui_task_write(&o.db, &id, &access)?;
+        Ok(o.authorize_workflow_publication(
+            &task.id,
+            &form.attempt_id,
+            &form.attempt_record_sha256,
+            "Checked the workflow changes on the task page",
+            &access.actor(),
+        )?
+        .number)
+    })
+    .await?;
+    Ok(Redirect::to(&format!("/tasks/{number}")).into_response())
 }
 
 async fn retry_publication(
