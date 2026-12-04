@@ -88,21 +88,120 @@ pub fn plain(text: &str) -> String {
 /// link to them: rspamd scores those as `URL_OBFUSCATED_TEXT`. Nor does Unicode normalization or
 /// IDNA turn it into a dot.
 const HOST_DOT: char = '\u{22C5}';
-/// What replaces the colon of `://`: U+2236 RATIO, for the same reasons.
-const SCHEME_SEPARATOR: &str = "\u{2236}//";
+/// What replaces the colon after a scheme: U+2236 RATIO, for the same reasons.
+const SCHEME_COLON: char = '\u{2236}';
+
+/// Schemes that linkifiers recognize even without `//`, such as `mailto:` or `http:192.0.2.1`.
+const SCHEMES: &[&str] = &[
+    "callto",
+    "data",
+    "feed",
+    "file",
+    "ftp",
+    "ftps",
+    "git",
+    "gopher",
+    "http",
+    "https",
+    "irc",
+    "ircs",
+    "javascript",
+    "ldap",
+    "magnet",
+    "mailto",
+    "news",
+    "nntp",
+    "sftp",
+    "sip",
+    "sips",
+    "skype",
+    "smb",
+    "sms",
+    "ssh",
+    "tel",
+    "telnet",
+    "vbscript",
+    "webcal",
+    "ws",
+    "wss",
+    "xmpp",
+];
 
 /// A dot between host name labels: the ASCII one and those that IDNA treats as one.
 fn is_dot(c: char) -> bool {
     matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}')
 }
 
+/// Breaks up schemes: the colon of any `scheme://`, and of a known scheme ([`SCHEMES`], in any
+/// case) that something other than whitespace follows, becomes [`SCHEME_COLON`]. "Data: none"
+/// stays as it is.
+fn defang_schemes(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (index, &c) in chars.iter().enumerate() {
+        let broken = c == ':' && {
+            let start = chars[..index]
+                .iter()
+                .rposition(|c| !c.is_ascii_alphabetic())
+                .map_or(0, |before| before + 1);
+            let scheme: String = chars[start..index].iter().collect();
+            let bounded = start == 0 || !chars[start - 1].is_ascii_alphanumeric();
+            let slashes = chars.get(index + 1..index + 3) == Some(&['/', '/']);
+            let followed = chars.get(index + 1).is_some_and(|c| !c.is_whitespace());
+            (start < index && slashes)
+                || (bounded && followed && SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()))
+        };
+        out.push(if broken { SCHEME_COLON } else { c });
+    }
+    out
+}
+
+/// Marks the dots of IPv4 addresses (`192.0.2.1`): four decimal numbers up to 255, not part of a
+/// longer word or number, such as `v1.2.3.4`.
+fn ipv4_dots(chars: &[char]) -> Vec<bool> {
+    let mut dots = vec![false; chars.len()];
+    let mut index = 0;
+    while index < chars.len() {
+        let starts = chars[index].is_ascii_digit()
+            && (index == 0 || !(chars[index - 1].is_alphanumeric() || chars[index - 1] == '.'));
+        if !starts {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while end < chars.len() && (chars[end].is_ascii_digit() || chars[end] == '.') {
+            end += 1;
+        }
+        let next = end;
+        while end > index && chars[end - 1] == '.' {
+            end -= 1;
+        }
+        let run: String = chars[index..end].iter().collect();
+        let groups: Vec<&str> = run.split('.').collect();
+        let address = groups.len() == 4
+            && groups.iter().all(|group| {
+                (1..=3).contains(&group.len()) && group.parse::<u16>().is_ok_and(|n| n <= 255)
+            })
+            && chars.get(next).is_none_or(|c| !c.is_alphanumeric());
+        if address {
+            for (offset, c) in chars[index..end].iter().enumerate() {
+                dots[index + offset] = *c == '.';
+            }
+        }
+        index = next;
+    }
+    dots
+}
+
 /// Breaks up host names so that apps do not turn them into links: `evil.example` becomes
 /// `evil⋅example`, with or without a scheme in front. A dot is broken when it follows a letter,
 /// digit or hyphen and two letters follow it, in any script: every top-level domain starts so,
-/// including `xn--` ones. Versions (`v1.0.219`) and abbreviations (`e.g.`) stay as they are; file
-/// names such as `README.md` are broken up too, which costs little.
+/// including `xn--` ones. The dots of IPv4 addresses are broken too. Versions (`v1.0.219`) and
+/// abbreviations (`e.g.`) stay as they are; file names such as `README.md` and bare four-part
+/// versions such as `1.2.3.4` are broken up too, which costs little.
 fn defang_hosts(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
+    let ipv4 = ipv4_dots(&chars);
     let mut out = String::with_capacity(text.len());
     for (index, &c) in chars.iter().enumerate() {
         let after_label = index
@@ -111,7 +210,7 @@ fn defang_hosts(text: &str) -> String {
         let before_letters = chars
             .get(index + 1..index + 3)
             .is_some_and(|next| next.iter().all(|c| c.is_alphabetic()));
-        if is_dot(c) && after_label && before_letters {
+        if (is_dot(c) && after_label && before_letters) || ipv4[index] {
             out.push(HOST_DOT);
         } else {
             out.push(c);
@@ -122,7 +221,7 @@ fn defang_hosts(text: &str) -> String {
 
 /// Untrusted text for one line: [`plain`], defanged and capped.
 pub fn untrusted(text: &str, limit: usize) -> String {
-    let text = defang_hosts(&plain(text)).replace("://", SCHEME_SEPARATOR);
+    let text = defang_hosts(&defang_schemes(&plain(text)));
     if text.chars().count() > limit {
         let mut short: String = text.chars().take(limit).collect();
         short.push('…');
@@ -442,6 +541,23 @@ mod defang_tests {
             ("Ends. Then more", "Ends. Then more"),
             ("a.b", "a.b"),
             ("v1.0-rc.1", "v1.0-rc.1"),
+            ("Update to 1.2.3.4.5", "Update to 1.2.3.4.5"),
+            ("Bump 10.0.0.256", "Bump 10.0.0.256"),
+            ("Data: none, note:x", "Data: none, note:x"),
+            // Schemes in any case, with or without `//`, and IPv4 addresses.
+            ("HTTPS://EVIL.EXAMPLE/X", "HTTPS∶//EVIL⋅EXAMPLE/X"),
+            ("Go to http:192.0.2.1/login", "Go to http∶192⋅0⋅2⋅1/login"),
+            ("See http://192.0.2.1:8080/", "See http∶//192⋅0⋅2⋅1:8080/"),
+            ("Host 192.0.2.1.", "Host 192⋅0⋅2⋅1."),
+            ("Bump 1.2.3.4 now", "Bump 1⋅2⋅3⋅4 now"),
+            (
+                "mail mailto:user%40example%2Ecom",
+                "mail mailto∶user%40example%2Ecom",
+            ),
+            ("MailTo:me@evil.example", "MailTo∶me@evil⋅example"),
+            ("(javascript:alert(1))", "(javascript∶alert(1))"),
+            ("data:text/html,x", "data∶text/html,x"),
+            ("custom+app://x", "custom+app∶//x"),
         ] {
             assert_eq!(untrusted(input, 200), expected, "{input}");
         }
