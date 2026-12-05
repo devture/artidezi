@@ -745,6 +745,7 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
     assert!(prompt.contains("\"closed\": ["));
     assert!(prompt.contains("\"closed_at\": "));
     assert!(prompt.contains("A closed issue below means a person decided against that debt"));
+    assert!(prompt.contains("people decided against that kind of debt"));
     assert!(prompt.contains("`reraises` set to the closed issue's number and `new_evidence`"));
     let injected_closed = prompt.find("Closed as not wanted.").unwrap();
     assert!(fence < injected_closed);
@@ -768,6 +769,7 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
     assert!(prompt.contains("deprecated settings, APIs or syntax"));
     assert!(prompt.contains("debt in what the assessed change touches or makes worse"));
     assert!(prompt.contains("is not reported at this level"));
+    assert!(prompt.contains("A change does not make a problem worse by detecting it earlier"));
     assert!(!prompt.contains("pre-existing bugs and debt you verified"));
     assert!(!prompt.contains("settings that no longer have an effect"));
     assert!(!prompt.contains("Project guidance for improvements"));
