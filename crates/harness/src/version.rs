@@ -116,13 +116,20 @@ mod tests {
             ("sleep 10 &\necho codex-cli 1.2.4", quick, Some("1.2.4")),
             ("echo '2.1.325 (Claude Code)'", quick, Some("2.1.325")),
             ("echo pi unknown", quick, Some("unknown")),
-            ("echo 'Build 2026.11.18 wrapper 0.9.1'", quick, Some("0.9.1")),
+            (
+                "echo 'Build 2026.11.18 wrapper 0.9.1'",
+                quick,
+                Some("0.9.1"),
+            ),
         ] {
             std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
             let started = Instant::now();
             let result = probe(&script, timeout);
-            assert!(started.elapsed() < timeout + Duration::from_secs(2), "{body}");
+            assert!(
+                started.elapsed() < timeout + Duration::from_secs(2),
+                "{body}"
+            );
             assert_eq!(result.ok().as_deref(), expected, "{body}");
         }
     }
