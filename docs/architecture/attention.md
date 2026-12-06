@@ -636,11 +636,12 @@ The server runs scheduling and delivery every 30 seconds on the blocking pool wi
 [state handle](../../crates/orchestrator/src/state.rs): never inside the serialized controller
 operation, and each database call holds the connection lock only for its own queries, so the SMTP
 exchange holds no lock. It does not consult the automatic-work pause and makes no forge request.
-SMTP uses lettre with rustls and the platform verifier; messages carry `Auto-Submitted:
-auto-generated`, a per-instance `List-Id`, a `Date` and their own `Message-ID` (128 random bits under
-the sender address's domain, as receiving spam filters expect one), and headers are built only from
-trusted text. A printable-ASCII `from_name` is sent as plain words or a quoted string; only other
-names use an RFC 2047 encoded-word, since filters count base64 for plain-ASCII text against a sender.
+SMTP uses lettre with rustls, the AWS-LC crypto provider and the platform verifier. Messages
+carry `Auto-Submitted: auto-generated`, a per-instance `List-Id`, a `Date` and their own
+`Message-ID` (128 random bits under the sender address's domain, as receiving spam filters expect
+one), and headers are built only from trusted text. A printable-ASCII `from_name` is sent as plain
+words or a quoted string. Other names use an RFC 2047 encoded-word, since filters count base64 for
+plain-ASCII text against a sender.
 Both transports sit behind one `Transport` interface, which routes each rendered message to the
 transport of its destination.
 
