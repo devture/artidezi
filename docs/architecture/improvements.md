@@ -45,12 +45,12 @@ improvements:
 ```
 
 - `important` asks only for debt in what the assessed change touches or makes worse, and for debt
-  anywhere in the target that breaks on a coming update: deprecations, dated removals and
+  anywhere in the target that breaks on a coming update: deprecations and dated removals, also in
   security-relevant configuration. Other pre-existing bugs are left out, and so are existing
   limitations, such as an unsupported platform, that the change only detects earlier or leaves
-  undocumented. `thorough` adds those
-  pre-existing bugs and debt the change does not touch, and smaller cleanups such as stale comments
-  and settings without effect. Each level is a fixed prompt section; `instructions` add to it, as project
+  undocumented, and security weaknesses, such as an insecure default or example, that the change
+  neither touches nor makes worse. `thorough` adds those pre-existing bugs and debt the change does
+  not touch, and smaller cleanups such as stale comments and settings without effect. Each level is a fixed prompt section; `instructions` add to it, as project
   `agent_instructions` do, and cannot widen authority.
 - The block applies to every `assess` handler of the project. A handler in `dry_run` records
   proposed issues on the task only. A `publish` handler opens them and lets fix tasks publish.

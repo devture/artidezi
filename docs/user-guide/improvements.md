@@ -39,7 +39,7 @@ projects:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `level` | required | `important` asks only for debt the assessed change touches or makes worse, and for debt that breaks on a coming update: deprecations, dated removals and security-relevant configuration. Other pre-existing bugs are left out, and so are existing limitations, such as an unsupported platform, that the change only detects earlier or leaves undocumented. `thorough` adds pre-existing bugs and debt the change does not touch, and smaller cleanups such as stale comments and settings without effect |
+| `level` | required | `important` asks only for debt the assessed change touches or makes worse, and for debt that breaks on a coming update: deprecations and dated removals, also in security-relevant configuration. Other pre-existing bugs are left out, and so are existing limitations, such as an unsupported platform, that the change only detects earlier or leaves undocumented, and security weaknesses, such as an insecure default or example, that the change neither touches nor makes worse. `thorough` adds pre-existing bugs and debt the change does not touch, and smaller cleanups such as stale comments and settings without effect |
 | `max_open_fix_prs` | required | How many fix tasks and open fix PRs the project has at once; see [Fix PRs](#fix-prs) |
 | `max_issues_per_review` | `20` | A guard against runaway output: an assessment reporting more findings has all of them rejected |
 | `label` | `artidezi-improvement` | The one label of ArtiDezi's issues and fix PRs. It cannot contain commas. ArtiDezi creates it when missing |

@@ -770,6 +770,7 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
     assert!(prompt.contains("debt in what the assessed change touches or makes worse"));
     assert!(prompt.contains("is not reported at this level"));
     assert!(prompt.contains("A change does not make a problem worse by detecting it earlier"));
+    assert!(prompt.contains("This holds for security weaknesses too"));
     assert!(!prompt.contains("pre-existing bugs and debt you verified"));
     assert!(!prompt.contains("settings that no longer have an effect"));
     assert!(!prompt.contains("Project guidance for improvements"));

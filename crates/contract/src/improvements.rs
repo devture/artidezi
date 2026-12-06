@@ -47,7 +47,7 @@ pub const SNAPSHOT_AUTHOR_MAX_BYTES: usize = 256;
 #[serde(rename_all = "snake_case")]
 pub enum ImprovementLevel {
     /// Debt in what the assessed change touches or makes worse, and debt that breaks on a coming
-    /// update: deprecations, dated removals and security-relevant configuration.
+    /// update: deprecations and dated removals, also in security-relevant configuration.
     Important,
     /// Also pre-existing bugs and debt the change does not touch, and smaller cleanups such as
     /// stale comments and settings without effect.
