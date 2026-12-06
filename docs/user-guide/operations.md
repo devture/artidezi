@@ -134,7 +134,8 @@ use the secure default behind HTTPS.
 Users can subscribe to daily, weekly or immediate email digests of their
 [attention items](attention.md#digests). The feature is off until the instance has an SMTP
 server, a browser-facing base URL for links and an address for each account that should receive
-digests:
+digests. Both `tls` and `starttls` use the platform trust store to verify the server
+certificate and use AWS-LC for TLS cryptography.
 
 ```yaml
 instance:
