@@ -772,6 +772,9 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
     assert!(prompt.contains("A change does not make a problem worse by detecting it earlier"));
     assert!(prompt.contains("This holds for security weaknesses too"));
     assert!(prompt.contains("belongs to the dependency"));
+    assert!(prompt.contains("when that is listed above, and otherwise mention it"));
+    assert!(prompt.contains("misuse a dependency, that is the repository's debt"));
+    assert!(prompt.contains("left out at this level, unless a coming update breaks it"));
     assert!(!prompt.contains("pre-existing bugs and debt you verified"));
     assert!(!prompt.contains("settings that no longer have an effect"));
     assert!(!prompt.contains("Project guidance for improvements"));

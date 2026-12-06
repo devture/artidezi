@@ -49,7 +49,7 @@ improvements:
   security-relevant configuration. Other pre-existing bugs are left out, and so are existing
   limitations, such as an unsupported platform, that the change only detects earlier or leaves
   undocumented, and security weaknesses, such as an insecure default or example, that the change
-  neither touches nor makes worse. `thorough` adds those pre-existing bugs and debt the change does
+  neither touches nor makes worse, unless they break on a coming update. `thorough` adds those pre-existing bugs and debt the change does
   not touch, and smaller cleanups such as stale comments and settings without effect. Each level is a fixed prompt section; `instructions` add to it, as project
   `agent_instructions` do, and cannot widen authority.
 - The block applies to every `assess` handler of the project. A handler in `dry_run` records
@@ -59,7 +59,9 @@ improvements:
   never fixed by ArtiDezi (**Report only**). Debt in a repository the project does not configure
   is shown on the task page and in the review only, never reported on the forge. Debt in a
   dependency's own code, configuration or defaults belongs to the dependency's repository, also when
-  the assessed change updates that dependency; a fix task never patches or forks a dependency.
+  the assessed change updates that dependency; misuse of a dependency stays the using repository's
+  debt. The fix prompt forbids patching or forking a dependency; this is an instruction to the agent,
+  not a check the controller enforces.
 
 Validation rejects `report_repositories` that are not `read_only` repositories of the project, a
 repository that may receive issues on a forge whose adapter cannot write issues, a label with a
