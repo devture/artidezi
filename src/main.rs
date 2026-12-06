@@ -215,6 +215,13 @@ struct WorkerFile {
     /// `/tmp` that no other process of the same user uses.
     #[serde(default)]
     sweep_system_tmp: bool,
+    /// The same for `/var/tmp`.
+    #[serde(default)]
+    sweep_system_var_tmp: bool,
+    /// Removes workspaces that attempts left behind once they are this many hours old, between
+    /// attempts. Unset keeps them.
+    #[serde(default)]
+    retained_workspace_hours: Option<u64>,
     #[serde(default)]
     codex_binary: Option<PathBuf>,
     #[serde(default)]
@@ -599,7 +606,17 @@ fn worker(config_path: PathBuf, once: bool) -> anyhow::Result<()> {
             workspaces_root: file.workspaces_root,
             credentials_root: file.credentials_root,
             max_log_bytes: file.max_log_bytes,
-            system_tmp: file.sweep_system_tmp.then(|| PathBuf::from("/tmp")),
+            system_tmp_dirs: [
+                (file.sweep_system_tmp, "/tmp"),
+                (file.sweep_system_var_tmp, "/var/tmp"),
+            ]
+            .into_iter()
+            .filter(|(enabled, _)| *enabled)
+            .map(|(_, dir)| PathBuf::from(dir))
+            .collect(),
+            retained_workspace_max_age: file
+                .retained_workspace_hours
+                .map(|hours| Duration::from_secs(hours.saturating_mul(3600))),
         },
         poll_interval: Duration::from_secs(file.poll_seconds),
         tags: file.tags,

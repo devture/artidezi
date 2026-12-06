@@ -42,9 +42,12 @@ pub struct WorkerConfig {
     pub credentials_root: Option<PathBuf>,
     /// Logs above this size are truncated (head and last lines kept) before upload.
     pub max_log_bytes: u64,
-    /// The host's shared temporary directory (normally `/tmp`), swept after each attempt of what
-    /// the worker's user created there during it. `None` disables the sweep.
-    pub system_tmp: Option<PathBuf>,
+    /// Temporary directories of the worker's own (normally `/tmp` and `/var/tmp`), swept after each
+    /// attempt of the top-level entries the worker's user created there during it.
+    pub system_tmp_dirs: Vec<PathBuf>,
+    /// Workspaces left behind by attempts that did not finish cleanly are removed once they are
+    /// this old, between attempts. `None` keeps them until the next supervisor start.
+    pub retained_workspace_max_age: Option<Duration>,
 }
 
 pub struct PreviousInputs {

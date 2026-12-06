@@ -249,6 +249,9 @@ impl Daemon {
             harnesses: advertised,
             tags: self.config.tags.clone(),
         };
+        if let Some(max_age) = self.config.worker.retained_workspace_max_age {
+            prune_retained_workspaces(&self.config.worker.workspaces_root, max_age);
+        }
         let Some(lease) = self.client.lease(&request)? else {
             return Ok(false);
         };
@@ -267,7 +270,13 @@ impl Daemon {
             .join("inputs")
             .join(&attempt_id);
         let heartbeat = self.heartbeat(&lease);
-        let started = SystemTime::now();
+        let mut tmp_baselines: Vec<_> = self
+            .config
+            .worker
+            .system_tmp_dirs
+            .iter()
+            .filter_map(|dir| TmpBaseline::take(dir))
+            .collect();
         let result = self.process(&lease, &inputs_dir, &heartbeat.cancellation);
         drop(heartbeat);
         if let Err(
@@ -281,12 +290,8 @@ impl Daemon {
         } else {
             let _ = std::fs::remove_dir_all(&inputs_dir);
             scrub_retained_workspace(&self.config.worker.workspaces_root.join(&attempt_id));
-            if let Some(system_tmp) = &self.config.worker.system_tmp {
-                // Creation times can be coarser than the clock; err towards this attempt's files.
-                let since = started
-                    .checked_sub(Duration::from_secs(1))
-                    .unwrap_or(started);
-                sweep_system_tmp(system_tmp, since);
+            for baseline in &mut tmp_baselines {
+                baseline.sweep();
             }
         }
         match result {
@@ -621,6 +626,7 @@ impl Daemon {
 /// A workspace left behind after processing helps debugging, but must not keep credential copies
 /// in `home` or arbitrary tool scratch, possibly large, in `tmp`. Checkouts and logs stay.
 /// Best effort: a failure, such as a directory a tool made unwritable, is logged for the operator.
+/// Its modification time is then set to now, which starts `retained_workspace_max_age`.
 fn scrub_retained_workspace(workspace: &std::path::Path) {
     for dir in ["home", "tmp"] {
         let path = workspace.join(dir);
@@ -631,61 +637,267 @@ fn scrub_retained_workspace(workspace: &std::path::Path) {
             _ => {}
         }
     }
+    let stamp = open_dir_nofollow(workspace).and_then(|dir| dir.set_modified(SystemTime::now()));
+    match stamp {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(path = %workspace.display(), "could not mark retained workspace: {error}");
+        }
+        _ => {}
+    }
+}
+
+/// Opens a directory without following a symlink at `path` or blocking on a FIFO there.
+fn open_dir_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
 }
 
 /// Tools that hard-code `/tmp` instead of honoring `TMPDIR` leave files there, and on hosts where
-/// `/tmp` is a tmpfs they hold memory until removed. Removes the top-level entries that this
-/// process's user created since `since`, by their birth time, without following symlinks. Entries
-/// without a birth time are left alone: a modification time would also match older directories
-/// that the attempt merely wrote into. It cannot tell this daemon's files from those of another
-/// process of the same user, so it is only enabled for a `/tmp` of the worker's own.
-/// Best effort: failures are logged for the operator.
-fn sweep_system_tmp(system_tmp: &std::path::Path, since: SystemTime) {
-    use std::os::unix::fs::MetadataExt;
+/// `/tmp` is a tmpfs they hold memory until removed. The top-level entries of such a directory,
+/// recorded before an attempt, so that what the attempt adds can be removed after it.
+///
+/// Entries are told apart by device and inode, not by name or birth time: an entry renamed within
+/// the directory is still the old one (moved into a new directory, it goes with it), and birth times
+/// are not available everywhere (Rust's standard library reads them only on glibc). A reused inode
+/// can only keep a new entry, never remove an old one. It cannot tell this daemon's files from those
+/// of another process of the same user, so it is only enabled for directories of the worker's own.
+struct TmpBaseline {
+    dir: PathBuf,
+    /// The directory as opened before the attempt, so that the sweep acts on the same one.
+    handle: nix::dir::Dir,
+    entries: std::collections::HashSet<(u64, u64)>,
+}
 
-    let uid = nix::unistd::geteuid().as_raw();
-    let entries = match std::fs::read_dir(system_tmp) {
-        Ok(entries) => entries,
-        Err(error) => {
-            tracing::warn!(path = %system_tmp.display(), "could not sweep temporary files: {error}");
-            return;
-        }
-    };
-    let mut removed = 0usize;
-    for entry in entries {
-        let path = match entry {
-            Ok(entry) => entry.path(),
-            Err(error) => {
-                tracing::warn!(path = %system_tmp.display(), "could not list temporary files: {error}");
-                continue;
+impl TmpBaseline {
+    /// `None`, logged, if the directory cannot be listed: then nothing is known to be the attempt's.
+    fn take(dir: &std::path::Path) -> Option<Self> {
+        let record = || -> std::io::Result<_> {
+            let mut handle = fsat::open_dir(dir)?;
+            let mut entries = std::collections::HashSet::new();
+            for name in fsat::names(&mut handle)? {
+                match fsat::stat_at(&handle, &name) {
+                    Ok(stat) => {
+                        entries.insert((stat.st_dev, stat.st_ino));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
             }
+            Ok((handle, entries))
         };
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+        match record() {
+            Ok((handle, entries)) => Some(Self {
+                dir: dir.to_owned(),
+                handle,
+                entries,
+            }),
             Err(error) => {
-                tracing::warn!(path = %path.display(), "could not inspect temporary files: {error}");
-                continue;
-            }
-        };
-        if metadata.uid() != uid || !metadata.created().is_ok_and(|created| created >= since) {
-            continue;
-        }
-        let outcome = if metadata.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        match outcome {
-            Ok(()) => removed += 1,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(path = %path.display(), "could not remove temporary files: {error}");
+                tracing::warn!(path = %dir.display(), "could not record temporary files; they will not be swept: {error}");
+                None
             }
         }
     }
-    if removed > 0 {
-        tracing::info!(path = %system_tmp.display(), removed, "removed temporary files the attempt left behind");
+
+    /// Removes the top-level entries that this process's user owns and that were not there before.
+    /// Best effort: failures are logged for the operator.
+    fn sweep(&mut self) {
+        let uid = nix::unistd::geteuid().as_raw();
+        let handle = &mut self.handle;
+        let names = match fsat::names(handle) {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::warn!(path = %self.dir.display(), "could not sweep temporary files: {error}");
+                return;
+            }
+        };
+        let mut removed = 0usize;
+        for name in names {
+            let path = self.dir.join(&name);
+            let stat = match fsat::stat_at(handle, &name) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), "could not inspect temporary files: {error}");
+                    continue;
+                }
+            };
+            if stat.st_uid != uid || self.entries.contains(&(stat.st_dev, stat.st_ino)) {
+                continue;
+            }
+            match fsat::remove(handle, &name, &stat) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), "could not remove temporary files: {error}");
+                }
+            }
+        }
+        if removed > 0 {
+            tracing::info!(path = %self.dir.display(), removed, "removed temporary files the attempt left behind");
+        }
+    }
+}
+
+/// Removes attempt workspaces and inputs that a previous attempt left behind (it was revoked, or
+/// failed before the controller accepted its record) once they are `max_age` old, judged by their
+/// modification time, which the attempt's cleanup set when it scrubbed them. Runs between attempts
+/// only, so none of them belongs to a running attempt. The configured root may be a symlink;
+/// nothing below it is followed. Best effort: failures are logged for the operator, for example on
+/// files that a task's container wrote as root.
+fn prune_retained_workspaces(workspaces_root: &std::path::Path, max_age: Duration) {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs());
+    let root = match fsat::open_dir(workspaces_root) {
+        Ok(root) => root,
+        Err(error) => {
+            tracing::warn!(path = %workspaces_root.display(), "could not list retained workspaces: {error}");
+            return;
+        }
+    };
+    let inputs = fsat::open_child_dir(&root, std::ffi::OsStr::new("inputs")).and_then(|inputs| {
+        if fsat::same_device(&inputs, &root)? {
+            Ok(inputs)
+        } else {
+            Err(std::io::Error::other("a mount point"))
+        }
+    });
+    let inputs = match inputs {
+        Ok(inputs) => Some(inputs),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(path = %workspaces_root.join("inputs").display(), "retained inputs are not removed: {error}");
+            None
+        }
+    };
+    let dirs = [
+        (workspaces_root.to_owned(), Some(root)),
+        (workspaces_root.join("inputs"), inputs),
+    ];
+    for (dir, handle) in dirs {
+        let Some(mut handle) = handle else { continue };
+        let names = match fsat::names(&mut handle) {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::warn!(path = %dir.display(), "could not list retained workspaces: {error}");
+                continue;
+            }
+        };
+        for name in names {
+            if !name.to_string_lossy().starts_with("att_") {
+                continue;
+            }
+            let path = dir.join(&name);
+            let Ok(stat) = fsat::stat_at(&handle, &name) else {
+                continue;
+            };
+            let modified = u64::try_from(stat.st_mtime).unwrap_or(0);
+            if now.saturating_sub(modified) < max_age.as_secs() {
+                continue;
+            }
+            match fsat::remove(&handle, &name, &stat) {
+                Ok(()) => tracing::info!(path = %path.display(), "removed retained workspace"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), "could not remove retained workspace: {error}");
+                }
+            }
+        }
+    }
+}
+
+/// Removal relative to open directories, so that nothing a leftover process swaps in while it runs,
+/// such as a symlink in place of a checked directory, redirects it, and depth is not limited by
+/// path length.
+mod fsat {
+    use std::ffi::{OsStr, OsString};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+
+    use nix::dir::Dir;
+    use nix::fcntl::{AtFlags, OFlag};
+    use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+
+    const DIR: OFlag = OFlag::O_RDONLY
+        .union(OFlag::O_DIRECTORY)
+        .union(OFlag::O_CLOEXEC)
+        .union(OFlag::O_NONBLOCK);
+
+    /// Opens a configured directory, following a symlink there.
+    pub(super) fn open_dir(path: &std::path::Path) -> io::Result<Dir> {
+        Ok(Dir::open(path, DIR, Mode::empty())?)
+    }
+
+    /// Opens a directory in `parent`, refusing a symlink there.
+    pub(super) fn open_child_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+        Ok(Dir::openat(
+            parent,
+            name,
+            DIR | OFlag::O_NOFOLLOW,
+            Mode::empty(),
+        )?)
+    }
+
+    pub(super) fn names(dir: &mut Dir) -> io::Result<Vec<OsString>> {
+        let mut names = vec![];
+        for entry in dir.iter() {
+            let name = entry?.file_name().to_bytes().to_owned();
+            if name != b"." && name != b".." {
+                names.push(OsStr::from_bytes(&name).to_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    /// Like `lstat` of the entry.
+    pub(super) fn stat_at(dir: &Dir, name: &OsStr) -> io::Result<FileStat> {
+        Ok(fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?)
+    }
+
+    pub(super) fn same_device(a: &Dir, b: &Dir) -> io::Result<bool> {
+        Ok(fstat(a)?.st_dev == fstat(b)?.st_dev)
+    }
+
+    fn is_dir(stat: &FileStat) -> bool {
+        SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR
+    }
+
+    /// Removes a file, a symlink (not its target) or a directory tree from `parent`, as `stat`
+    /// described it. Directories on another filesystem than `parent`'s are mount points: they and
+    /// the directories containing them stay, and an error says so. A bind mount of the same
+    /// filesystem cannot be told apart this way, but only root can make one visible to the worker.
+    pub(super) fn remove(parent: &Dir, name: &OsStr, stat: &FileStat) -> io::Result<()> {
+        if !is_dir(stat) {
+            return Ok(unlinkat(parent, name, UnlinkatFlags::NoRemoveDir)?);
+        }
+        if stat.st_dev != fstat(parent)?.st_dev {
+            return Err(io::Error::other("contains a mount point; left in place"));
+        }
+        let mut dir = open_child_dir(parent, name)?;
+        let opened = fstat(&dir)?;
+        if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+            return Err(io::Error::other(
+                "replaced while being removed; left in place",
+            ));
+        }
+        let mut kept = None;
+        for child in names(&mut dir)? {
+            let outcome =
+                stat_at(&dir, &child).and_then(|child_stat| remove(&dir, &child, &child_stat));
+            match outcome {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => kept = Some(error),
+                _ => {}
+            }
+        }
+        drop(dir);
+        match kept {
+            Some(error) => Err(error),
+            None => Ok(unlinkat(parent, name, UnlinkatFlags::RemoveDir)?),
+        }
     }
 }
 
@@ -806,7 +1018,11 @@ mod tests {
     use super::*;
 
     fn daemon(root: &std::path::Path) -> Daemon {
-        Daemon::new(DaemonConfig {
+        Daemon::new(daemon_config(root)).unwrap()
+    }
+
+    fn daemon_config(root: &std::path::Path) -> DaemonConfig {
+        DaemonConfig {
             orchestrator_url: "http://127.0.0.1:1".into(),
             allow_insecure_orchestrator_url: false,
             token: "test".into(),
@@ -816,7 +1032,8 @@ mod tests {
                 workspaces_root: root.to_owned(),
                 credentials_root: None,
                 max_log_bytes: 1024,
-                system_tmp: None,
+                system_tmp_dirs: vec![],
+                retained_workspace_max_age: None,
             },
             poll_interval: Duration::from_millis(1),
             tags: vec![],
@@ -824,8 +1041,7 @@ mod tests {
             pi_binary: None,
             claude_binary: None,
             fake_script: Some("/bin/true".into()),
-        })
-        .unwrap()
+        }
     }
 
     #[test]
@@ -845,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn system_tmp_sweep_removes_only_what_was_created_since_the_attempt_started() {
+    fn system_tmp_sweep_removes_only_what_the_attempt_added() {
         let dir = tempfile::tempdir().unwrap();
         let system_tmp = dir.path().join("tmp");
         let outside = dir.path().join("outside");
@@ -854,31 +1070,165 @@ mod tests {
         std::fs::write(outside.join("keep"), "x").unwrap();
         std::fs::write(system_tmp.join("earlier"), "x").unwrap();
         std::fs::create_dir(system_tmp.join("earlier-dir")).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        let since = super::SystemTime::now();
-        std::thread::sleep(Duration::from_millis(50));
+        let mut baseline = super::TmpBaseline::take(&system_tmp).unwrap();
         std::fs::create_dir_all(system_tmp.join("build/target/debug")).unwrap();
         std::fs::write(system_tmp.join("build/target/debug/big"), "x").unwrap();
         std::fs::write(system_tmp.join("check.log"), "x").unwrap();
         std::os::unix::fs::symlink(&outside, system_tmp.join("link")).unwrap();
-        // An older directory the attempt only wrote into is not the attempt's.
+        std::os::unix::fs::symlink(&outside, system_tmp.join("build/link")).unwrap();
+        // An older directory the attempt only wrote into is not the attempt's,
         std::fs::write(system_tmp.join("earlier-dir/new"), "x").unwrap();
-        if std::fs::metadata(&system_tmp).unwrap().created().is_err() {
-            // Without birth times the sweep removes nothing, which the rest assumes.
-            return;
-        }
+        // and neither is an older file it renamed.
+        std::fs::rename(system_tmp.join("earlier"), system_tmp.join("renamed")).unwrap();
 
-        super::sweep_system_tmp(&system_tmp, since);
+        baseline.sweep();
 
-        assert!(system_tmp.join("earlier").exists());
+        assert!(system_tmp.join("renamed").exists());
         assert!(system_tmp.join("earlier-dir/new").exists());
         assert!(!system_tmp.join("build").exists());
         assert!(!system_tmp.join("check.log").exists());
         assert!(std::fs::symlink_metadata(system_tmp.join("link")).is_err());
-        // The symlink was removed, not followed.
+        // Symlinks were removed, not followed.
         assert!(outside.join("keep").exists());
-        // A missing directory is logged, not an error.
-        super::sweep_system_tmp(&dir.path().join("missing"), since);
+        // A directory that cannot be listed is logged, not an error.
+        assert!(super::TmpBaseline::take(&dir.path().join("missing")).is_none());
+        std::fs::remove_dir_all(&system_tmp).unwrap();
+        baseline.sweep();
+    }
+
+    #[test]
+    fn system_tmp_sweep_removes_trees_deeper_than_a_path_can_name() {
+        use nix::fcntl::OFlag;
+        use nix::sys::stat::{Mode, mkdirat};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut baseline = super::TmpBaseline::take(dir.path()).unwrap();
+        let mut current = nix::dir::Dir::open(
+            dir.path(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+        let name = "d".repeat(200);
+        for _ in 0..40 {
+            mkdirat(&current, name.as_str(), Mode::S_IRWXU).unwrap();
+            current = nix::dir::Dir::openat(
+                &current,
+                name.as_str(),
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+                Mode::empty(),
+            )
+            .unwrap();
+        }
+        drop(current);
+
+        baseline.sweep();
+
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn system_tmp_sweep_stays_in_the_directory_it_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second, link) = (
+            dir.path().join("first"),
+            dir.path().join("second"),
+            dir.path().join("tmp"),
+        );
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(second.join("keep"), "x").unwrap();
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let mut baseline = super::TmpBaseline::take(&link).unwrap();
+        std::fs::write(first.join("new"), "x").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+
+        baseline.sweep();
+
+        assert!(!first.join("new").exists());
+        assert!(second.join("keep").exists());
+    }
+
+    #[test]
+    fn old_retained_workspaces_are_pruned() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("att_old");
+        let fresh = root.path().join("att_fresh");
+        let old_inputs = root.path().join("inputs/att_old");
+        for dir in [&old, &fresh, &old_inputs] {
+            std::fs::create_dir_all(dir.join("repos")).unwrap();
+        }
+        std::fs::write(root.path().join("worker-quarantine.json.example"), "x").unwrap();
+        let long_ago = SystemTime::now() - Duration::from_secs(3 * 3600);
+        for dir in [&old, &old_inputs] {
+            std::fs::File::open(dir)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+
+        super::prune_retained_workspaces(root.path(), Duration::from_secs(3600));
+
+        assert!(!old.exists());
+        assert!(!old_inputs.exists());
+        assert!(fresh.exists());
+        assert!(root.path().join("inputs").exists());
+        assert!(root.path().join("worker-quarantine.json.example").exists());
+
+        // A symlink in place of `inputs` is not followed.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere.path().join("att_outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::File::open(&outside)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        std::fs::remove_dir_all(root.path().join("inputs")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("inputs")).unwrap();
+        super::prune_retained_workspaces(root.path(), Duration::from_secs(3600));
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn scrubbing_restarts_the_retention_of_a_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("att_failed");
+        std::fs::create_dir_all(workspace.join("repos")).unwrap();
+        let long_ago = SystemTime::now() - Duration::from_secs(3 * 3600);
+        std::fs::File::open(&workspace)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+
+        super::scrub_retained_workspace(&workspace);
+        super::prune_retained_workspaces(root.path(), Duration::from_secs(3600));
+
+        assert!(workspace.exists());
+
+        // A FIFO in place of the workspace neither blocks nor is followed.
+        let fifo = root.path().join("att_fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        super::scrub_retained_workspace(&fifo);
+    }
+
+    #[test]
+    fn a_symlinked_workspaces_root_is_followed_but_nothing_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let old = real.join("att_old");
+        std::fs::create_dir_all(&old).unwrap();
+        let long_ago = SystemTime::now() - Duration::from_secs(3 * 3600);
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        let root = dir.path().join("root");
+        std::os::unix::fs::symlink(&real, &root).unwrap();
+
+        super::prune_retained_workspaces(&root, Duration::from_secs(3600));
+
+        assert!(!old.exists());
     }
 
     #[test]

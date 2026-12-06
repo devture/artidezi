@@ -312,7 +312,8 @@ impl World {
             workspaces_root: self.root.join("workspaces"),
             credentials_root: None,
             max_log_bytes: 65536,
-            system_tmp: None,
+            system_tmp_dirs: vec![],
+            retained_workspace_max_age: None,
         };
         let harness = FakeHarness {
             script: script.to_path_buf(),

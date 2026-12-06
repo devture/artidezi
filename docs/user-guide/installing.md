@@ -112,7 +112,7 @@ It doesn't need the orchestrator's configuration or any forge credential.
    useradd --system --create-home --home-dir /var/lib/artidezi-worker artidezi-worker
    install -d -o artidezi-worker -m 0700 /etc/artidezi-worker
    install -o artidezi-worker -m 0600 worker-1-token /etc/artidezi-worker/token
-   install -d -o artidezi-worker -m 0700 /var/lib/artidezi-worker/tmp
+   install -d -o artidezi-worker -m 0700 /var/lib/artidezi-worker/tmp /var/lib/artidezi-worker/var-tmp
    ```
 
 3. Write `/etc/artidezi-worker/worker.yaml`:
@@ -125,6 +125,8 @@ It doesn't need the orchestrator's configuration or any forge credential.
    workspaces_root: /var/lib/artidezi-worker/workspaces
    credentials_root: /var/lib/artidezi-worker/credentials
    sweep_system_tmp: true
+   sweep_system_var_tmp: true
+   retained_workspace_hours: 24
    codex_binary: codex
    ```
 
@@ -141,6 +143,8 @@ It doesn't need the orchestrator's configuration or any forge credential.
    | `poll_seconds` | How often to ask for work. Default 15 |
    | `max_log_bytes` | Limit for each captured log; a longer one loses its middle. Default 16 MiB |
    | `sweep_system_tmp` | After each attempt, remove what the worker's user created in `/tmp` during it, for tools that ignore `TMPDIR`. Default `false`. Enable it only for a `/tmp` of the worker's own, as in the unit below |
+   | `sweep_system_var_tmp` | The same for `/var/tmp`. Default `false`. Enable it only for a `/var/tmp` of the worker's own |
+   | `retained_workspace_hours` | Between attempts, remove the workspaces of attempts that did not finish cleanly once they are this many hours old. Unset by default: they stay until removed, for example before the service starts |
    | `codex_binary`, `pi_binary`, `claude_binary` | The harnesses this worker offers, by name or path. Set at least 1 |
 
 4. Provide the model credentials, in `<credentials_root>/<credential_ref>/`, owned by the worker's user:
@@ -172,9 +176,10 @@ It doesn't need the orchestrator's configuration or any forge credential.
    User=artidezi-worker
    ExecStart=/usr/local/bin/artidezi worker --config /etc/artidezi-worker/worker.yaml
    Restart=on-failure
-   # A /tmp of its own on disk, so builds that write to /tmp don't fill a tmpfs /tmp's memory
-   # and only this worker's files are there for `sweep_system_tmp`.
+   # A /tmp and a /var/tmp of its own on disk, so builds that write there don't fill a tmpfs /tmp's
+   # memory or the root disk, and only this worker's files are there for the sweeps.
    BindPaths=/var/lib/artidezi-worker/tmp:/tmp
+   BindPaths=/var/lib/artidezi-worker/var-tmp:/var/tmp
 
    [Install]
    WantedBy=multi-user.target

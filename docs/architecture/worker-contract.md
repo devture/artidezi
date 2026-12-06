@@ -76,12 +76,17 @@ under it, `TMPDIR` set to `tmp/`, `ARTIDEZI_WORKSPACE`, `ARTIDEZI_TASK_DOCUMENT`
 tools that honor `TMPDIR` therefore land on the workspaces disk rather than in the host's `/tmp`,
 which may be a small `tmpfs`, and disappear with the workspace. `TMP` and `TEMP` are not set; tools
 that ignore `TMPDIR`, such as the JVM's default `java.io.tmpdir`, and commands that name `/tmp`
-explicitly (`mktemp -d /tmp/build-XXXXXX`) still use `/tmp`. Give the worker a `/tmp` of its own on
-disk (for example with systemd `BindPaths=`) and enable `sweep_system_tmp`: after each attempt,
-unless the worker is quarantined, the daemon then removes the top-level `/tmp` entries its user
-created since the attempt started, by birth time and without following symlinks. It cannot tell them
-from files of another process of the same user, so it is off by default. Processes that outlive the
-attempt keep removed files they still hold open until they exit.
+explicitly (`mktemp -d /tmp/build-XXXXXX`, or `/var/tmp`) still use them. Give the worker a `/tmp`
+and a `/var/tmp` of its own on disk (for example with systemd `BindPaths=`) and enable
+`sweep_system_tmp` and `sweep_system_var_tmp`: the daemon then records the top-level entries of each
+directory before an attempt and, after it, unless the worker is quarantined, removes the entries its
+user owns that were not there before, without following symlinks or descending into other
+filesystems. Entries are compared by device and inode, so an older entry that the attempt wrote into
+or renamed within the directory stays (one moved into a new directory goes with it); birth times are
+not used, because the static release binary cannot read them. If a directory cannot be listed before the
+attempt, it is not swept. The daemon cannot tell these entries from files of another process of the
+same user, so both settings are off by default. Processes that outlive the attempt keep removed files
+they still hold open until they exit.
 The worker credential root is separate; the selected harness can copy required model login material
 into the attempt home. Codex may rotate a ChatGPT refresh token while it runs. After the process
 exits, the worker validates a changed `auth.json`, requires the same authentication mode and account,
@@ -89,8 +94,11 @@ checks that the durable source did not change concurrently, and replaces it atom
 runs after cancellation or timeout. Persistence failures are recorded in the worker journal and
 harness stderr without invalidating an otherwise complete model result. Successful acknowledged work
 removes that attempt-local workspace. Any other workspace is retained for debugging without its
-`home/` (credential copies) and `tmp/` (scratch), unless the worker is quarantined. This removal is
-best effort; failures are logged in the worker journal.
+`home/` (credential copies) and `tmp/` (scratch), unless the worker is quarantined. With
+`retained_workspace_hours`, the daemon removes retained workspaces and inputs between attempts once
+they are that old, counted from that scrub; otherwise they stay until something else removes them,
+such as a sweep the deployment runs before the worker starts.
+This removal is best effort; failures are logged in the worker journal.
 
 The daemon checks the lease before execution, while working (every one-third lease duration,
 capped at 30 seconds), and before uploading. Heartbeat requests have a 10-second timeout separate
