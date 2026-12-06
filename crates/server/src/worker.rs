@@ -45,6 +45,7 @@ pub async fn status(
             &request.worker_pool,
             &request.worker_id,
             Some(request.quarantined),
+            Some(request.waiting_for_disk),
             Timestamp::now(),
         )?;
         Ok(())

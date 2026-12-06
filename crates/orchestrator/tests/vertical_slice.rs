@@ -314,6 +314,7 @@ impl World {
             max_log_bytes: 65536,
             system_tmp_dirs: vec![],
             retained_workspace_max_age: None,
+            min_free_disk_bytes: None,
         };
         let harness = FakeHarness {
             script: script.to_path_buf(),

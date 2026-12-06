@@ -48,6 +48,9 @@ pub struct WorkerConfig {
     /// Workspaces left behind by attempts that did not finish cleanly are removed once they are
     /// this old, between attempts. `None` keeps them until the next supervisor start.
     pub retained_workspace_max_age: Option<Duration>,
+    /// Between attempts, the worker takes no work while a filesystem it writes to (the
+    /// workspaces and `system_tmp_dirs`) has less free space than this. `None` disables the check.
+    pub min_free_disk_bytes: Option<u64>,
 }
 
 pub struct PreviousInputs {

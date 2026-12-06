@@ -222,6 +222,10 @@ struct WorkerFile {
     /// attempts. Unset keeps them.
     #[serde(default)]
     retained_workspace_hours: Option<u64>,
+    /// Takes no work while the workspaces or a swept temporary directory have less free space
+    /// than this many GiB. Unset disables the check.
+    #[serde(default)]
+    min_free_disk_gib: Option<u64>,
     #[serde(default)]
     codex_binary: Option<PathBuf>,
     #[serde(default)]
@@ -617,6 +621,9 @@ fn worker(config_path: PathBuf, once: bool) -> anyhow::Result<()> {
             retained_workspace_max_age: file
                 .retained_workspace_hours
                 .map(|hours| Duration::from_secs(hours.saturating_mul(3600))),
+            min_free_disk_bytes: file
+                .min_free_disk_gib
+                .map(|gib| gib.saturating_mul(1024 * 1024 * 1024)),
         },
         poll_interval: Duration::from_secs(file.poll_seconds),
         tags: file.tags,

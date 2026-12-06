@@ -134,7 +134,7 @@ Decisions and system items have severity `action`; stuck items are `info`, since
 owns them.
 
 A pool item opens when a due attempt in the pool has no available worker that can take it: seen
-within five minutes, not quarantined, drained or cooling down, and last offering harnesses, versions
+within five minutes, not quarantined, drained, cooling down or waiting for disk space, and last offering harnesses, versions
 and tags that meet the attempt's job under the leasing rules. Work that only drained workers could
 take is a deliberate stop with no item. Durable forge and discovery
 failure outcomes are not recorded yet, so persisting failures are not yet System items.

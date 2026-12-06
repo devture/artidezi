@@ -127,6 +127,7 @@ It doesn't need the orchestrator's configuration or any forge credential.
    sweep_system_tmp: true
    sweep_system_var_tmp: true
    retained_workspace_hours: 24
+   min_free_disk_gib: 5
    codex_binary: codex
    ```
 
@@ -145,6 +146,7 @@ It doesn't need the orchestrator's configuration or any forge credential.
    | `sweep_system_tmp` | After each attempt, remove what the worker's user created in `/tmp` during it, for tools that ignore `TMPDIR`. Default `false`. Enable it only for a `/tmp` of the worker's own, as in the unit below |
    | `sweep_system_var_tmp` | The same for `/var/tmp`. Default `false`. Enable it only for a `/var/tmp` of the worker's own |
    | `retained_workspace_hours` | Between attempts, remove the workspaces of attempts that did not finish cleanly once they are this many hours old. Unset by default: they stay until removed, for example before the service starts |
+   | `min_free_disk_gib` | Take no work while the workspaces, or a swept `/tmp` or `/var/tmp`, have less free space than this many GiB, so that an attempt does not start only to run out of space. The Workers page then shows it as waiting for disk space. A swept directory on a `tmpfs` is not checked: that is memory, sized on its own. About one large build is a good value. Unset by default |
    | `codex_binary`, `pi_binary`, `claude_binary` | The harnesses this worker offers, by name or path. Set at least 1 |
 
 4. Provide the model credentials, in `<credentials_root>/<credential_ref>/`, owned by the worker's user:

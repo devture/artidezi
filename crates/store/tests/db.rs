@@ -130,7 +130,7 @@ fn worker_drain_cooldown_and_bounded_recovery_survive_restart() {
     assert!(!db.recover_lost_attempt(&first.id, Some(&retry), 1).unwrap());
     db.drain_worker("personal", "failed-worker", false, "operator")
         .unwrap();
-    db.observe_worker("personal", "failed-worker", Some(false), expired)
+    db.observe_worker("personal", "failed-worker", Some(false), None, expired)
         .unwrap();
     assert!(
         db.lease_next_attempt(
@@ -204,8 +204,10 @@ fn forgetting_a_worker_leaves_its_lease_to_expire_and_recover() {
     let first = attempt(&t.id, 1);
     db.insert_attempt(&first).unwrap();
     let now = Timestamp::now();
-    db.observe_worker("personal", "removed", None, now).unwrap();
-    db.observe_worker("personal", "kept", None, now).unwrap();
+    db.observe_worker("personal", "removed", None, None, now)
+        .unwrap();
+    db.observe_worker("personal", "kept", None, None, now)
+        .unwrap();
     db.lease_next_attempt("personal", "removed", SignedDuration::from_secs(120), now)
         .unwrap()
         .unwrap();

@@ -97,8 +97,16 @@ removes that attempt-local workspace. Any other workspace is retained for debugg
 `home/` (credential copies) and `tmp/` (scratch), unless the worker is quarantined. With
 `retained_workspace_hours`, the daemon removes retained workspaces and inputs between attempts once
 they are that old, counted from that scrub; otherwise they stay until something else removes them,
-such as a sweep the deployment runs before the worker starts.
-This removal is best effort; failures are logged in the worker journal.
+such as a sweep the deployment runs before the worker starts. This removal is best effort; failures
+are logged in the worker journal.
+
+With `min_free_disk_gib`, the daemon asks for no work while the workspaces or a swept temporary
+directory have less space available to its user than that, after removing expired workspaces, or
+cannot be measured. A swept directory on a `tmpfs` is memory, sized on its own, and is not checked.
+The daemon logs when this starts and ends, and its status reports say it is waiting for disk space:
+the Workers page shows that, and the worker does not count as available for the pool's attention
+item. It cannot know how much an attempt will use, so this catches accumulated leftovers rather than
+one oversized build.
 
 The daemon checks the lease before execution, while working (every one-third lease duration,
 capped at 30 seconds), and before uploading. Heartbeat requests have a 10-second timeout separate
@@ -130,7 +138,8 @@ deadline, even before maintenance marks the attempt lost. A separate local recov
 leases and can queue bounded fresh execution for an explicitly opted-in pool; see
 [recovery constraints](lifecycle.md#recovery-constraints). Partial output is never published.
 
-The `/worker/v1/status` endpoint reports supervisor presence and local quarantine without
+The `/worker/v1/status` endpoint reports supervisor presence, local quarantine and waiting for disk
+space (`waiting_for_disk`, sent only when true, so older controllers accept other reports) without
 granting publication rights. Lease polls and successful heartbeats also update last contact. Registry observations are supervisor claims, not independent
 progress/health attestation. Scheduling drain and cooldown are owned by the controller and cannot
 be cleared by worker presence reports. Multiple workers must use unique IDs and independent

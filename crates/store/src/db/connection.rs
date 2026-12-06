@@ -61,6 +61,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0030_improvement_fix_confirmations.sql"),
     include_str!("../migrations/0031_improvement_fix_confirmation_attempts.sql"),
     include_str!("../migrations/0032_improvement_issue_snapshot_closed.sql"),
+    include_str!("../migrations/0033_worker_disk_wait.sql"),
 ];
 
 /// Brings the schema up to date in one transaction. `user_version` counts the applied migrations.
@@ -990,7 +991,7 @@ impl ConnectionDb {
         now: Timestamp,
         accepts: impl Fn(&Attempt) -> bool,
     ) -> Result<Option<(Attempt, Lease)>> {
-        self.observe_worker(worker_pool, worker_id, None, now)?;
+        self.observe_worker(worker_pool, worker_id, None, None, now)?;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1105,7 +1106,7 @@ impl ConnectionDb {
             });
         }
         lease.expires_at = (now + ttl).min(deadline);
-        self.observe_worker(&lease.worker_pool, worker_id, None, now)?;
+        self.observe_worker(&lease.worker_pool, worker_id, None, None, now)?;
         self.conn.execute(
             "UPDATE leases SET expires_at = ?2 WHERE attempt_id = ?1",
             params![attempt_id, ts(lease.expires_at)],

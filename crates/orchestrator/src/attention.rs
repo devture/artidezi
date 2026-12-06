@@ -183,6 +183,7 @@ pub fn classify_fix_task(
 /// Whether a worker can take work from its pool now.
 pub fn worker_available(worker: &Worker, now: Timestamp) -> bool {
     !worker.quarantined
+        && !worker.waiting_for_disk
         && !worker.drained
         && worker.cooldown_until.is_none_or(|until| until <= now)
         && (now - worker.last_seen).as_secs() <= WORKER_SILENCE_SECONDS
@@ -211,6 +212,11 @@ pub fn classify_pool(
         let mut capable = Vec::new();
         for worker in &configured {
             match worker {
+                // Waiting for disk space since it first connected, so it never offered anything:
+                // what it could run is unknown.
+                Some(worker) if worker.waiting_for_disk && worker.harnesses.is_empty() => {
+                    capable.push(worker.drained)
+                }
                 Some(worker) if !can_run(attempt, worker) => {}
                 Some(worker) if worker_available(worker, now) => return false,
                 Some(worker) => capable.push(worker.drained),
@@ -759,6 +765,7 @@ mod tests {
             worker_id: id.into(),
             last_seen: at(seen),
             quarantined: false,
+            waiting_for_disk: false,
             drained: false,
             harnesses: vec![],
             tags: vec![],
@@ -809,6 +816,38 @@ mod tests {
         let mut cooling = worker("one", 990);
         cooling.cooldown_until = Some(at(2_000));
         assert!(pool(&["one"], &[&cooling], &[&attempt]).is_some());
+        // A worker waiting for disk space takes nothing either,
+        let mut full = worker("one", 990);
+        full.waiting_for_disk = true;
+        assert!(pool(&["one"], &[&full], &[&attempt]).is_some());
+        // and one that has waited since it started has offered nothing, so what it could run is
+        // unknown: next to a drained worker, that is not a deliberate stop.
+        let offered = |_: &Attempt, worker: &Worker| !worker.harnesses.is_empty();
+        let mut drained_offering = drained.clone();
+        drained_offering.harnesses = vec![artidezi_contract::wire::AdvertisedHarness {
+            name: "codex".into(),
+            version: "1".into(),
+        }];
+        assert!(
+            classify_pool(
+                &["one", "three"],
+                &[&full, &drained_offering],
+                &[&attempt],
+                &mut { offered },
+                now
+            )
+            .is_some()
+        );
+        assert!(
+            classify_pool(
+                &["three"],
+                &[&drained_offering],
+                &[&attempt],
+                &mut { offered },
+                now
+            )
+            .is_none()
+        );
         // Everything drained on purpose stays silent; drained plus lost does not.
         assert_eq!(pool(&["three"], &[&drained], &[&attempt]), None);
         assert!(pool(&["three", "two"], &[&drained, &offline], &[&attempt]).is_some());

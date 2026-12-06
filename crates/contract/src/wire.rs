@@ -57,6 +57,10 @@ pub struct WorkerStatusRequest {
     pub worker_pool: String,
     pub worker_id: String,
     pub quarantined: bool,
+    /// Taking no work until it has enough free disk space. Sent only when true, so that a
+    /// controller that predates it accepts the report otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting_for_disk: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

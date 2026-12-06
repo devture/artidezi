@@ -296,6 +296,7 @@ fn daemon_running(w: &World, token: &str, agent: &str) -> Daemon {
             max_log_bytes: 65536,
             system_tmp_dirs: vec![],
             retained_workspace_max_age: None,
+            min_free_disk_bytes: None,
         },
         poll_interval: Duration::from_millis(10),
         tags: vec![],
@@ -3303,6 +3304,48 @@ async fn the_configuration_decides_which_workers_exist() {
     forges.insert("fake".into(), Box::new(w.forge.clone()));
     let reopened = Orchestrator::open(config, &w.root.join("data"), forges).unwrap();
     assert!(reopened.db.list_workers().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_waiting_for_disk_space_shows_until_it_reports_otherwise() {
+    let w = world_with_ui(Some(UiConfig::new(false))).await;
+    let report = |body: serde_json::Value| {
+        admin(
+            &w.base_url,
+            "POST",
+            "/worker/v1/status",
+            Some(body),
+            "worker-secret",
+        )
+        .0
+    };
+    let waiting = serde_json::json!({"worker_pool":"personal","worker_id":"w1","quarantined":false,"waiting_for_disk":true});
+    assert_eq!(report(waiting), 204);
+    let workers = admin(
+        &w.base_url,
+        "GET",
+        "/admin/v1/workers",
+        None,
+        "admin-secret",
+    )
+    .1;
+    assert_eq!(workers[0]["waiting_for_disk"], true);
+    let cookie = login_browser(&w.base_url);
+    let (_, _, page) = browser_request(&w.base_url, "/workers", Some(&cookie), None, None);
+    assert!(page.contains("Waiting for disk space"));
+
+    // The field is left out when false, as a worker sends it.
+    let clear = serde_json::json!({"worker_pool":"personal","worker_id":"w1","quarantined":false});
+    assert_eq!(report(clear), 204);
+    let workers = admin(
+        &w.base_url,
+        "GET",
+        "/admin/v1/workers",
+        None,
+        "admin-secret",
+    )
+    .1;
+    assert_eq!(workers[0]["waiting_for_disk"], false);
 }
 
 #[tokio::test(flavor = "multi_thread")]

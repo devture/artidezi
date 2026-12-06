@@ -53,6 +53,8 @@ pub struct Daemon {
     client: Client,
     harnesses: BTreeMap<Harness, Box<dyn HarnessAdapter>>,
     quarantined: AtomicBool,
+    /// Whether the last check found too little free space, so that it is logged once per episode.
+    low_on_disk: AtomicBool,
     shutdown: Cancellation,
 }
 
@@ -162,6 +164,7 @@ impl Daemon {
             client,
             harnesses,
             quarantined: AtomicBool::new(false),
+            low_on_disk: AtomicBool::new(false),
             shutdown: Cancellation::default(),
         })
     }
@@ -208,6 +211,44 @@ impl Daemon {
             "worker quarantined; heartbeats stopped; recover environment before removing marker and restarting worker");
     }
 
+    /// Whether every filesystem attempts write to has `min_free_disk_bytes` available to the
+    /// worker's user. An attempt that starts short of space fails midway, leaving a failed task
+    /// behind; waiting keeps it queued, and the log and the controller's Workers page say why.
+    /// A filesystem that cannot be measured counts as short. Logged when this changes.
+    fn enough_free_disk(&self) -> bool {
+        let Some(minimum) = self.config.worker.min_free_disk_bytes else {
+            return true;
+        };
+        let worker = &self.config.worker;
+        // Attempts create it anyway; a fresh worker would otherwise not be measured.
+        let _ = std::fs::create_dir_all(&worker.workspaces_root);
+        let short: Vec<String> = std::iter::once((&worker.workspaces_root, false))
+            .chain(worker.system_tmp_dirs.iter().map(|dir| (dir, true)))
+            .filter_map(
+                |(path, skip_tmpfs)| match free_disk_bytes(path, skip_tmpfs) {
+                    Ok(Some(free)) if free < minimum => Some(format!(
+                        "{} has {} MiB free",
+                        path.display(),
+                        free / (1024 * 1024)
+                    )),
+                    Ok(_) => None,
+                    Err(error) => Some(format!("{} cannot be measured ({error})", path.display())),
+                },
+            )
+            .collect();
+        let was_short = self.low_on_disk.swap(!short.is_empty(), Ordering::Relaxed);
+        if !short.is_empty() && !was_short {
+            tracing::warn!(
+                minimum_mib = minimum / (1024 * 1024),
+                "taking no work until there is enough free disk space: {}",
+                short.join(", ")
+            );
+        } else if short.is_empty() && was_short {
+            tracing::info!("enough free disk space again; taking work");
+        }
+        short.is_empty()
+    }
+
     fn advertised(&self) -> Result<Vec<AdvertisedHarness>> {
         let mut list = vec![];
         for (harness, adapter) in &self.harnesses {
@@ -224,6 +265,7 @@ impl Daemon {
             worker_pool: self.config.worker.worker_pool.clone(),
             worker_id: self.config.worker.worker_id.clone(),
             quarantined,
+            waiting_for_disk: self.low_on_disk.load(Ordering::Relaxed),
         }) {
             tracing::warn!(%error, "worker presence report failed");
         }
@@ -232,7 +274,15 @@ impl Daemon {
     /// Leases and processes at most one attempt. Returns whether there was work.
     pub fn run_once(&self) -> Result<bool> {
         self.ensure_healthy()?;
+        if let Some(max_age) = self.config.worker.retained_workspace_max_age {
+            prune_retained_workspaces(&self.config.worker.workspaces_root, max_age);
+        }
+        let enough_disk = self.enough_free_disk();
         self.report_status(false);
+        // Before probing the harnesses, which write temporary files themselves.
+        if !enough_disk {
+            return Ok(false);
+        }
         let advertised = self.advertised().inspect_err(|error| {
             if matches!(
                 error,
@@ -249,9 +299,6 @@ impl Daemon {
             harnesses: advertised,
             tags: self.config.tags.clone(),
         };
-        if let Some(max_age) = self.config.worker.retained_workspace_max_age {
-            prune_retained_workspaces(&self.config.worker.workspaces_root, max_age);
-        }
         let Some(lease) = self.client.lease(&request)? else {
             return Ok(false);
         };
@@ -646,6 +693,21 @@ fn scrub_retained_workspace(workspace: &std::path::Path) {
     }
 }
 
+/// Bytes available to unprivileged users on the filesystem holding `path`. With `skip_tmpfs`,
+/// `None` for a tmpfs: a temporary directory there is memory, sized on its own (such as a
+/// container's `/tmp`), not the disk this guards.
+fn free_disk_bytes(path: &std::path::Path, skip_tmpfs: bool) -> std::io::Result<Option<u64>> {
+    if skip_tmpfs
+        && nix::sys::statfs::statfs(path)?.filesystem_type() == nix::sys::statfs::TMPFS_MAGIC
+    {
+        return Ok(None);
+    }
+    let stat = nix::sys::statvfs::statvfs(path)?;
+    Ok(Some(
+        stat.blocks_available().saturating_mul(stat.fragment_size()),
+    ))
+}
+
 /// Opens a directory without following a symlink at `path` or blocking on a FIFO there.
 fn open_dir_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -1034,6 +1096,7 @@ mod tests {
                 max_log_bytes: 1024,
                 system_tmp_dirs: vec![],
                 retained_workspace_max_age: None,
+                min_free_disk_bytes: None,
             },
             poll_interval: Duration::from_millis(1),
             tags: vec![],
@@ -1148,6 +1211,27 @@ mod tests {
 
         assert!(!first.join("new").exists());
         assert!(second.join("keep").exists());
+    }
+
+    #[test]
+    fn too_little_free_disk_space_takes_no_work() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not there yet, as on a fresh worker: it is created and measured.
+        let root = dir.path().join("workspaces");
+        let root = &root;
+        let mut config = daemon_config(root);
+        config.worker.min_free_disk_bytes = Some(u64::MAX);
+        // The orchestrator is unreachable: asking it for work would be an error.
+        let worker = Daemon::new(config.clone()).unwrap();
+        assert!(!worker.run_once().unwrap());
+        assert!(!worker.run_once().unwrap());
+
+        config.worker.min_free_disk_bytes = Some(1);
+        assert!(Daemon::new(config.clone()).unwrap().run_once().is_err());
+
+        // What cannot be measured counts as short.
+        config.worker.system_tmp_dirs = vec![dir.path().join("missing")];
+        assert!(!Daemon::new(config).unwrap().run_once().unwrap());
     }
 
     #[test]

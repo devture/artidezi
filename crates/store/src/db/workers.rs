@@ -178,13 +178,16 @@ impl ConnectionDb {
         pool: &str,
         id: &str,
         quarantined: Option<bool>,
+        waiting_for_disk: Option<bool>,
         now: Timestamp,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO workers (worker_pool, worker_id, last_seen, quarantined)
-            VALUES (?1, ?2, ?3, COALESCE(?4, 0)) ON CONFLICT(worker_pool, worker_id) DO UPDATE SET
-            last_seen = excluded.last_seen, quarantined = COALESCE(?4, workers.quarantined)",
-            params![pool, id, ts(now), quarantined],
+            "INSERT INTO workers (worker_pool, worker_id, last_seen, quarantined, waiting_for_disk)
+            VALUES (?1, ?2, ?3, COALESCE(?4, 0), COALESCE(?5, 0))
+            ON CONFLICT(worker_pool, worker_id) DO UPDATE SET
+            last_seen = excluded.last_seen, quarantined = COALESCE(?4, workers.quarantined),
+            waiting_for_disk = COALESCE(?5, workers.waiting_for_disk)",
+            params![pool, id, ts(now), quarantined, waiting_for_disk],
         )?;
         Ok(())
     }
@@ -198,7 +201,7 @@ impl ConnectionDb {
         tags: &[String],
         now: Timestamp,
     ) -> Result<()> {
-        self.observe_worker(pool, id, None, now)?;
+        self.observe_worker(pool, id, None, None, now)?;
         self.conn.execute(
             "UPDATE workers SET harnesses = ?3, tags = ?4 WHERE worker_pool = ?1 AND worker_id = ?2",
             params![
@@ -241,6 +244,7 @@ impl ConnectionDb {
                     worker_id: row.get("worker_id")?,
                     last_seen: parse_ts(&row.get::<_, String>("last_seen")?)?,
                     quarantined: row.get("quarantined")?,
+                    waiting_for_disk: row.get("waiting_for_disk")?,
                     drained: row.get("drained")?,
                     harnesses: serde_json::from_str(&row.get::<_, String>("harnesses")?)
                         .unwrap_or_default(),

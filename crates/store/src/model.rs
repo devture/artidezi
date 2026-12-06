@@ -507,6 +507,8 @@ pub struct Worker {
     pub worker_id: String,
     pub last_seen: Timestamp,
     pub quarantined: bool,
+    /// The supervisor reported that it takes no work until it has enough free disk space.
+    pub waiting_for_disk: bool,
     pub drained: bool,
     pub harnesses: Vec<artidezi_contract::wire::AdvertisedHarness>,
     pub tags: Vec<String>,

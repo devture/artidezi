@@ -196,6 +196,7 @@ fn config(f: &Fixture) -> WorkerConfig {
         max_log_bytes: 4096,
         system_tmp_dirs: vec![],
         retained_workspace_max_age: None,
+        min_free_disk_bytes: None,
     }
 }
 

@@ -62,9 +62,11 @@ impl Db {
         pool: &str,
         id: &str,
         quarantined: Option<bool>,
+        waiting_for_disk: Option<bool>,
         now: Timestamp,
     ) -> Result<()> {
-        self.connection().observe_worker(pool, id, quarantined, now)
+        self.connection()
+            .observe_worker(pool, id, quarantined, waiting_for_disk, now)
     }
 
     pub fn record_worker_offer(

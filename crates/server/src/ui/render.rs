@@ -1729,6 +1729,8 @@ pub(super) fn workers(
                 ("Quarantined", "failed")
             } else if offline {
                 ("Offline", "failed")
+            } else if worker.waiting_for_disk && worker.attempt_id.is_none() {
+                ("Waiting for disk space", "failed")
             } else if worker.drained {
                 (
                     if worker.attempt_id.is_some() {
