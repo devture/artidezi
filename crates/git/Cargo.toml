@@ -16,6 +16,7 @@ nix = { version = "0.32", features = ["signal"], default-features = false }
 thiserror.workspace = true
 
 [dev-dependencies]
+nix = { version = "0.32", features = ["fs"], default-features = false }
 tempfile.workspace = true
 
 [lints]

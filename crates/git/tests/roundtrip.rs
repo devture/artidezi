@@ -459,14 +459,21 @@ fn inspection_reports_a_non_canonical_file_mode_instead_of_panicking() {
 #[test]
 fn bundle_operations_stop_at_their_timeout() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path()).unwrap();
-    commit_file(&repo, "a.txt", "a\n", "base");
+    Repository::init(dir.path()).unwrap();
+    // Opening a FIFO without a writer blocks, so Git outlives any timeout instead of racing it.
     let path = dir.path().join("series.bundle");
-    bundle::create(dir.path(), &path, &["HEAD"]).unwrap();
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
 
-    let error = bundle::verify(dir.path(), &path, Some(std::time::Duration::ZERO)).unwrap_err();
+    let started = std::time::Instant::now();
+    let error = bundle::verify(
+        dir.path(),
+        &path,
+        Some(std::time::Duration::from_millis(100)),
+    )
+    .unwrap_err();
 
     assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
 #[test]
