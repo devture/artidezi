@@ -105,22 +105,25 @@ mod tests {
     fn probes_reject_failure_empty_output_and_hangs_without_waiting_for_inherited_pipes() {
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("harness");
-        for (body, expected) in [
-            ("echo codex-cli 1.2.3", Some("1.2.3")),
-            ("exit 3", None),
-            ("exit 0", None),
-            ("sleep 30", None),
-            ("sleep 1 &\necho codex-cli 1.2.4", Some("1.2.4")),
-            ("echo '2.1.325 (Claude Code)'", Some("2.1.325")),
-            ("echo pi unknown", Some("unknown")),
-            ("echo 'Build 2026.11.18 wrapper 0.9.1'", Some("0.9.1")),
+        // Only the hang needs a short timeout. Quick scripts get room for a slow runner, and the
+        // background `sleep` would outlast that room if the probe waited on inherited pipes.
+        let quick = Duration::from_secs(5);
+        for (body, timeout, expected) in [
+            ("echo codex-cli 1.2.3", quick, Some("1.2.3")),
+            ("exit 3", quick, None),
+            ("exit 0", quick, None),
+            ("sleep 30", Duration::from_millis(100), None),
+            ("sleep 10 &\necho codex-cli 1.2.4", quick, Some("1.2.4")),
+            ("echo '2.1.325 (Claude Code)'", quick, Some("2.1.325")),
+            ("echo pi unknown", quick, Some("unknown")),
+            ("echo 'Build 2026.11.18 wrapper 0.9.1'", quick, Some("0.9.1")),
         ] {
             std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
             let started = Instant::now();
-            let result = probe(&script, Duration::from_millis(100));
-            assert!(started.elapsed() < Duration::from_secs(2));
-            assert_eq!(result.ok().as_deref(), expected);
+            let result = probe(&script, timeout);
+            assert!(started.elapsed() < timeout + Duration::from_secs(2), "{body}");
+            assert_eq!(result.ok().as_deref(), expected, "{body}");
         }
     }
 }
