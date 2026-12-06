@@ -414,7 +414,7 @@ fn fix_tasks_fix_one_issue_and_publish_a_pr_that_closes_it() {
 
     let attempt = w.orchestrator.db.latest_attempt(&fix.id).unwrap().unwrap();
     let job = w.orchestrator.load_job(&attempt).unwrap();
-    assert_eq!(job.prompt_template_version, 22);
+    assert_eq!(job.prompt_template_version, 23);
     assert!(job.improvements.is_none());
     let prompt =
         String::from_utf8(w.orchestrator.artifacts.get(&job.task_document).unwrap()).unwrap();
@@ -422,6 +422,7 @@ fn fix_tasks_fix_one_issue_and_publish_a_pr_that_closes_it() {
         "This task fixes one improvement issue that ArtiDezi opened: #{number} in `role`"
     )));
     assert!(prompt.contains("which here means that the issue no longer applies"));
+    assert!(prompt.contains("Do not patch, rewrite or fork a dependency"));
     assert!(!prompt.contains("did not land"));
     assert!(prompt.contains("What:\nThe option has no effect since 2.0."));
     assert!(prompt.contains("- defaults.yml:3: legacy_option"));

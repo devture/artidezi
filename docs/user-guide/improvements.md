@@ -55,7 +55,9 @@ The block applies to every `assess` handler of the project:
 
 Issues are opened in the project's `read_write` repositories, where a fix can land, and in the
 repositories `report_repositories` lists. Debt found in any other repository is shown on the task
-page and in the review only.
+page and in the review only. Debt in a dependency's own code, configuration or defaults, such as a
+container image's settings, belongs to the dependency, even when an update of that dependency is
+being assessed: it is reported in the dependency's repository only when the project configures it.
 
 Validate the file and restart the controller. Workers must run the same release as the controller.
 
@@ -128,7 +130,9 @@ landed, the fixes start anyway, and the agent is told that the change did not la
 debt may then no longer exist.
 
 Each fix runs as a task of kind **Improvement**, on the current target branch, with the issue's
-repository as its only writable repository. Its outcomes:
+repository as its only writable repository. The fix uses the repository's own code and
+configuration and the options its dependencies offer; it never patches or forks a dependency, and
+asks a person when only the dependency can fix the issue. Its outcomes:
 
 - **A fix**: ArtiDezi opens a PR titled `Fix #N: <issue title>`, with the label and the body
   `Fixes #N.`, the summary and evidence. Fix PRs are never merged by ArtiDezi: a person reviews and

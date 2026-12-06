@@ -16,7 +16,7 @@ use artidezi_contract::improvements::{
 };
 use artidezi_contract::result::AgentResult;
 
-pub const PROMPT_TEMPLATE_VERSION: u32 = 22;
+pub const PROMPT_TEMPLATE_VERSION: u32 = 23;
 
 const RETRY_LATER_RULES: &str = "Use `retry_later` when a specific event outside this change has to come first, nobody responsible for this project can bring it about, and waiting for it is the sensible default: a release artifact that is announced but not published yet, an upstream service that is down, or an upstream release that adds needed support. There must be a sign that the wait can end, such as a merged fix, active work on one, or regular releases. A workaround that a person could choose instead, such as pinning an unreleased revision, does not make it a question; mention it in `summary`. Set `retry_reason` to the event, that sign and how you checked both, so that the next evaluation can check them again. Set `retry_hint` to `soon` when it can be expected within about a day, else to `slow`. Leave both null for every other outcome. The controller decides when and how often this change is evaluated again. Use `needs_human` when waiting would not help: the project's own configuration, dependencies, hosts or policy have to change, someone has to supply information, upstream declined or abandoned it, or there is no sign that it will happen, also after earlier evaluations waited for it. Then ask for a decision between concrete alternatives, not whether to wait. Do not use `retry_later` for a defect in the change, for pending checks, for work that can resolve the change now within project policy without bypassing the external prerequisite, or as a substitute for a verdict you are unsure about. Project or handler instructions that ask for `needs_human` in general, such as for an unsafe update or a fix outside the repository, do not rule out `retry_later`; ones that ask for it in this very case, such as for a missing upstream release, do. ";
 
@@ -52,6 +52,7 @@ fn improvements_section(out: &mut String, section: &JobImprovements, nonce: &str
         "Rules:\n\n\
          - Report only debt you verified in the assessed target that meets the criteria above, by reading the code and, where they matter, the assessed change and its upstream documentation. No speculation, no general advice.\n\
          - Report only debt in these repositories: {}. Mention debt elsewhere in the verdict's summary if it matters.\n\
+         - Debt in the code, configuration or defaults of a dependency, such as a library or container image a repository uses, belongs to the dependency: report it in the dependency's repository when that is listed above, and otherwise mention it in the verdict's summary. Updating a dependency does not make its unchanged behavior debt of the change or of the repository that uses it.\n\
          - Group related findings into one entry and keep unrelated ones apart: each entry becomes one issue and one pull request.\n\
          - Name stable anchors: a file relative to the repository root plus the setting, function, class or heading, not only a line number. A `line` is an optional hint at the assessed commit.\n\
          - When an existing open issue below already describes the debt, write a `covered` entry naming it instead of a new one. Add `new_evidence` only for something the issue does not say yet.\n\
@@ -115,6 +116,7 @@ fn fix_section(out: &mut String, fix: &artidezi_config::resolve::ImprovementFix)
          - Make one focused change in `{}` that resolves the issue and nothing else, as ordinary commits on the checked-out branch, and use `proposal`. ArtiDezi publishes it as a PR that closes the issue; a person reviews and merges it.\n\
          - The finding names stable anchors as of the commit it was found on. Locate them again on the current base: files and lines may have moved or changed since.\n\
          - If the debt no longer exists on the current base, leave every checkout unchanged and use `approve_untouched`, which here means that the issue no longer applies. ArtiDezi then closes the issue with your summary, so say what you checked.\n\
+         - Fix it with this repository's own code and configuration and the options its dependencies offer. Do not patch, rewrite or fork a dependency, for example by editing its configuration at build time: if only the dependency can fix the issue, use `needs_human` and name the dependency.\n\
          - Use `needs_human` when the fix needs a decision only a person can make.\n",
         fix.issue_number, fix.repository_id, fix.repository_id
     )

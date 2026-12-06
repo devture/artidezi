@@ -57,7 +57,9 @@ improvements:
 - Issues are opened in the project's `read_write` repositories, where the fix can land too. A
   `read_only` repository receives issues only when `report_repositories` lists it; those issues are
   never fixed by ArtiDezi (**Report only**). Debt in a repository the project does not configure
-  is shown on the task page and in the review only, never reported on the forge.
+  is shown on the task page and in the review only, never reported on the forge. Debt in a
+  dependency's own code, configuration or defaults belongs to the dependency's repository, also when
+  the assessed change updates that dependency; a fix task never patches or forks a dependency.
 
 Validation rejects `report_repositories` that are not `read_only` repositories of the project, a
 repository that may receive issues on a forge whose adapter cannot write issues, a label with a
