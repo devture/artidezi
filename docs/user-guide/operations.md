@@ -359,6 +359,27 @@ expire completed work's frozen repository inputs and old unreferenced files. The
 one-command restore/migration tool, multi-replica database support or independent verifier service.
 Detailed persistence responsibilities are in [security and storage](../architecture/security-and-storage.md).
 
+### YAML configuration migration for serde-saphyr 3
+
+Before upgrading from a release that uses serde-saphyr 2.x, check both the orchestrator
+configuration (`artidezi.yaml`) and each worker configuration (`worker.yaml`). Version 3 treats
+quoted and block scalars as strings unless they carry an explicit type tag. Number and boolean
+fields that relied on the old coercion can fail at startup.
+
+- Use plain numbers and booleans for fields of those types. For example, use
+  `max_upload_bytes: 1073741824` under `instance.limits` in the orchestrator configuration,
+  and `retained_workspace_hours: 24` and `sweep_system_tmp: true` in the worker configuration.
+  Keep quotes where needed for string fields.
+- Remove tags from struct field names (the configuration keys), for example change
+  `!!str retained_workspace_hours: 24` to `retained_workspace_hours: 24`.
+- Remove former single-bang type aliases such as `!int` and `!bool` from values when a plain
+  scalar suffices. For explicit typing, use standard YAML tags such as
+  `retained_workspace_hours: !!int "24"` or `sweep_system_tmp: !!bool "true"`.
+
+Run `artidezi validate-config artidezi.yaml` with the new release before restarting the
+orchestrator. Workers parse their own configuration at startup. Check their service logs
+after restarting them with the updated files.
+
 ## Investigate stuck work
 
 Large repository imports can take time. Browsing the UI and servicing worker leases/heartbeats do

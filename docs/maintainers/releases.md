@@ -71,6 +71,9 @@ Optional trailers improve the notes. Git only reads trailers in the message's la
 ## Upgrading a deployment
 
 Back up the orchestrator's database and configuration first.
+Before deploying a release that upgrades from serde-saphyr 2.x to 3.x, follow the
+[YAML configuration migration](../user-guide/operations.md#yaml-configuration-migration-for-serde-saphyr-3)
+for the orchestrator and every worker.
 Run the same release on orchestrators and workers, and keep the installed harness versions within the orchestrator's profile constraints.
 
 ## Building by hand
