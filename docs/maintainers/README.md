@@ -130,6 +130,14 @@ public caching; HTML, errors, redirects and unversioned assets remain `no-store`
 URLs redirect to the current asset without caching the old address. Unknown asset names return 404.
 Node/Chromium are optional test-time dependencies, not runtime dependencies.
 
+### Git pre-commit hook
+
+With mise installed, run `just prek-install-git-pre-commit-hook` to install or refresh the
+repository's shared pre-commit hook. On Git 2.54 and later, prek registers fresh hooks in Git
+config and refreshes existing script hooks in place. Older Git uses a hook script. Both use the
+mise shim so the hook follows the prek version pinned in `mise.toml`. Rerun the recipe after
+upgrading from prek 0.6.0 to refresh the launcher in an existing hook.
+
 ## Select the appropriate test layer
 
 | Layer | What it proves | Entry point |
