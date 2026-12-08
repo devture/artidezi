@@ -491,7 +491,12 @@ context, not an extra gate, and an agent that needs a decision returns `needs_hu
 ### Repositories without CI
 
 A repository whose forge reports no checks at all for a PR's head can never satisfy that gate, so
-by default its unchanged PRs wait for a person. An approve or merge handler can accept that case
+by default its unchanged PRs wait for a person. The same hold appears when a repository that has
+CI never started it for the head, for example during a CI outage or after a dropped push event.
+Re-run or re-trigger CI, then use **Retry publication** once the checks pass; a new head retires
+the task and is assessed again anyway. Do not switch such a repository to `passing_or_none`.
+
+For a repository with no CI at all, an approve or merge handler can accept heads without checks
 explicitly with `safe_verdict_checks`:
 
 | Value | Approve or merge when the head's checks are |

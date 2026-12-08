@@ -694,6 +694,14 @@ fn forgejo_checkless_source_merges_only_with_the_opt_in() {
         "{}",
         hold.payload
     );
+    assert!(
+        hold.payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("re-run CI, then use Retry publication"),
+        "{}",
+        hold.payload
+    );
     assert_eq!(
         forge.get_merge_request(&remote, pull.number).unwrap().state,
         ForgeMrState::Open

@@ -161,7 +161,9 @@ shows it together with deliveries waiting to retry. It continues automatically w
 stays occupied, and no new evaluation is created. Close the task or pause its incoming source to stop it.
 Temporary delivery failures [retry by themselves](pr-discovery.md#automatic-delivery-retries). Other
 publication failures expose **Retry publication**, which reuses the valid
-result and reconciles existing effects without another worker. See the
+result and reconciles existing effects without another worker. A head without any forge checks
+holds too; if the repository has CI, re-trigger it and retry publication once the checks pass (see
+[repositories without CI](pr-discovery.md#repositories-without-ci)). See the
 [publication guide](github-enrollment.md#enable-publication) for scope and limits.
 
 If the source HEAD changes before publication starts, ArtiDezi closes the obsolete assessment and

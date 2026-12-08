@@ -1243,7 +1243,8 @@ impl Orchestrator {
                 Ok(true)
             }
             artidezi_forge::ChecksState::Absent => Err(outdated(
-                "No forge checks were reported; human review is required for automatic source action unless the handler sets safe_verdict_checks: passing_or_none",
+                // Reevaluation classifies this hold by its "No forge checks were reported" prefix.
+                "No forge checks were reported for this head. If the repository has CI, it most likely never started (for example, a CI outage or a dropped event): re-run CI, then use Retry publication once the checks pass. A new head is assessed again anyway. Only a handler for a repository with no CI should set safe_verdict_checks: passing_or_none",
             )),
             // Skipped checks mean CI exists and chose not to run; that is not a check-less project.
             artidezi_forge::ChecksState::Inconclusive => Err(outdated(
