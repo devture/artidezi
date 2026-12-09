@@ -48,7 +48,7 @@ COPY --from=docker.io/node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f73
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libatomic1 python3 wget \
  && rm -rf /var/lib/apt/lists/* \
- && npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.8.0 \
+ && npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.9.0 \
  && claude_arch="$(dpkg --print-architecture | sed 's/amd64/x64/')" \
  && npm install --global --ignore-scripts "@anthropic-ai/claude-code-linux-${claude_arch}@2.1.337" \
  && ln -s "/usr/local/lib/node_modules/@anthropic-ai/claude-code-linux-${claude_arch}/claude" /usr/local/bin/claude \
