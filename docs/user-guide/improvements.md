@@ -39,7 +39,7 @@ projects:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `level` | required | `important` asks only for debt the assessed change touches or makes worse, and for debt that breaks on a coming update: deprecations and dated removals, also in security-relevant configuration. Other pre-existing bugs are left out, and so are existing limitations, such as an unsupported platform, that the change only detects earlier or leaves undocumented, and security weaknesses, such as an insecure default or example, that the change neither touches nor makes worse, unless they break on a coming update. `thorough` adds pre-existing bugs and debt the change does not touch, and smaller cleanups such as stale comments and settings without effect |
+| `level` | required | `important` asks only for debt the assessed change touches or makes worse, and for use of what upstream has deprecated or will remove, also in security-relevant configuration. Other pre-existing bugs are left out, and so are existing limitations, such as an unsupported platform, that the change only detects earlier or leaves undocumented, and security weaknesses, such as an insecure default or example, that the change neither touches nor makes worse, unless they are such a deprecation or removal. `thorough` adds pre-existing bugs and debt the change does not touch, and smaller cleanups such as stale comments and settings without effect |
 | `max_open_fix_prs` | required | How many fix tasks and open fix PRs the project has at once; see [Fix PRs](#fix-prs) |
 | `max_issues_per_review` | `20` | A guard against runaway output: an assessment reporting more findings has all of them rejected |
 | `label` | `artidezi-improvement` | The one label of ArtiDezi's issues and fix PRs. It cannot contain commas. ArtiDezi creates it when missing |
@@ -59,6 +59,12 @@ page and in the review only. Debt in a dependency's own code, configuration or d
 container image's settings, belongs to the dependency, even when an update of that dependency is
 being assessed: it is reported in the dependency's repository only when that repository can receive
 issues as described above. A repository's own misuse of a dependency is still its own debt.
+
+Debt is judged by released, stable software. The agent is told not to report what only a pre-release
+(such as an alpha, beta or release candidate) deprecates or removes, or what can only be fixed with a
+pre-release or a future release. A pre-release the project already uses, or the assessed change moves
+to, counts as released for that dependency.
+To have pre-releases considered, ask for them in `agent_instructions`, which fix tasks see too.
 
 Validate the file and restart the controller. Workers must run the same release as the controller.
 
@@ -134,7 +140,8 @@ Each fix runs as a task of kind **Improvement**, on the current target branch, w
 repository as its only writable repository. The agent is told to fix it with the repository's own
 code and configuration and the documented options of its dependencies, never by patching or forking a
 dependency (such as a build step that rewrites the dependency's files), and to ask a person when only
-the dependency can fix the issue. Its outcomes:
+the dependency can fix the issue. It is also told not to move a dependency to a pre-release unless the
+project already uses one of it or asks for them, and to ask a person when that rules out the fix. Its outcomes:
 
 - **A fix**: ArtiDezi opens a PR titled `Fix #N: <issue title>`, with the label and the body
   `Fixes #N.`, the summary and evidence. Fix PRs are never merged by ArtiDezi: a person reviews and

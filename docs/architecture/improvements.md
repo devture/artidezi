@@ -44,14 +44,19 @@ improvements:
     Skip cosmetic changes in vendored files.
 ```
 
-- `important` asks only for debt in what the assessed change touches or makes worse, and for debt
-  anywhere in the target that breaks on a coming update: deprecations and dated removals, also in
+- `important` asks only for debt in what the assessed change touches or makes worse, and for use,
+  anywhere in the target, of what upstream has deprecated or will remove, also in
   security-relevant configuration. Other pre-existing bugs are left out, and so are existing
   limitations, such as an unsupported platform, that the change only detects earlier or leaves
   undocumented, and security weaknesses, such as an insecure default or example, that the change
-  neither touches nor makes worse, unless they break on a coming update. `thorough` adds those pre-existing bugs and debt the change does
+  neither touches nor makes worse, unless they are such a deprecation or removal. `thorough` adds those pre-existing bugs and debt the change does
   not touch, and smaller cleanups such as stale comments and settings without effect. Each level is a fixed prompt section; `instructions` add to it, as project
   `agent_instructions` do, and cannot widen authority.
+- At every level, debt is judged by released, stable software: the prompts leave out what only a
+  pre-release changes and keep fixes from moving to one. Both make an exception for a dependency the
+  project already uses a pre-release of and for projects whose instructions ask for pre-releases, and
+  assessments also for one the assessed change moves to a pre-release. These too are
+  instructions to the agent, not checks.
 - The block applies to every `assess` handler of the project. A handler in `dry_run` records
   proposed issues on the task only. A `publish` handler opens them and lets fix tasks publish.
 - Issues are opened in the project's `read_write` repositories, where the fix can land too. A

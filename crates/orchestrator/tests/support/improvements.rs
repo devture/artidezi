@@ -716,7 +716,10 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
         .unwrap();
     assert!(section < prompt.find("## TASK (untrusted input)").unwrap());
     // The thorough level adds unrelated pre-existing debt and smaller cleanups to the important debt.
-    assert!(prompt.contains("deprecated settings, APIs or syntax"));
+    assert!(prompt.contains("settings, APIs or syntax that still work"));
+    assert!(prompt.contains("Judge debt by released, stable software"));
+    assert!(prompt.contains("only be fixed with a pre-release or a future release"));
+    assert!(prompt.contains("counts as released for that dependency"));
     assert!(prompt.contains("pre-existing bugs and debt you verified"));
     assert!(prompt.contains("settings that no longer have an effect"));
     assert!(!prompt.contains("is not reported at this level"));
@@ -765,8 +768,11 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
     improvements.instructions.clear();
     let task = assess(&mut w);
     let prompt = prompt_of(&w, &task);
-    // It asks only for debt the change touches or that breaks on a coming update.
-    assert!(prompt.contains("deprecated settings, APIs or syntax"));
+    // It asks only for debt the change touches, or that upstream deprecated or will remove.
+    assert!(prompt.contains("settings, APIs or syntax that still work"));
+    assert!(prompt.contains("Judge debt by released, stable software"));
+    assert!(prompt.contains("only be fixed with a pre-release or a future release"));
+    assert!(prompt.contains("counts as released for that dependency"));
     assert!(prompt.contains("debt in what the assessed change touches or makes worse"));
     assert!(prompt.contains("is not reported at this level"));
     assert!(prompt.contains("A change does not make a problem worse by detecting it earlier"));
@@ -774,7 +780,7 @@ fn the_prompt_asks_for_verified_findings_and_shows_existing_issues_as_data() {
     assert!(prompt.contains("belongs to the dependency"));
     assert!(prompt.contains("when that is listed above, and otherwise mention it"));
     assert!(prompt.contains("misuse a dependency, that is the repository's debt"));
-    assert!(prompt.contains("left out at this level, unless a coming update breaks it"));
+    assert!(prompt.contains("left out at this level, unless it is such a deprecation or removal"));
     assert!(!prompt.contains("pre-existing bugs and debt you verified"));
     assert!(!prompt.contains("settings that no longer have an effect"));
     assert!(!prompt.contains("Project guidance for improvements"));
