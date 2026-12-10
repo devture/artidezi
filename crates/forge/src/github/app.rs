@@ -41,6 +41,8 @@ const READ_PERMISSIONS: [&str; 5] = [
     "statuses",
 ];
 
+const SOURCE_PERMISSIONS: [&str; 2] = ["metadata", "contents"];
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct GithubAppIdentity {
     pub client_id: String,
@@ -90,6 +92,8 @@ pub struct GithubForge {
     identity: GithubAppIdentity,
     key: PKey<Private>,
     repositories: BTreeSet<String>,
+    /// Lowercased `repositories` only fetched from, as app sources; tokens read their code alone.
+    source_repositories: BTreeSet<String>,
     tokens: Mutex<BTreeMap<String, Token>>,
     actions_tokens: Mutex<BTreeMap<String, Token>>,
     observation_tokens: Mutex<BTreeMap<String, Token>>,
@@ -214,6 +218,7 @@ impl GithubForge {
             identity,
             key,
             repositories,
+            source_repositories: BTreeSet::new(),
             tokens: Mutex::new(BTreeMap::new()),
             actions_tokens: Mutex::new(BTreeMap::new()),
             observation_tokens: Mutex::new(BTreeMap::new()),
@@ -229,6 +234,16 @@ impl GithubForge {
             lane_tokens: Mutex::new(BTreeMap::new()),
             http,
         })
+    }
+
+    /// Configured repositories that ArtiDezi only fetches from. Their tokens ask for Metadata and
+    /// Contents read only, and no other token is issued for them.
+    pub fn with_source_repositories(mut self, repositories: BTreeSet<String>) -> Result<Self> {
+        for remote in &repositories {
+            self.remote(remote)?;
+        }
+        self.source_repositories = repositories.into_iter().map(|r| r.to_lowercase()).collect();
+        Ok(self)
     }
 
     /// Explicit controller configuration, separate from the App installation's permissions.
@@ -387,6 +402,10 @@ impl GithubForge {
             self.issue_repositories.require(remote)?;
         }
         let remote = remote.to_lowercase();
+        let source_only = self.source_repositories.contains(&remote);
+        if source_only && scope != TokenScope::Read {
+            return Err(read_only());
+        }
         let (mut tokens, key) = match (lane, scope) {
             (Lane::Improvements, _) => (
                 self.lane_tokens.lock().unwrap(),
@@ -469,6 +488,11 @@ impl GithubForge {
                 ("workflows".into(), "write".into()),
             ]
             .into()
+        } else if source_only {
+            SOURCE_PERMISSIONS
+                .iter()
+                .map(|p| (p.to_string(), "read".into()))
+                .collect()
         } else {
             READ_PERMISSIONS
                 .iter()

@@ -21,9 +21,10 @@ use crate::common::{
 /// Version 4 requires its `retry_hint`.
 /// Version 5 permits the `improvements` section.
 /// Version 6 permits closed issues in its snapshot.
+/// Version 7 permits `includes_tags` on read-only repositories.
 /// Existing jobs of earlier versions remain readable and retain their original validation rules.
-pub const JOB_SCHEMA_VERSION: u32 = 6;
-pub const SUPPORTED_JOB_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, JOB_SCHEMA_VERSION];
+pub const JOB_SCHEMA_VERSION: u32 = 7;
+pub const SUPPORTED_JOB_SCHEMA_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, 6, JOB_SCHEMA_VERSION];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -203,6 +204,10 @@ pub struct JobRepository {
     pub base_commit: CommitSha,
     /// Git bundle containing `base_commit` and its history; no remotes.
     pub snapshot_bundle: ArtifactRef,
+    /// Whether the bundle also carries the repository's tags, which the checkout then has.
+    /// Since version 7, for read_only repositories.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub includes_tags: bool,
     /// Extra read-only commits, exposed as `refs/artidezi/inputs/<name>`.
     #[serde(default)]
     pub input_refs: Vec<InputRef>,

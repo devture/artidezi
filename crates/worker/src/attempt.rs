@@ -481,7 +481,14 @@ pub fn run_attempt_cancellable(
         }
         let base = Oid::from_str(repo.base_commit.as_str())
             .map_err(|e| WorkerError::Invalid(e.to_string()))?;
-        prepare_checkout(snapshot, &repo_dir, &repo.branch, base, &input_specs)?;
+        prepare_checkout(
+            snapshot,
+            &repo_dir,
+            &repo.branch,
+            base,
+            &input_specs,
+            repo.includes_tags,
+        )?;
         repo_dirs.push((index, repo_dir));
     }
     let primary_index = job

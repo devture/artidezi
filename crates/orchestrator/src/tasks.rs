@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use artidezi_config::ResolvedProjectPolicy;
 use artidezi_config::model::DeliveryMode;
-use artidezi_config::resolve::TaskSelection;
+use artidezi_config::resolve::{ResolvedRepository, TaskSelection};
 use artidezi_contract::Job;
 use artidezi_contract::attempt::AttemptRecord;
 use artidezi_contract::common::{ArtifactRef, CommitSha, Outcome, RepositoryId};
@@ -256,6 +256,10 @@ impl Orchestrator {
         let mut bases = vec![];
         for (id, repo) in &policy.repositories {
             let forge = forge(id)?;
+            if repo.app_source {
+                bases.push(self.resolve_app_source(id, repo, forge)?);
+                continue;
+            }
             let head = forge.branch_head(&repo.remote, &repo.branch)?;
             let cache = self.cache(&repo.forge, &repo.remote)?;
             let credentials = forge.git_credentials(&repo.remote)?;
@@ -283,13 +287,56 @@ impl Orchestrator {
         Ok(bases)
     }
 
+    /// Fetches an app source, with its tags. A failure that will not pass by itself names it.
+    pub(crate) fn resolve_app_source(
+        &self,
+        id: &str,
+        repo: &ResolvedRepository,
+        forge: &dyn artidezi_forge::ForgeAdapter,
+    ) -> Result<TaskRepository> {
+        let refname = format!("refs/heads/{}", repo.branch);
+        let fetch = || -> Result<Oid> {
+            let cache = self.app_source_cache(&repo.forge, &repo.remote)?;
+            cache.fetch_pruning(
+                &forge.clone_url(&repo.remote),
+                &[&format!("+{refname}:{refname}"), "+refs/tags/*:refs/tags/*"],
+                forge.git_credentials(&repo.remote)?.as_ref(),
+            )?;
+            Ok(cache.resolve(&refname)?)
+        };
+        match fetch() {
+            Ok(head) => Ok(TaskRepository {
+                repository_id: id.to_owned(),
+                branch: repo.branch.clone(),
+                base_commit: head.to_string(),
+            }),
+            Err(error)
+                if error.is_temporary()
+                    || matches!(
+                        error,
+                        OrchestratorError::Forge(artidezi_forge::ForgeError::RetryAfter { .. })
+                    ) =>
+            {
+                Err(error)
+            }
+            Err(error) => Err(OrchestratorError::Invalid(format!(
+                "could not fetch app source {id} ({}): {error}",
+                repo.remote
+            ))),
+        }
+    }
+
     fn snapshot_bundle(
         &self,
         policy: &ResolvedProjectPolicy,
         task_repo: &TaskRepository,
     ) -> Result<ArtifactRef> {
         let repo = &policy.repositories[&task_repo.repository_id];
-        let cache = self.cache(&repo.forge, &repo.remote)?;
+        let cache = if repo.app_source {
+            self.app_source_cache(&repo.forge, &repo.remote)?
+        } else {
+            self.cache(&repo.forge, &repo.remote)?
+        };
         let oid = Oid::from_str(&task_repo.base_commit)
             .map_err(|e| OrchestratorError::Invalid(e.to_string()))?;
         // `git clone` only takes branches and tags from a bundle, so the snapshot is published under
@@ -301,7 +348,11 @@ impl Orchestrator {
             .root()
             .join("tmp")
             .join(format!("snapshot-{}.bundle", new_id("b")));
-        bundle::create(cache.path(), &tmp, &[&refname])?;
+        let mut refs = vec![refname.as_str()];
+        if repo.app_source {
+            refs.push("--tags");
+        }
+        bundle::create(cache.path(), &tmp, &refs)?;
         let artifact = self.artifacts.put_file(&tmp)?;
         let _ = std::fs::remove_file(&tmp);
         Ok(artifact)
@@ -371,6 +422,7 @@ impl Orchestrator {
                 branch: task_repo.branch.clone(),
                 base_commit: CommitSha(task_repo.base_commit.clone()),
                 snapshot_bundle: self.snapshot_bundle(policy, task_repo)?,
+                includes_tags: resolved.app_source,
                 input_refs: policy
                     .source_pull_request
                     .as_ref()

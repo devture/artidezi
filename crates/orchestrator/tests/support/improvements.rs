@@ -14,6 +14,7 @@ use artidezi_forge::{Actor, ForgeAdapter, Issue, IssueState, NewMergeRequest};
 pub(crate) fn enable(w: &mut World, mode: PullRequestMode) {
     let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
     project.pull_requests = Some(PullRequestDiscovery {
+        app_sources: Default::default(),
         poll_interval_seconds: 60,
         settle_seconds: 0,
         max_runs_per_pull_request: 2,

@@ -71,7 +71,8 @@ COMMENT reviews and human-reviewed adaptation PRs by default, with an explicit s
 policy for approval/merge and a separate `adaptation_action: merge` opt-in for adaptation PRs. Tagging is always cleared; the merge effect is retained only for merge handlers. Historical dry-run tasks cannot be promoted.
 
 The GitHub binding derives its writable repository set only from explicitly enabled publication
-projects, excluding read-only context. Read tokens always request exactly five read permissions;
+projects, excluding read-only context. Read tokens always request exactly five read permissions,
+or Metadata and Contents alone for repositories that are only app sources, which get no other token;
 publication uses a separate token cache with Contents and Pull requests write. Returned token scope
 must exactly match the request even if installation permissions are broader. Separate repository sets
 grant approval and merge capabilities, derived only from opted-in source handlers. One-off manual tasks

@@ -31,6 +31,18 @@ fn is_plain_name(name: &str) -> bool {
         && !name.starts_with('.')
 }
 
+/// Whether a GitHub remote is `account/name` of the account its App is installed on.
+fn within_installation(forge: &crate::model::Forge, remote: &str) -> bool {
+    remote.split_once('/').is_some_and(|(owner, name)| {
+        is_plain_name(owner)
+            && is_plain_name(name)
+            && forge
+                .github_app
+                .as_ref()
+                .is_some_and(|app| owner.eq_ignore_ascii_case(&app.account))
+    })
+}
+
 /// A plain `local@domain` address: no display name, comments, quoting, whitespace or control
 /// characters, so it can never carry another header or recipient.
 pub fn valid_email_address(value: &str) -> bool {
@@ -655,15 +667,7 @@ pub fn validate(config: &Config) -> Vec<Problem> {
             if let Some(forge) = config.forges.get(&repo.forge)
                 && forge.provider == ForgeProvider::Github
             {
-                let valid = repo.remote.split_once('/').is_some_and(|(owner, name)| {
-                    is_plain_name(owner)
-                        && is_plain_name(name)
-                        && forge
-                            .github_app
-                            .as_ref()
-                            .is_some_and(|app| owner.eq_ignore_ascii_case(&app.account))
-                });
-                if !valid {
+                if !within_installation(forge, &repo.remote) {
                     problems.push(problem(format!("{ctx}: GitHub repository {id} must be account/name within its configured installation")));
                 }
                 if repo.tagging.is_some() {
@@ -836,6 +840,49 @@ pub fn validate(config: &Config) -> Vec<Problem> {
             ] {
                 if retries.max > 5 || !(60..=86_400).contains(&retries.initial_delay_seconds) {
                     problems.push(problem(format!("{ctx}: retries.{name} needs max 0-5 and 60 <= initial_delay_seconds <= 86400")));
+                }
+            }
+            let mut app_remotes = BTreeSet::new();
+            for (id, app) in &discovery.app_sources {
+                let actx = format!("{ctx}, app source {id}");
+                if !is_plain_name(id) || project.repositories.contains_key(id) {
+                    problems.push(problem(format!(
+                        "{actx}: the name must be plain and differ from the project's repositories"
+                    )));
+                }
+                if app.title_regex.is_empty() || Regex::new(&app.title_regex).is_err() {
+                    problems.push(problem(format!(
+                        "{actx}: title_regex must be a nonempty valid regex"
+                    )));
+                }
+                if app.remote.trim().is_empty() || app.branch.trim().is_empty() {
+                    problems.push(problem(format!("{actx}: remote and branch are mandatory")));
+                }
+                let remote = app.remote.to_lowercase();
+                if project
+                    .repositories
+                    .values()
+                    .any(|r| r.forge == app.forge && r.remote.to_lowercase() == remote)
+                    || !app_remotes.insert((&app.forge, remote))
+                {
+                    problems.push(problem(format!(
+                        "{actx}: the same remote appears twice in the project"
+                    )));
+                }
+                match config.forges.get(&app.forge) {
+                    None => problems.push(problem(format!(
+                        "{actx}: forge {:?} does not exist",
+                        app.forge
+                    ))),
+                    Some(forge)
+                        if forge.provider == ForgeProvider::Github
+                            && !within_installation(forge, &app.remote) =>
+                    {
+                        problems.push(problem(format!(
+                            "{actx}: GitHub repository must be account/name within its configured installation"
+                        )));
+                    }
+                    Some(_) => {}
                 }
             }
             let mut ids = BTreeSet::new();

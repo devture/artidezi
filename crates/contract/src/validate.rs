@@ -132,6 +132,20 @@ pub fn validate_job(job: &Job) -> Vec<Problem> {
                 repo.id
             )));
         }
+        if repo.includes_tags {
+            if job.schema_version < 7 {
+                problems.push(problem(format!(
+                    "repository {}: includes_tags requires job schema_version 7",
+                    repo.id
+                )));
+            }
+            if repo.access != RepositoryAccess::ReadOnly {
+                problems.push(problem(format!(
+                    "repository {}: only read_only repositories can include tags",
+                    repo.id
+                )));
+            }
+        }
         let mut ref_names = BTreeSet::new();
         for input in &repo.input_refs {
             if input.name.is_empty() || input.name.contains('/') || input.name.contains("..") {
@@ -399,6 +413,7 @@ mod tests {
             branch: "main".into(),
             base_commit: sha('0'),
             snapshot_bundle: digest('a'),
+            includes_tags: false,
             input_refs: vec![],
             setup_recipe: vec![],
             verification_recipe: vec![],
@@ -504,6 +519,31 @@ mod tests {
             validate_job(&revision)
                 .iter()
                 .any(|p| p.0.contains("unsupported"))
+        );
+    }
+
+    #[test]
+    fn tags_need_job_version_seven_and_read_only_access() {
+        let mut j = job();
+        j.schema_version = crate::job::JOB_SCHEMA_VERSION;
+        // Jobs without tags serialize as before.
+        let stored = serde_json::to_value(&j).unwrap();
+        assert!(stored["repositories"][1].get("includes_tags").is_none());
+        assert_eq!(serde_json::from_value::<Job>(stored).unwrap(), j);
+        j.repositories[1].includes_tags = true;
+        assert!(validate_job(&j).is_empty());
+        j.schema_version = 6;
+        assert!(
+            validate_job(&j)
+                .iter()
+                .any(|p| p.0.contains("schema_version 7"))
+        );
+        j.schema_version = 7;
+        j.repositories[0].includes_tags = true;
+        assert!(
+            validate_job(&j)
+                .iter()
+                .any(|p| p.0.contains("only read_only"))
         );
     }
 

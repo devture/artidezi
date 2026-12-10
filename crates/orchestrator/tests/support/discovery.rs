@@ -15,6 +15,7 @@ fn enable(w: &mut World) {
         .get_mut("roles")
         .unwrap()
         .pull_requests = Some(PullRequestDiscovery {
+        app_sources: Default::default(),
         poll_interval_seconds: 60,
         settle_seconds: 0,
         max_runs_per_pull_request: 2,
@@ -378,7 +379,7 @@ fn opted_in_ci_results_are_frozen_and_rendered_as_untrusted_context() {
 
     let attempt = w.orchestrator.db.latest_attempt(&task_id).unwrap().unwrap();
     let job = w.orchestrator.load_job(&attempt).unwrap();
-    assert_eq!(job.prompt_template_version, 25);
+    assert_eq!(job.prompt_template_version, 26);
     let prompt =
         String::from_utf8(w.orchestrator.artifacts.get(&job.task_document).unwrap()).unwrap();
     let handler = prompt
@@ -1246,4 +1247,173 @@ fn a_moved_target_rechecks_and_resume_or_adapt_evaluates_the_conflict() {
     open(&w, "renovate[bot]", "renovate/update");
     conflicting_target(&w);
     assert_eq!(scan(&mut w).len(), 1);
+}
+
+/// Has PRs whose title names the shop app get its source, which exists only with `seeded`.
+fn with_app_source(w: &mut World, seeded: bool) -> Option<Oid> {
+    let head = seeded.then(|| {
+        let shop = w.forge.ensure_repository("org/shop").unwrap();
+        let first = seed(&shop, None, "app.txt", "1\n", "First release");
+        shop.tag_lightweight("v1", &shop.find_object(first, None).unwrap(), false)
+            .unwrap();
+        seed(&shop, Some(first), "app.txt", "2\n", "Second release")
+    });
+    w.orchestrator
+        .config
+        .projects
+        .get_mut("roles")
+        .unwrap()
+        .pull_requests
+        .as_mut()
+        .unwrap()
+        .app_sources
+        .insert(
+            "shop".into(),
+            artidezi_config::model::AppSource {
+                title_regex: r"^Update .*/shop\b".into(),
+                forge: "fake".into(),
+                remote: "org/shop".into(),
+                branch: "main".into(),
+            },
+        );
+    head
+}
+
+fn retitle(w: &World, number: u64, title: &str) {
+    w.forge
+        .update_merge_request("org/role", number, title, "An upstream update")
+        .unwrap();
+}
+
+fn publishing(w: &mut World) {
+    enable(w);
+    let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
+    project.allowed_delivery_modes = vec![DeliveryMode::MergeRequest];
+    project.pull_requests.as_mut().unwrap().handlers[0].mode =
+        artidezi_config::model::PullRequestMode::Publish;
+}
+
+#[test]
+fn app_source_reaches_only_assessments_of_matching_titles() {
+    let mut w = World::new();
+    publishing(&mut w);
+    let shop = with_app_source(&mut w, true).unwrap();
+    let pr = open(&w, "renovate[bot]", "renovate/update");
+    let other = scan(&mut w).remove(0);
+    let job = |w: &World, task: &str| {
+        let attempt = w.orchestrator.db.latest_attempt(task).unwrap().unwrap();
+        w.orchestrator.load_job(&attempt).unwrap()
+    };
+    assert!(
+        job(&w, &other)
+            .repositories
+            .iter()
+            .all(|r| !r.includes_tags)
+    );
+    let script = approve(&w);
+    assert_eq!(w.work(&script), AttemptState::Valid);
+
+    head(&w, "renovate/update", "version: 1.2.0\n");
+    retitle(&w, pr.number, "Update registry.example.org/shop to v2");
+    let task = scan(&mut w).remove(0);
+    let job = job(&w, &task);
+    let app = job.repositories.iter().find(|r| r.includes_tags).unwrap();
+    assert_eq!(app.id.as_str(), "shop");
+    assert_eq!(app.base_commit.as_str(), shop.to_string());
+    assert_eq!(
+        app.access,
+        artidezi_contract::common::RepositoryAccess::ReadOnly
+    );
+    let prompt = w.orchestrator.artifacts.get(&job.task_document).unwrap();
+    assert!(
+        String::from_utf8(prompt)
+            .unwrap()
+            .contains("because the assessed change updates this application")
+    );
+    let script = w.script(
+        "app.sh",
+        r#"
+test "$(git -C "$ARTIDEZI_WORKSPACE/repos/shop" show v1:app.txt)" = 1
+test "$(cat "$ARTIDEZI_WORKSPACE/repos/shop/app.txt")" = 2
+cat > "$ARTIDEZI_RESULT_PATH" <<'JSON'
+{"schema_version":1,"outcome":"approve_untouched","summary":"The app needs nothing new.","repositories":[{"id":"role","changed":false}]}
+JSON
+"#,
+    );
+    assert_eq!(w.work(&script), AttemptState::Valid);
+    assert_eq!(
+        w.orchestrator.db.get_task(&task).unwrap().state,
+        TaskState::Done
+    );
+    // The tags never enter the caches that publication uses.
+    let cache = w.orchestrator.cache("fake", "org/shop").unwrap();
+    assert_eq!(cache.repo().tag_names(None).unwrap().len(), 0);
+}
+
+#[test]
+fn unfetchable_app_source_holds_only_the_pull_request_that_needs_it() {
+    let mut w = World::new();
+    enable(&mut w);
+    let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
+    project.pull_requests.as_mut().unwrap().max_active_tasks = 2;
+    with_app_source(&mut w, false);
+    let pr = open(&w, "renovate[bot]", "renovate/shop");
+    retitle(&w, pr.number, "Update registry.example.org/shop to v2");
+    let other = open(&w, "renovate[bot]", "renovate/other");
+    let report = w
+        .orchestrator
+        .scan_pull_requests(Some("roles"), true)
+        .unwrap();
+    assert_eq!(report.queued.len(), 1);
+    assert!(
+        report.errors[0].contains("app source shop (org/shop)"),
+        "{:?}",
+        report.errors
+    );
+    for source in w.orchestrator.db.list_pull_request_sources(None).unwrap() {
+        if source.number == other.number {
+            assert!(source.hold.is_none());
+            continue;
+        }
+        assert_eq!(
+            source.hold.unwrap().reason,
+            artidezi_store::model::HoldReason::Intake
+        );
+        assert!(source.last_task_id.is_none());
+        assert_eq!(source.runs, 0);
+    }
+}
+
+#[test]
+fn a_verdict_without_the_current_app_source_is_not_delivered() {
+    // What changes between the evaluation and the delivery of its result.
+    let remove: fn(&mut World, u64) = |w, _| {
+        let project = w.orchestrator.config.projects.get_mut("roles").unwrap();
+        project.pull_requests.as_mut().unwrap().app_sources.clear();
+    };
+    let rename: fn(&mut World, u64) =
+        |w, number| retitle(w, number, "Update registry.example.org/shop to v2");
+    for (matches_at_first, change) in [(true, remove), (false, rename)] {
+        let mut w = World::new();
+        publishing(&mut w);
+        with_app_source(&mut w, true);
+        let pr = open(&w, "renovate[bot]", "renovate/update");
+        if matches_at_first {
+            retitle(&w, pr.number, "Update registry.example.org/shop to v2");
+        }
+        let task = scan(&mut w).remove(0);
+        change(&mut w, pr.number);
+        let script = approve(&w);
+        w.work(&script);
+        assert_eq!(
+            w.orchestrator.db.get_task(&task).unwrap().state,
+            TaskState::NeedsHuman
+        );
+        assert!(
+            w.forge
+                .list_reviews("org/role", pr.number)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

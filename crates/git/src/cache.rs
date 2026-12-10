@@ -81,12 +81,32 @@ impl BareCache {
         refspecs: &[&str],
         credentials: Option<&HttpsCredentials>,
     ) -> Result<()> {
+        self.fetch_inner(url, refspecs, credentials, git2::FetchPrune::Off)
+    }
+
+    /// [`Self::fetch`], also deleting local refs under `refspecs` that `url` no longer has.
+    pub fn fetch_pruning(
+        &self,
+        url: &str,
+        refspecs: &[&str],
+        credentials: Option<&HttpsCredentials>,
+    ) -> Result<()> {
+        self.fetch_inner(url, refspecs, credentials, git2::FetchPrune::On)
+    }
+
+    fn fetch_inner(
+        &self,
+        url: &str,
+        refspecs: &[&str],
+        credentials: Option<&HttpsCredentials>,
+        prune: git2::FetchPrune,
+    ) -> Result<()> {
         let mut remote = self.repo.remote_anonymous(url)?;
         let mut options = FetchOptions::new();
         options.remote_callbacks(Self::callbacks(url, credentials));
         options.follow_redirects(git2::RemoteRedirect::None);
         options.download_tags(git2::AutotagOption::None);
-        options.prune(git2::FetchPrune::Off);
+        options.prune(prune);
         remote
             .fetch(refspecs, Some(&mut options), None)
             .map_err(crate::remote_error)?;

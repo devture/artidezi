@@ -135,6 +135,7 @@ fn make_job(f: &Fixture, attempt_id: &str, wall_clock: u64) -> (Job, Vec<u8>) {
                 branch: "main".into(),
                 base_commit: CommitSha(f.base.to_string()),
                 snapshot_bundle: digest(&snapshot_bytes),
+                includes_tags: false,
                 input_refs: vec![],
                 setup_recipe: vec![RecipeStep {
                     name: "noop".into(),
@@ -165,6 +166,7 @@ fn make_job(f: &Fixture, attempt_id: &str, wall_clock: u64) -> (Job, Vec<u8>) {
                 branch: "main".into(),
                 base_commit: CommitSha(f.base.to_string()),
                 snapshot_bundle: digest(&snapshot_bytes),
+                includes_tags: false,
                 input_refs: vec![],
                 setup_recipe: vec![],
                 verification_recipe: vec![],

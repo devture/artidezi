@@ -157,6 +157,47 @@ but the change is [evaluated again](#automatic-reevaluation) by itself where tha
 pool can additionally [opt into immediate retries](operations.md#lost-execution-recovery-and-multiple-workers) of lost or transiently failed execution. Within one worker
 attempt, a Codex HTTP 401 that occurs before agent work may receive two bounded retries.
 
+### Source code of your own applications
+
+A deployment repository often updates images of applications whose code you also have. An update can
+need a new setting or a migration that only the code shows. `app_sources`, beside `handlers`, gives
+the agent that code for the pull requests that update the application:
+
+```yaml
+pull_requests:
+  app_sources:
+    shop:
+      title_regex: '^Update registry\.example\.org/apps/shop\b'
+      forge: github-acme
+      remote: acme/shop
+      branch: main
+```
+
+The name (`shop`) is that of the checkout, and differs from the project's repositories. `title_regex`
+is matched against the pull request's title as for handlers, not anchored for you, and whichever
+handler owns the pull request. ArtiDezi matches it before starting a worker. Matching pull requests
+get the repository read-only, at the head of `branch` and with all of its tags; others do not get it.
+A repository that every assessment needs belongs in `repositories` instead.
+
+`forge` names an entry of `forges`, which may be another account's than that of the deployment
+repository. Only the controller has credentials for it. See the
+[App permissions](github-enrollment.md#prepare-an-app) this takes on GitHub.
+
+If ArtiDezi cannot fetch the code, it does not assess the change without it: the pull request is
+held and others continue. Temporary failures are tried again. A result is also not delivered if by
+then the title matches an application whose code the assessment lacked, or the entry was removed or
+changed.
+
+ArtiDezi cannot tell which tag a title means. The agent is told to report a version it cannot find
+rather than assume that the branch has it. Say in the project's or handler's instructions what to
+check and when to ask a person, such as: "Use `needs_human` when the code of an image from
+`registry.example.org/apps` is not among the repositories." That also covers applications you did
+not list and grouped updates whose title names none.
+
+Anyone whose pull requests a handler assesses can choose a title, and a published assessment may
+describe the code. Do not combine private application code with a public deployment repository whose
+handlers accept other people's pull requests.
+
 ### Automatic reevaluation
 
 | What happened | What ArtiDezi does | Default limit |

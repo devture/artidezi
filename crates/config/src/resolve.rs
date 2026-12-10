@@ -19,7 +19,7 @@ use artidezi_contract::job::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::model::{Config, DeliveryMode, Effects, ForgeProvider};
+use crate::model::{AppSource, Config, DeliveryMode, Effects, ForgeProvider};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ResolveError {
@@ -210,6 +210,9 @@ pub struct ResolvedRepository {
     pub verification_recipe: Vec<RecipeStep>,
     pub allowed_paths: Option<Vec<String>>,
     pub tagging: Option<TaggingPolicy>,
+    /// Whether this is one of the project's app sources rather than one of its repositories.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_source: bool,
 }
 
 impl ResolvedProjectPolicy {
@@ -229,6 +232,26 @@ pub struct TaskSelection {
 }
 
 impl Config {
+    /// An app source as a policy freezes it: read-only, with nothing to run.
+    pub fn resolve_app_source(&self, id: &str, app: &AppSource) -> ResolvedRepository {
+        let forge = &self.forges[&app.forge];
+        ResolvedRepository {
+            forge: app.forge.clone(),
+            forge_provider: forge.provider,
+            forge_api_base_url: Some(forge.api_base_url.clone()),
+            forge_bot_login: Some(forge.bot_login.clone()),
+            remote: app.remote.clone(),
+            branch: app.branch.clone(),
+            description: format!("Source code of the application `{id}`"),
+            access: RepositoryAccess::ReadOnly,
+            setup_recipe: vec![],
+            verification_recipe: vec![],
+            allowed_paths: None,
+            tagging: None,
+            app_source: true,
+        }
+    }
+
     /// Resolves a project and the submitter's selections into a frozen policy snapshot. Assumes the
     /// configuration already passed [`crate::validate`], so cross-references exist.
     pub fn resolve_project(
@@ -280,6 +303,7 @@ impl Config {
                         verification_recipe: repo.verification_recipe.clone(),
                         allowed_paths: repo.allowed_paths.clone(),
                         tagging: repo.tagging.clone(),
+                        app_source: false,
                     },
                 )
             })

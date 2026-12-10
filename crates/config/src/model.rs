@@ -762,6 +762,36 @@ pub struct PullRequestDiscovery {
     #[serde(default, skip_serializing_if = "Retries::is_default")]
     pub retries: Retries,
     pub handlers: Vec<PullRequestHandler>,
+    /// Source code of applications that this project deploys, by the name of its checkout. Each
+    /// is given to the agent only for pull requests whose title matches, whatever their handler.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub app_sources: BTreeMap<String, AppSource>,
+}
+
+/// A read-only repository that assessments of matching pull requests get, with its tags.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppSource {
+    /// Regular expression matched against the forge title.
+    pub title_regex: String,
+    /// Name of an entry in `forges`.
+    pub forge: String,
+    /// Forge-specific repository path, for example `owner/name`.
+    pub remote: String,
+    /// The branch that is checked out.
+    pub branch: String,
+}
+
+impl PullRequestDiscovery {
+    /// The app sources that an assessment of a pull request with this title needs.
+    pub fn app_sources_for<'a>(
+        &'a self,
+        title: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a AppSource)> {
+        self.app_sources.iter().filter(move |(_, app)| {
+            regex::Regex::new(&app.title_regex).is_ok_and(|regex| regex.is_match(title))
+        })
+    }
 }
 
 /// Automatic retries. They neither count against `max_runs_per_pull_request` nor skip any gate.

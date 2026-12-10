@@ -261,6 +261,17 @@ impl Orchestrator {
     pub fn cache(&self, forge: &str, remote: &str) -> Result<artidezi_git::cache::BareCache> {
         open_cache(&self.caches_root, forge, remote)
     }
+
+    /// An app source's cache, apart from the others: it also holds the forge's tags, which the
+    /// caches that publication uses must not.
+    fn app_source_cache(
+        &self,
+        forge: &str,
+        remote: &str,
+    ) -> Result<artidezi_git::cache::BareCache> {
+        // No forge has this name, as forge names are plain names.
+        open_cache(&self.caches_root.join("@app-sources"), forge, remote)
+    }
 }
 
 /// Where the backoff of a forge's improvement issue requests is stored, beside the forge's own.

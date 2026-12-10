@@ -45,6 +45,12 @@ worker when that isolation is required. The application does not create a VM/con
 The shipped local scripted stack has a different, constrained topology described in the development
 guide; it is not Docker-in-Docker or a complete VM simulation.
 
+Code of an [app source](../user-guide/pr-discovery.md#source-code-of-your-own-applications) goes to
+the worker and model like that of a read-only repository, but only for pull requests whose title
+matches. Titles are untrusted: whoever can have a pull request assessed can select an app source, and
+the published assessment may describe it. The configured list bounds what can be selected, never to
+be written to.
+
 ## Credentials and transport
 
 | Credential | Location / authority |

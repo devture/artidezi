@@ -1934,6 +1934,14 @@ pub(super) fn projects(
             };
             write!(body, r#"<div class="repository-row"><a class="repository-link forge-link" href="{}" target="_blank" rel="noopener noreferrer">{}<span><strong>{}</strong><span>{}</span></span>{}</a><div class="repository-badges"><span class="badge repository-branch" title="Target branch">{}{}</span><span class="badge repository-access {access}" title="{note}">{}{label}</span></div></div>"#, e(&link), icon("forge"), e(id), e(&repo.remote), icon("external"), icon("branch"), e(&repo.branch), icon(symbol)).unwrap();
         }
+        for (id, app) in project
+            .pull_requests
+            .iter()
+            .flat_map(|discovery| &discovery.app_sources)
+        {
+            let link = repository_url(config, &app.forge, &app.remote);
+            write!(body, r#"<div class="repository-row"><a class="repository-link forge-link" href="{}" target="_blank" rel="noopener noreferrer">{}<span><strong>{}</strong><span>{}</span></span>{}</a><div class="repository-badges"><span class="badge repository-branch" title="Branch">{}{}</span><span class="badge repository-access read-only" title="Context only, for incoming changes whose title matches {}">{}App source</span></div></div>"#, e(&link), icon("forge"), e(id), e(&app.remote), icon("external"), icon("branch"), e(&app.branch), e(&app.title_regex), icon("eye")).unwrap();
+        }
         body.push_str("</div></article>");
     }
     body.push_str("</div></div>");

@@ -17,15 +17,17 @@ pub struct InputRefSpec<'a> {
 }
 
 /// Clones the snapshot bundle into `dest`, creates a local branch `branch` at `base_commit`, checks
-/// it out and adds every input ref under `refs/artidezi/inputs/<name>`. The result has no remotes.
+/// it out and adds every input ref under `refs/artidezi/inputs/<name>`. The result
+/// has the bundle's tags only with `tags`, and no remotes.
 pub fn prepare_checkout(
     snapshot_bundle: &Path,
     dest: &Path,
     branch: &str,
     base_commit: Oid,
     input_refs: &[InputRefSpec<'_>],
+    tags: bool,
 ) -> Result<Repository> {
-    bundle::clone_no_checkout(snapshot_bundle, dest)?;
+    bundle::clone_no_checkout(snapshot_bundle, dest, tags)?;
     let repo = Repository::open(dest)?;
     repo.find_commit(base_commit).map_err(|_| {
         GitError::Invalid(format!(

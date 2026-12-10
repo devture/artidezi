@@ -501,6 +501,40 @@ fn configured_scope_branch_identity_and_pending_checks_are_enforced() {
 }
 
 #[test]
+fn source_repositories_get_tokens_that_only_read_code() {
+    let fixture = fixture();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.actions_permission = true;
+        state.source_permissions_only = true;
+    }
+    // Such an installation does not suffice for a repository whose PRs ArtiDezi handles.
+    assert!(fixture.forge().verify_installation().is_err());
+    let forge = fixture
+        .forge()
+        .with_source_repositories(["Org/App".into()].into())
+        .unwrap();
+    forge.verify_installation().unwrap();
+    forge.git_credentials("org/app").unwrap().unwrap();
+    assert!(forge.actions_token("org/app").is_err());
+    assert!(forge.git_push_credentials("org/app").is_err());
+    let state = fixture.state.lock().unwrap();
+    assert!(
+        state
+            .token_permissions
+            .values()
+            .all(|p| *p == serde_json::json!({"metadata": "read", "contents": "read"}))
+    );
+    drop(state);
+    assert!(
+        fixture
+            .forge()
+            .with_source_repositories(["org/elsewhere".into()].into())
+            .is_err()
+    );
+}
+
+#[test]
 fn publication_is_explicit_and_read_tokens_stay_narrow() {
     let fixture = fixture();
     fixture.state.lock().unwrap().publication = true;

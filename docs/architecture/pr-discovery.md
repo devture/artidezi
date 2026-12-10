@@ -245,6 +245,20 @@ equivalent ones, then checks planned branches for open PRs before creating anoth
 checks. Retained open proposals therefore block both replacement routes. Human merges are observed without
 source-merge or tag effects. See [GitHub internals](github-integration.md#scoped-publication).
 
+### App sources
+
+Once all intake gates passed and an evaluation is certain, entries of `app_sources` whose
+`title_regex` matches the live title are fetched and frozen into the policy as read-only repositories
+marked `app_source`. They then travel like the project's repositories: a proposal revision fetches
+them again, and the worker checks them out and reports on them. Branch and tags are fetched into
+caches of their own (`@app-sources`), so that a forge's tags never enter the caches publication uses;
+refs that are gone upstream are pruned.
+
+A failed fetch follows the ordinary preparation path: a temporary failure is tried again, any other
+places an intake hold on that source that a new head releases. Nothing is queued and no budget is
+used. Delivery requires each frozen app source to equal the configured one, and every app source that
+the live title selects to be among the frozen ones.
+
 ### Adaptation merges
 
 A handler with `adaptation_action: merge` freezes that choice into the task's source identity, and the

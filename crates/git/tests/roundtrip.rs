@@ -280,6 +280,7 @@ fn full_round_trip() {
             commit: renovate_head,
             bundle_path: &input_bundle,
         }],
+        false,
     )
     .unwrap();
     assert_eq!(checkout.head().unwrap().target().unwrap(), base);
@@ -531,4 +532,80 @@ fn bundle_fetch_leaves_no_automatic_maintenance_behind() {
     let info = dest.path().join("objects/info");
     assert!(!info.join("commit-graph").exists());
     assert!(!info.join("commit-graphs").exists());
+}
+
+#[test]
+fn tags_reach_a_checkout_only_when_asked_for_and_follow_the_upstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let upstream_dir = root.join("upstream");
+    let upstream = Repository::init_opts(
+        &upstream_dir,
+        git2::RepositoryInitOptions::new().initial_head("main"),
+    )
+    .unwrap();
+    let first = commit_file(&upstream, "app.txt", "1\n", "First");
+    let tag = |name: &str, oid: Oid, annotated: bool| {
+        let object = upstream.find_object(oid, None).unwrap();
+        if annotated {
+            let signature = git2::Signature::now("Upstream", "up@invalid").unwrap();
+            upstream
+                .tag(name, &object, &signature, "release", true)
+                .unwrap();
+        } else {
+            upstream.tag_lightweight(name, &object, true).unwrap();
+        }
+    };
+    tag("v1", first, true);
+    tag("gone", first, false);
+    // A release off the branch, as of a maintenance branch that no longer exists.
+    let hotfix = commit_file(&upstream, "app.txt", "1.1\n", "Hotfix");
+    tag("v1.1", hotfix, false);
+    let first_commit = upstream.find_object(first, None).unwrap();
+    upstream
+        .reset(&first_commit, git2::ResetType::Hard, None)
+        .unwrap();
+    let head = commit_file(&upstream, "app.txt", "2\n", "Second");
+    tag("moved", first, false);
+
+    let cache = BareCache::open_or_init(&root.join("cache")).unwrap();
+    let refspecs = [
+        "+refs/heads/main:refs/heads/main",
+        "+refs/tags/*:refs/tags/*",
+    ];
+    let url = upstream_dir.to_str().unwrap();
+    cache.fetch_pruning(url, &refspecs, None).unwrap();
+    assert!(cache.resolve("refs/tags/gone").is_ok());
+    upstream.tag_delete("gone").unwrap();
+    tag("moved", head, false);
+    cache.fetch_pruning(url, &refspecs, None).unwrap();
+
+    let snapshot = root.join("snapshot.bundle");
+    bundle::create(cache.path(), &snapshot, &["refs/heads/main", "--tags"]).unwrap();
+    let with = prepare_checkout(&snapshot, &root.join("with"), "main", head, &[], true).unwrap();
+    let names = with.tag_names(None).unwrap();
+    let names: Vec<_> = names.iter().flatten().flatten().collect();
+    assert_eq!(names, ["moved", "v1", "v1.1"]);
+    for (name, oid) in [("moved", head), ("v1", first), ("v1.1", hotfix)] {
+        let reference = with.find_reference(&format!("refs/tags/{name}")).unwrap();
+        assert_eq!(reference.peel_to_commit().unwrap().id(), oid);
+    }
+    assert_eq!(with.head().unwrap().target().unwrap(), head);
+    assert!(with.remotes().unwrap().is_empty());
+    let without =
+        prepare_checkout(&snapshot, &root.join("without"), "main", head, &[], false).unwrap();
+    assert_eq!(without.tag_names(None).unwrap().len(), 0);
+
+    // A branch that is gone upstream is not taken from the cache.
+    upstream
+        .reference("refs/heads/other", head, true, "test")
+        .unwrap();
+    upstream.set_head("refs/heads/other").unwrap();
+    upstream
+        .find_reference("refs/heads/main")
+        .unwrap()
+        .delete()
+        .unwrap();
+    let _ = cache.fetch_pruning(url, &refspecs, None);
+    assert!(cache.resolve("refs/heads/main").is_err());
 }

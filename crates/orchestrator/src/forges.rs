@@ -166,13 +166,15 @@ fn github_binding(config: &Config, secrets: &SecretsDir, name: &str) -> Result<G
     let app = forge.github_app.as_ref().ok_or_else(|| {
         OrchestratorError::Invalid(format!("forge {name}: github_app is required"))
     })?;
-    let repositories = config
+    let mut repositories: BTreeSet<String> = config
         .projects
         .values()
         .flat_map(|p| p.repositories.values())
         .filter(|r| r.forge == name)
-        .map(|r| r.remote.clone())
+        .map(|r| r.remote.to_lowercase())
         .collect();
+    let source_repositories = app_source_repositories(config, name, &repositories);
+    repositories.extend(source_repositories.iter().cloned());
     let publication_repositories = config
         .projects
         .values()
@@ -203,6 +205,7 @@ fn github_binding(config: &Config, secrets: &SecretsDir, name: &str) -> Result<G
         &secrets.get(&forge.credential_ref)?,
         repositories,
     )?
+    .with_source_repositories(source_repositories)?
     .with_publication_repositories(publication_repositories)?
     .with_source_actions(
         source_action_repositories(config, name),
@@ -211,6 +214,23 @@ fn github_binding(config: &Config, secrets: &SecretsDir, name: &str) -> Result<G
     .with_source_actions_without_checks(source_actions_without_checks(config, name))?
     .with_adaptation_merges(adaptation_merge_repositories(config, name))?
     .with_issue_writes(issue_write_repositories(config, name))?)
+}
+
+/// Lowercased remotes on forge `name` that are app sources and no project's repository.
+fn app_source_repositories(
+    config: &Config,
+    name: &str,
+    project_repositories: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    config
+        .projects
+        .values()
+        .filter_map(|project| project.pull_requests.as_ref())
+        .flat_map(|discovery| discovery.app_sources.values())
+        .filter(|app| app.forge == name)
+        .map(|app| app.remote.to_lowercase())
+        .filter(|remote| !project_repositories.contains(remote))
+        .collect()
 }
 
 /// Writable remotes on forge `name` in projects whose handlers may merge their own adaptations.
@@ -333,6 +353,24 @@ mod tests {
         assert!(!without.approvals.permits(remote, "other-bot"));
         assert!(!without.merges.permits(remote, "other-bot"));
         assert!(source_merge_authors(&config, "forge-acme").permits(remote, "other-bot"));
+    }
+
+    #[test]
+    fn app_sources_are_source_only_unless_a_project_has_the_repository() {
+        let config = with_handlers_and(
+            &handler("bots", "authors: [renovate-bot]", "comment"),
+            "      app_sources:\n        shop: {title_regex: shop, forge: forge-acme, remote: Acme/Shop, branch: main}\n",
+        );
+        let of = |name: &str, project: &[&str]| {
+            app_source_repositories(
+                &config,
+                name,
+                &project.iter().map(|r| r.to_string()).collect(),
+            )
+        };
+        assert_eq!(of("forge-acme", &[]), ["acme/shop".to_owned()].into());
+        assert!(of("forge-acme", &["acme/shop"]).is_empty());
+        assert!(of("other", &[]).is_empty());
     }
 
     #[test]

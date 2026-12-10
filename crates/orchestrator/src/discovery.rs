@@ -811,7 +811,7 @@ impl Orchestrator {
         for repository in policy.repositories.values_mut() {
             repository.tagging = None;
         }
-        let bases = self.resolve_bases(&policy)?;
+        let mut bases = self.resolve_bases(&policy)?;
         let repository = &policy.repositories[&source.repository_id];
         let forge = self.forge(&repository.forge)?;
         let remote_ref = forge.merge_request_ref(&repository.remote, pull.number)?;
@@ -900,6 +900,15 @@ impl Orchestrator {
             hold.releases = vec![HoldRelease::NewHead];
             source.place_hold(hold);
             return Ok(None);
+        }
+        // Fetched only once an evaluation is certain: without one, the app source is not needed.
+        let mut app_sources = std::collections::BTreeMap::new();
+        if let Some(discovery) = &self.config.projects[&source.project].pull_requests {
+            for (id, app) in discovery.app_sources_for(&pull.title) {
+                let resolved = self.config.resolve_app_source(id, app);
+                bases.push(self.resolve_app_source(id, &resolved, self.forge(&app.forge)?)?);
+                app_sources.insert(id.clone(), resolved);
+            }
         }
         let temp = self
             .artifacts
@@ -1070,6 +1079,7 @@ impl Orchestrator {
             ci_snapshot,
             ci_logs,
         });
+        policy.repositories.extend(app_sources);
         let mut instructions = format!(
             "Assess source PR #{} in repository `{}`. Identify its own changes using the merge base of `refs/artidezi/inputs/source-pr` and the recorded target base, then assess integration with that target.\n\nSource title:\n{}\n\nSource description:\n{}",
             pull.number, source.repository_id, pull.title, pull.body

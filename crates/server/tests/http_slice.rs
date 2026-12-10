@@ -2679,6 +2679,7 @@ async fn ui_incoming_changes_filter_projects_and_paginate_without_scanning() {
         o.config.forges.get_mut("fake").unwrap().web_base_url =
             Some("http://127.0.0.1:3081".into());
         o.config.projects.get_mut("roles").unwrap().pull_requests = Some(PullRequestDiscovery {
+            app_sources: Default::default(),
             poll_interval_seconds: 600,
             settle_seconds: 0,
             max_runs_per_pull_request: 3,
@@ -5313,6 +5314,7 @@ fn enable_improvements(o: &mut Orchestrator) {
     };
     let project = o.config.projects.get_mut("roles").unwrap();
     project.pull_requests = Some(PullRequestDiscovery {
+        app_sources: Default::default(),
         poll_interval_seconds: 60,
         settle_seconds: 0,
         max_runs_per_pull_request: 2,

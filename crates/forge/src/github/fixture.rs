@@ -59,6 +59,8 @@ pub struct State {
     pub requests: Vec<Request>,
     pub overrides: BTreeMap<String, Reply>,
     pub issued: usize,
+    /// The installation only grants what app sources need.
+    pub source_permissions_only: bool,
     pub not_modified: usize,
     pub publication: bool,
     pub workflow_permission: bool,
@@ -128,6 +130,7 @@ impl Fixture {
             requests: vec![],
             overrides: BTreeMap::new(),
             issued: 0,
+            source_permissions_only: false,
             not_modified: 0,
             publication: false,
             workflow_permission: false,
@@ -335,6 +338,9 @@ fn reply(r: &Request, state: &mut State) -> Reply {
             } else {
                 permissions()
             };
+            if state.source_permissions_only {
+                granted = json!({"metadata":"read", "contents":"read"});
+            }
             if state.issue_write_permission {
                 granted["issues"] = json!("write");
             }
@@ -344,6 +350,7 @@ fn reply(r: &Request, state: &mut State) -> Reply {
             assert_eq!(r.body["repositories"], json!(["app"]));
             assert!(
                 r.body["permissions"] == permissions()
+                    || r.body["permissions"] == json!({"metadata":"read", "contents":"read"})
                     || (state.publication && r.body["permissions"] == write_permissions())
                     || (state.workflow_permission
                         && r.body["permissions"] == workflow_write_permissions())

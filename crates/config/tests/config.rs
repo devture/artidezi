@@ -237,6 +237,7 @@ fn discovery_is_optional_and_handlers_are_explicit_and_ordered() {
         .get_mut(&project_name)
         .unwrap()
         .pull_requests = Some(PullRequestDiscovery {
+        app_sources: Default::default(),
         poll_interval_seconds: 60,
         settle_seconds: 10,
         max_runs_per_pull_request: 3,
@@ -779,6 +780,7 @@ fn publication_requires_both_a_handler_opt_in_and_project_effect() {
         .clone();
     project.effects.merge_source_merge_request_on_safe_verdict = false;
     project.pull_requests = Some(PullRequestDiscovery {
+        app_sources: Default::default(),
         poll_interval_seconds: 60,
         settle_seconds: 0,
         max_runs_per_pull_request: 3,
@@ -855,6 +857,7 @@ fn github_merge_handler_config() -> artidezi_config::Config {
     project.effects.publish_adaptation_merge_requests = true;
     project.effects.merge_source_merge_request_on_safe_verdict = true;
     project.pull_requests = Some(PullRequestDiscovery {
+        app_sources: Default::default(),
         poll_interval_seconds: 60,
         settle_seconds: 0,
         max_runs_per_pull_request: 3,
@@ -1576,6 +1579,7 @@ fn improvements_have_defaults_and_validate_repositories_and_handlers() {
 
     let project = config.projects.get_mut(&name).unwrap();
     project.pull_requests = Some(PullRequestDiscovery {
+        app_sources: Default::default(),
         poll_interval_seconds: 60,
         settle_seconds: 10,
         max_runs_per_pull_request: 3,
@@ -1688,4 +1692,39 @@ fn improvements_have_defaults_and_validate_repositories_and_handlers() {
     assert!(policy.improvements.is_none());
     let schema = serde_json::to_string(&schemars::schema_for!(artidezi_config::Config)).unwrap();
     assert!(schema.contains("max_open_fix_prs"));
+}
+
+#[test]
+fn app_sources_are_checked_like_repositories() {
+    let parse = |app: &str| {
+        let yaml = include_str!("fixtures/valid.yaml");
+        artidezi_config::parse(&format!(
+            "{yaml}    pull_requests:\n      poll_interval_seconds: 60\n      settle_seconds: 0\n      max_runs_per_pull_request: 1\n      max_active_tasks: 1\n      repositories: [ansible-role-notes]\n      app_sources: {{{app}}}\n      handlers:\n        - {{id: bots, authors: [bot], action: assess, require_successful_checks: false, instructions: Assess.}}\n"
+        ))
+    };
+    let shop = "shop: {title_regex: '/shop ', forge: forge-acme, remote: acme/shop, branch: main}";
+    let config = parse(shop).unwrap();
+    let discovery = config
+        .projects
+        .values()
+        .find_map(|p| p.pull_requests.as_ref())
+        .unwrap();
+    assert_eq!(
+        discovery
+            .app_sources_for("Update registry.example.org/shop to v2")
+            .count(),
+        1
+    );
+    assert_eq!(discovery.app_sources_for("Update shops").count(), 0);
+    for (from, to, problem) in [
+        ("shop:", "ansible-role-notes:", "must be plain"),
+        ("'/shop '", "'('", "title_regex"),
+        ("'/shop '", "''", "title_regex"),
+        ("forge-acme", "missing", "does not exist"),
+        ("acme/shop", "Acme/ansible-role-notes", "appears twice"),
+        ("branch: main", "branch: ''", "mandatory"),
+    ] {
+        let error = format!("{:?}", parse(&shop.replace(from, to)).unwrap_err());
+        assert!(error.contains(problem), "{to}: {error}");
+    }
 }

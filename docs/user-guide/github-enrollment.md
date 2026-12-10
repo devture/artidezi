@@ -33,7 +33,8 @@ Store the complete unencrypted RSA PEM in the controller's secrets directory as 
 readable only by the service and its administrator. Client ID, installation ID and bot login are
 non-secret configuration. The installation account may differ from the account that registered the
 App. The controller signs App JWTs and renews installation tokens automatically; each token is
-restricted to one configured repository. Reads always request the five read permissions below;
+restricted to one configured repository. Reads always request the five read permissions below
+(two for [app sources](pr-discovery.md#source-code-of-your-own-applications));
 publication uses a separate token with Contents and Pull requests write.
 
 Before starting or restarting discovery:
@@ -111,6 +112,13 @@ still issues tokens for one explicitly configured repository at a time and verif
 scope. Installation access does not automatically enroll repositories or schedule work. The App key
 itself has authority across the wider installation, including future repositories when All repositories
 is selected. Add context repositories explicitly if the worker needs their snapshots.
+
+An App installed only on repositories that are
+[app sources](pr-discovery.md#source-code-of-your-own-applications) needs just Metadata and Contents
+read. An App has the same permissions wherever it is installed, so use a separate one to keep write
+access away from an account whose code ArtiDezi should only read. A repository that some project also
+lists under `repositories` needs the permissions above.
+
 Organization/account permissions and Administration are not needed. Issues read is needed only for
 Attention's observation of issues, pull requests and comments, which uses its own one-repository
 token with Metadata, Issues and Pull requests read; without it, observation reports the repository

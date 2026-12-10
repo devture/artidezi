@@ -24,6 +24,7 @@ fn watch(w: &mut World) {
         .get_mut("roles")
         .unwrap()
         .pull_requests = Some(PullRequestDiscovery {
+        app_sources: Default::default(),
         poll_interval_seconds: 60,
         settle_seconds: 0,
         max_runs_per_pull_request: 2,

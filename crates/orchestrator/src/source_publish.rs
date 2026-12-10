@@ -763,6 +763,10 @@ impl Orchestrator {
             }
         }
         for (id, repo) in &policy.repositories {
+            // It grants nothing; only a verdict that rests on it needs it to be current.
+            if repo.app_source {
+                continue;
+            }
             let current = project
                 .repositories
                 .get(id)
@@ -842,6 +846,27 @@ impl Orchestrator {
         {
             return Err(outdated(
                 "source identity, routing, title, state or draft status changed; evaluate again",
+            ));
+        }
+        let discovery = self.config.projects[&task.project]
+            .pull_requests
+            .as_ref()
+            .unwrap();
+        if policy.repositories.iter().any(|(id, repo)| {
+            repo.app_source
+                && !discovery.app_sources.get(id).is_some_and(|app| {
+                    self.config.forges.contains_key(&app.forge)
+                        && self.config.resolve_app_source(id, app) == *repo
+                })
+        }) {
+            return Err(outdated("app source removed or changed; evaluate again"));
+        }
+        if discovery
+            .app_sources_for(&current.title)
+            .any(|(id, _)| !policy.repositories.get(id).is_some_and(|r| r.app_source))
+        {
+            return Err(outdated(
+                "the evaluation lacked an app source that this change needs; evaluate again",
             ));
         }
         if current.head_commit != source.input.commit {
@@ -2010,6 +2035,7 @@ pub(crate) mod tests {
             verification_recipe: vec![],
             allowed_paths: None,
             tagging: None,
+            app_source: false,
         }
     }
 

@@ -133,8 +133,8 @@ pub fn fetch(
 }
 
 /// Clones a bundle into a fresh directory without checking anything out and without leaving a
-/// remote behind. Callers create the branch and checkout afterwards.
-pub fn clone_no_checkout(bundle_path: &Path, dest: &Path) -> Result<()> {
+/// remote behind. The bundle's tags are kept only with `tags`. Callers create the branch and checkout afterwards.
+pub fn clone_no_checkout(bundle_path: &Path, dest: &Path, tags: bool) -> Result<()> {
     let parent = dest
         .parent()
         .ok_or_else(|| GitError::Invalid("clone destination has no parent".into()))?;
@@ -145,18 +145,12 @@ pub fn clone_no_checkout(bundle_path: &Path, dest: &Path) -> Result<()> {
     let dest_str = dest
         .to_str()
         .ok_or_else(|| GitError::Invalid("clone destination is not UTF-8".into()))?;
-    run_git(
-        parent,
-        &[
-            "clone",
-            "--quiet",
-            "--no-checkout",
-            "--no-tags",
-            bundle,
-            dest_str,
-        ],
-        None,
-    )?;
+    let mut args = vec!["clone", "--quiet", "--no-checkout"];
+    if !tags {
+        args.push("--no-tags");
+    }
+    args.extend([bundle, dest_str]);
+    run_git(parent, &args, None)?;
     run_git(dest, &["remote", "remove", "origin"], None)?;
     Ok(())
 }

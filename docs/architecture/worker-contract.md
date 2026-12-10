@@ -26,7 +26,7 @@ artidezi schema improvements
 | Series bundles/patches/logs | Supervisor → controller | Candidate changes and supporting evidence |
 | `improvements.json` | Agent → controller through supervisor | Optional [improvement findings](improvements.md), only for jobs that offer them |
 
-New jobs carry schema version 6; stored jobs of versions 1 to 5 remain supported. Version 2 permits a
+New jobs carry schema version 7; stored jobs of versions 1 to 6 remain supported. Version 2 permits a
 revision without `previous_attempt` artifacts when the prior execution returned no record; version 1
 retains its requirement for them. Version 3 permits the `retry_later` outcome, whose result carries a
 `retry_reason`. Version 4 also requires a `retry_hint` of `soon` or `slow` there; without one, as in
@@ -35,6 +35,8 @@ instructions, the runaway limit, the repositories that may receive issues and an
 snapshot of the label's open issues (at most 100 per repository, 2 KiB of each body and 64 KiB in
 total). Version 6 adds the label's issues closed in the last 180 days without a fix to that snapshot
 (`closed` with their `closed_at`, at most 50 per repository, 96 KiB in total with the open ones).
+Version 7 permits `includes_tags` on a read-only repository: its bundle also carries the repository's
+tags, and the checkout has them. Other checkouts have no tags.
 Result and attempt records still use version 1: a result can only use what its job
 allows. The findings document `improvements.json` (version 1) holds `new` and `covered` entries and
 is limited to 256 KiB, the job's runaway limit, its repositories and its snapshot: `covered` names
@@ -50,6 +52,7 @@ instructions, the rules and format of `improvements.json`, and the frozen issue 
 untrusted forge data. Version 18 adds the section of [fix tasks](improvements.md#fix-tasks): one
 focused change, anchors located again on the current base, and `approve_untouched` meaning that the
 issue no longer applies; the finding and the issue's current text come as untrusted task data.
+Version 26 explains an [app source](pr-discovery.md#app-sources) beside its repository.
 Project instructions are
 frozen in the resolved policy and cannot
 expand structured repository access or effect permissions.
