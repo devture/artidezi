@@ -194,6 +194,20 @@ It doesn't need the orchestrator's configuration or any forge credential.
 
 The worker doesn't isolate itself from the network or the host. [Enforce that outside it](../architecture/security-and-storage.md), for example with a VM and its firewall.
 
+### Claude Code startup on Linux
+
+Starting with 2.1.339, Claude Code's ahead-of-time builds require a stack limit of at least
+540 KB. On Linux, startup can also fail with `vm.overcommit_memory=2` (strict overcommit)
+or with some data-segment limits below 7 GB.
+See the [Claude Code 2.1.339 release notes](https://github.com/anthropics/claude-code/releases/tag/v2.1.339).
+
+If the worker service or container sets custom process limits, check the effective stack and
+data-segment limits in its launch environment (`ulimit -s` and `ulimit -d` in Bash) and check
+the worker host's overcommit mode (`cat /proc/sys/vm/overcommit_memory`). If the stack limit is
+below the minimum, raise it in the service or container configuration, for example to 1 MiB.
+Run `claude --version` with the same limits and Linux environment the worker will use to verify
+that the harness starts before running an attempt.
+
 ## First task
 
 From any machine that can reach the orchestrator:

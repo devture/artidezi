@@ -123,6 +123,12 @@ The default image contains a static musl binary, CA certificates and Git on Ubun
 that the binary needs no ELF interpreter or shared libraries. The Compose `development` stage adds Python
 for the scripted worker and installs the pinned Pi coding agent and Claude Code. A standalone worker still needs its
 selected harness and verification tools.
+
+The development image's Claude Code pin uses an ahead-of-time build that requires at least
+540 KB of stack. If you run development workers with custom limits, check the effective
+limits and run `claude --version` under those limits. See [Claude Code startup on Linux](../user-guide/installing.md#claude-code-startup-on-linux)
+for the stack, data-segment and host overcommit checks.
+
 UI assets are embedded in the executable; serving the UI does not require Node or an asset directory.
 The logo and favicon share the SVG in [branding assets](../../assets/branding/README.md).
 Their URLs contain the SHA-256 of their embedded content. Matching assets use one-year immutable
