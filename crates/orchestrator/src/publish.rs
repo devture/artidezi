@@ -26,6 +26,19 @@ use git2::Oid;
 use crate::source_publish::{inline_code, limited, plain_note};
 use crate::{Orchestrator, OrchestratorError, Result};
 
+fn publish_ref(attempt_id: &str, collection: &RepositoryCollection) -> String {
+    format!("refs/artidezi/publish/{attempt_id}/{}", collection.id)
+}
+
+/// What an attempt last planned to push to a repository.
+struct ManualPlan {
+    head: CommitSha,
+    cache_ref: String,
+    /// The target's head that the commits build on. Older releases did not record it, and always
+    /// built on the base that the attempt started from.
+    base: Option<String>,
+}
+
 fn policy_of(task: &Task) -> Result<ResolvedProjectPolicy> {
     serde_json::from_str(&task.policy_snapshot)
         .map_err(|e| OrchestratorError::Invalid(e.to_string()))
@@ -350,7 +363,7 @@ impl Orchestrator {
             .collect::<Result<_>>()?;
         let created = recreate(cache.repo(), base, &oids, &self.bot)?;
         let head = *created.last().expect("non-empty series");
-        let refname = format!("refs/artidezi/publish/{attempt_id}/{}", collection.id);
+        let refname = publish_ref(attempt_id, collection);
         cache.set_ref(&refname, head, "publish")?;
         Ok((CommitSha(head.to_string()), refname))
     }
@@ -361,17 +374,32 @@ impl Orchestrator {
         collection: &RepositoryCollection,
         attempt_id: &str,
     ) -> Result<(CommitSha, String)> {
+        let (_, head) = self.rebase_in_cache(resolved, collection)?;
+        let refname = publish_ref(attempt_id, collection);
+        self.cache(&resolved.forge, &resolved.remote)?.set_ref(
+            &refname,
+            head,
+            "publish rebased",
+        )?;
+        Ok((CommitSha(head.to_string()), refname))
+    }
+
+    /// Re-creates the series on the current target without pointing a ref at it. Returns the
+    /// target's head and the new head.
+    fn rebase_in_cache(
+        &self,
+        resolved: &ResolvedRepository,
+        collection: &RepositoryCollection,
+    ) -> Result<(Oid, Oid)> {
         let cache = self.cache(&resolved.forge, &resolved.remote)?;
         let forge = self.forge(&resolved.forge)?;
         let series = collection.series.as_ref().expect("validated series");
-        let base = forge.branch_head(&resolved.remote, &resolved.branch)?;
         cache.fetch(
             &forge.clone_url(&resolved.remote),
             &[&format!("+refs/heads/{0}:refs/heads/{0}", resolved.branch)],
             forge.git_credentials(&resolved.remote)?.as_ref(),
         )?;
-        let base =
-            Oid::from_str(base.as_str()).map_err(|e| OrchestratorError::Invalid(e.to_string()))?;
+        let base = cache.resolve(&format!("refs/heads/{}", resolved.branch))?;
         let oids: Vec<Oid> = series
             .commits
             .iter()
@@ -380,10 +408,7 @@ impl Orchestrator {
             })
             .collect::<Result<_>>()?;
         let created = recreate_rebased(cache.repo(), base, &oids, &self.bot)?;
-        let head = *created.last().expect("non-empty series");
-        let refname = format!("refs/artidezi/publish/{attempt_id}/{}", collection.id);
-        cache.set_ref(&refname, head, "publish rebased")?;
-        Ok((CommitSha(head.to_string()), refname))
+        Ok((base, *created.last().expect("non-empty series")))
     }
 
     fn push(&self, resolved: &ResolvedRepository, refspec: &str, expected_head: Oid) -> Result<()> {
@@ -483,6 +508,15 @@ impl Orchestrator {
                         return Ok(());
                     }
                 }
+                // The same goes for a target that moved in a way the changes conflict with.
+                if changed.len() > 1 {
+                    for collection in &changed {
+                        let id = collection.id.as_str();
+                        if self.manual_plan(task, attempt, id)?.is_none() {
+                            self.rebase_in_cache(&policy.repositories[id], collection)?;
+                        }
+                    }
+                }
                 for collection in &changed {
                     let protected = protected.contains(collection.id.as_str());
                     if !self.publish_merge_request(
@@ -521,35 +555,85 @@ impl Orchestrator {
             .collect())
     }
 
-    /// Recorded before any push, so that a retry reuses the same commits and recognizes them.
-    /// The last value tells whether an earlier try already planned this publication.
+    fn manual_plan(
+        &self,
+        task: &Task,
+        attempt: &Attempt,
+        repository: &str,
+    ) -> Result<Option<ManualPlan>> {
+        Ok(self
+            .db
+            .list_events(&task.id)?
+            .iter()
+            .rev()
+            .filter(|event| {
+                event.kind == "manual_publication.planned"
+                    && event.attempt_id.as_deref() == Some(&attempt.id)
+                    && event.payload["repository"] == repository
+            })
+            .find_map(|event| {
+                let field = |name: &str| event.payload[name].as_str().map(str::to_owned);
+                Some(ManualPlan {
+                    head: CommitSha(field("head")?),
+                    cache_ref: field("cache_ref")?,
+                    base: field("base"),
+                })
+            }))
+    }
+
+    /// Re-creates the series on the current target. Recorded before any push, so that a retry
+    /// reuses the same commits and recognizes them. Commits that the proposal branch does not
+    /// hold are planned anew once the target moved: the forge may refuse outdated ones.
     fn plan_manual_publication(
         &mut self,
         task: &Task,
         attempt: &Attempt,
         resolved: &ResolvedRepository,
         collection: &RepositoryCollection,
-    ) -> Result<(CommitSha, String, bool)> {
-        let previous = self.db.list_events(&task.id)?.into_iter().find(|event| {
-            event.kind == "manual_publication.planned"
-                && event.attempt_id.as_deref() == Some(&attempt.id)
-                && event.payload["repository"] == collection.id.as_str()
-        });
-        if let Some(event) = previous {
-            let field = |name: &str| event.payload[name].as_str().map(str::to_owned);
-            if let (Some(head), Some(cache_ref)) = (field("head"), field("cache_ref")) {
-                return Ok((CommitSha(head), cache_ref, true));
+        previous: Option<ManualPlan>,
+    ) -> Result<(CommitSha, String)> {
+        if let Some(plan) = previous {
+            let forge = self.forge(&resolved.forge)?;
+            let pushed = forge
+                .branch_head_optional(&resolved.remote, &source_branch(&task.id))?
+                .is_some_and(|head| head == plan.head);
+            let base = plan
+                .base
+                .as_deref()
+                .unwrap_or(collection.base_commit.as_str());
+            if pushed
+                || forge
+                    .branch_head(&resolved.remote, &resolved.branch)?
+                    .as_str()
+                    == base
+            {
+                // An interrupted later plan may have left the ref at commits it did not record.
+                let head = Oid::from_str(plan.head.as_str())
+                    .map_err(|e| OrchestratorError::Invalid(e.to_string()))?;
+                self.cache(&resolved.forge, &resolved.remote)?.set_ref(
+                    &plan.cache_ref,
+                    head,
+                    "publish planned",
+                )?;
+                return Ok((plan.head, plan.cache_ref));
             }
         }
-        let (head, cache_ref) = self.recreate_in_cache(resolved, collection, &attempt.id)?;
+        let (base, head) = self.rebase_in_cache(resolved, collection)?;
+        let cache_ref = publish_ref(&attempt.id, collection);
+        self.cache(&resolved.forge, &resolved.remote)?.set_ref(
+            &cache_ref,
+            head,
+            "publish rebased",
+        )?;
+        let head = CommitSha(head.to_string());
         self.db.record_event(
             Some(&task.id),
             Some(&attempt.id),
             "orchestrator",
             "manual_publication.planned",
-            serde_json::json!({"repository": collection.id, "head": head, "cache_ref": cache_ref}),
+            serde_json::json!({"repository": collection.id, "base": base.to_string(), "head": head, "cache_ref": cache_ref}),
         )?;
-        Ok((head, cache_ref, false))
+        Ok((head, cache_ref))
     }
 
     /// Remember a proposal's text before replacing it, so that a retry replaces only that text and
@@ -682,11 +766,18 @@ impl Orchestrator {
             return Ok(false);
         }
 
-        let (new_head, publish_ref, planned_before) =
-            self.plan_manual_publication(task, attempt, &resolved, collection)?;
+        let plan = self.manual_plan(task, attempt, collection.id.as_str())?;
+        let planned_before = plan.is_some();
         // Delivery of another repository failed after this one was published, which was checked
         // above. Its proposal belongs to its reviewers now, including its title and description.
-        if self.published_by_attempt(task, attempt, collection.id.as_str(), new_head.as_str())? {
+        if let Some(plan) = &plan
+            && self.published_by_attempt(
+                task,
+                attempt,
+                collection.id.as_str(),
+                plan.head.as_str(),
+            )?
+        {
             return Ok(true);
         }
         // An earlier try may have created the proposal without learning so. If someone merged or
@@ -704,6 +795,8 @@ impl Orchestrator {
                 )));
             }
         }
+        let (new_head, publish_ref) =
+            self.plan_manual_publication(task, attempt, &resolved, collection, plan)?;
         let (title, body) = match &policy.improvement_fix {
             Some(fix) => (
                 crate::fix_tasks::fix_title(fix),

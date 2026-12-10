@@ -86,6 +86,33 @@ fn rebased_recreation_applies_a_clean_series_to_a_new_base() {
 }
 
 #[test]
+fn rebased_recreation_refuses_to_follow_a_rename_to_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let base = commit_file(&repo, "README.md", "one\ntwo\nthree\n", "Base");
+    let patch = commit_file(&repo, "README.md", "one\ntwo\nthree\nfour\n", "Adapt");
+    repo.reference("refs/heads/target", base, true, "target")
+        .unwrap();
+    repo.set_head("refs/heads/target").unwrap();
+    repo.reset(
+        repo.find_commit(base).unwrap().as_object(),
+        git2::ResetType::Hard,
+        None,
+    )
+    .unwrap();
+    let mut index = repo.index().unwrap();
+    index.remove_path(Path::new("README.md")).unwrap();
+    index.write().unwrap();
+    let target = commit_file(&repo, "protected.md", "one\ntwo\nthree\n", "Rename");
+    let bot = Identity {
+        name: "ArtiDezi".into(),
+        email: "bot@invalid".into(),
+    };
+    let error = recreate_rebased(&repo, target, &[patch], &bot).unwrap_err();
+    assert!(error.to_string().contains("renamed"), "{error}");
+}
+
+#[test]
 fn push_lease_refuses_a_stale_head_and_an_unexpected_existing_branch() {
     let dir = tempfile::tempdir().unwrap();
     let source = Repository::init_opts(

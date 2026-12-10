@@ -321,6 +321,18 @@ impl Orchestrator {
             .map_err(|_| invalid("cannot inspect publication repository identity"))?;
         let receipts = self.db.list_merge_requests(&task.id)?;
         for plan in plans {
+            // An attempt plans anew only when its earlier commits never reached the branch.
+            if plan.kind == "manual_publication.planned"
+                && plan.attempt_id.is_some()
+                && events.iter().any(|later| {
+                    later.id > plan.id
+                        && later.kind == plan.kind
+                        && later.attempt_id == plan.attempt_id
+                        && later.payload["repository"] == plan.payload["repository"]
+                })
+            {
+                continue;
+            }
             let repository = plan.payload["repository"]
                 .as_str()
                 .ok_or_else(|| invalid("publication plan has no repository"))?;

@@ -77,6 +77,9 @@ the recorded reason rather than treating every such task as a model failure.
 When delivery of a merge-request task's valid proposal failed, **Retry publication** delivers the same
 result again without another worker run; what was already published is checked first.
 
+If the target branch moved while the agent worked, ArtiDezi puts the proposal on its current state.
+Changes that conflict with it need you: ask for a revision, which starts from the current target.
+
 Checks come from the project's repository recipes. The worker supervisor runs setup commands before
 the agent and verification commands after it. The orchestrator validates their records and blocks
 publication when required checks fail; it does not execute repository commands itself. A command can

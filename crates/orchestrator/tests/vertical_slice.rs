@@ -1799,6 +1799,112 @@ fn automerge_waits_for_green_checks_and_tags() {
 }
 
 #[test]
+fn manual_publication_builds_on_the_target_that_moved_meanwhile() {
+    for conflicting in [false, true] {
+        let mut w = World::new();
+        let task = w
+            .orchestrator
+            .create_manual_task(
+                "roles",
+                "Do the thing: record a change.",
+                "slavi",
+                &TaskSelection::default(),
+            )
+            .unwrap();
+        let repo = w.forge.ensure_repository("org/role").unwrap();
+        let base = repo.refname_to_id("refs/heads/main").unwrap();
+        // Files that only a person may change through ArtiDezi are none of this task's changes.
+        let target = if conflicting {
+            seed(&repo, Some(base), "CHANGES.md", "other\n", "Conflict")
+        } else {
+            seed_check_workflow(&repo, base)
+        };
+        let script = w.script("agent.sh", &proposal_script(false));
+        assert_eq!(w.work(&script), AttemptState::Valid);
+
+        let state = w.orchestrator.db.get_task(&task.id).unwrap().state;
+        let mrs = w.orchestrator.db.list_merge_requests(&task.id).unwrap();
+        if conflicting {
+            assert_eq!(state, TaskState::NeedsHuman);
+            assert!(mrs.is_empty());
+            let branch = format!("refs/heads/artidezi/{}", task.id);
+            assert!(repo.refname_to_id(&branch).is_err());
+        } else {
+            assert_eq!(state, TaskState::AwaitingReview);
+            let head = repo
+                .find_commit(Oid::from_str(&mrs[0].head_commit).unwrap())
+                .unwrap();
+            assert_eq!(head.parent_id(0).unwrap(), target);
+            let tree = head.tree().unwrap();
+            assert!(tree.get_name("CHANGES.md").is_some());
+            assert!(tree.get_name(".github").is_some());
+        }
+    }
+}
+
+#[test]
+fn a_publication_retry_replans_commits_that_never_reached_the_forge() {
+    for pushed in [false, true] {
+        let mut w = World::new();
+        let task = w
+            .orchestrator
+            .create_manual_task(
+                "roles",
+                "Do the thing: record a change.",
+                "slavi",
+                &TaskSelection::default(),
+            )
+            .unwrap();
+        w.forge().fail_next_create("org/role");
+        let script = w.script("agent.sh", &proposal_script(false));
+        assert_eq!(w.work(&script), AttemptState::Valid);
+        let repo = w.forge.ensure_repository("org/role").unwrap();
+        let branch = format!("refs/heads/artidezi/{}", task.id);
+        let first = repo.refname_to_id(&branch).unwrap();
+        if !pushed {
+            // As if the forge had refused the push.
+            repo.find_reference(&branch).unwrap().delete().unwrap();
+        }
+        let base = repo.refname_to_id("refs/heads/main").unwrap();
+        let target = seed(
+            &repo,
+            Some(base),
+            "OTHER.md",
+            "other\n",
+            "Concurrent change",
+        );
+
+        let task = w.orchestrator.retry_publication(&task.id, "slavi").unwrap();
+
+        assert_eq!(task.state, TaskState::AwaitingReview);
+        let head = repo.refname_to_id(&branch).unwrap();
+        let plans = events_named(&w, &task.id, "manual_publication.planned").len();
+        if pushed {
+            assert_eq!((head, plans), (first, 1));
+        } else {
+            let parent = repo.find_commit(head).unwrap().parent_id(0).unwrap();
+            assert_eq!((parent, plans), (target, 2));
+        }
+        let mrs = w.orchestrator.db.list_merge_requests(&task.id).unwrap();
+        assert_eq!(mrs.len(), 1);
+        assert_eq!(mrs[0].head_commit, head.to_string());
+
+        // Commits that were planned but never pushed don't keep the branch after the merge.
+        let head = artidezi_contract::common::CommitSha(head.to_string());
+        w.forge
+            .merge(
+                "org/role",
+                mrs[0].number,
+                &head,
+                artidezi_forge::MergeMethod::Merge,
+            )
+            .unwrap();
+        w.orchestrator.reconcile_task(&task.id).unwrap();
+        assert!(repo.refname_to_id(&branch).is_err());
+    }
+}
+
+#[test]
 fn direct_push_lands_immediately_and_refuses_a_moved_target() {
     let mut w = World::new();
     let selection = TaskSelection {

@@ -7,7 +7,10 @@
 //! content is never checked out to a filesystem and the agent's own commit objects never reach a
 //! forge.
 
-use git2::{Oid, Repository, TreeWalkMode, TreeWalkResult};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use git2::{Oid, Repository, Tree, TreeWalkMode, TreeWalkResult};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
 use crate::{GitError, Identity, Result};
@@ -165,8 +168,24 @@ pub fn recreate(
     Ok(created)
 }
 
+fn changed_paths(repo: &Repository, old: &Tree, new: &Tree) -> Result<BTreeSet<PathBuf>> {
+    let diff = repo.diff_tree_to_tree(Some(old), Some(new), None)?;
+    Ok(diff
+        .deltas()
+        .flat_map(|delta| {
+            [delta.old_file().path(), delta.new_file().path()]
+                .into_iter()
+                .flatten()
+                .map(Path::to_path_buf)
+                .collect::<Vec<_>>()
+        })
+        .collect())
+}
+
 /// Replays a commit series as a clean three-way merge on top of a newer base.
-/// Returns an error when any commit conflicts; nothing is checked out.
+/// Returns an error when any commit conflicts, or would change a path that the original does not:
+/// a rename on the newer base can redirect a change, and paths were checked on the original.
+/// Nothing is checked out.
 pub fn recreate_rebased(
     repo: &Repository,
     base: Oid,
@@ -191,6 +210,12 @@ pub fn recreate_rebased(
             )));
         }
         let tree = repo.find_tree(index.write_tree_to(repo)?)?;
+        let intended = changed_paths(repo, &original_parent.tree()?, &original.tree()?)?;
+        if !changed_paths(repo, &parent.tree()?, &tree)?.is_subset(&intended) {
+            return Err(GitError::Conflict(format!(
+                "commit {oid} does not apply cleanly on top of {base}: files it changes were renamed"
+            )));
+        }
         let message = original.message_raw().unwrap_or("");
         let new_oid = repo.commit(None, &signature, &signature, message, &tree, &[&parent])?;
         parent = repo.find_commit(new_oid)?;

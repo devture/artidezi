@@ -57,7 +57,10 @@ tasks cannot be reopened through revision.
 [Fix tasks](improvements.md#fix-tasks) (kind `improvement`) revise the same way, and maintenance
 also revises an open fix PR that no longer merges cleanly into its moved target, at most twice.
 
-Accepted commits are recreated with the controller's bot identity in its bare Git cache. Before
+Accepted commits are recreated with the controller's bot identity in its bare Git cache, for proposals
+on the target's current head. If they conflict with it, or a rename there would make them change other
+files, the task goes to a person. Verification ran on the recorded base, so only the proposal's own
+checks cover the result. Before
 updating a proposal, the controller checks forge ownership and expected branch head. Changed foreign
 branches, already merged proposals and moved direct-push targets are not blindly overwritten.
 Ordinary delivery creates one PR per changed writable repository; direct fast-forward delivery is
@@ -97,7 +100,8 @@ survive restarts. Before any effect, a retry returns the task to `working` and r
 `delivery.retry_started`; a crash after that is the next interrupted delivery, scheduled at startup.
 
 A retry runs the ordinary outcome code again: frozen plans, current gates, then lookups. A moved head
-leads to a fresh assessment. A planned approval or merge names its commit and cannot act on another
+leads to a fresh assessment. For manual and fix tasks, planned commits that the proposal branch does not
+hold are planned again if the target moved since. A planned approval or merge names its commit and cannot act on another
 one; a proposal whose receipt was lost is recorded only if it equals its plan, and then closed as
 superseded. Once an attempt published a proposal, its retries only check it, without pushing or
 editing; a proposal that is already merged or closed is never recreated. An update of an existing
