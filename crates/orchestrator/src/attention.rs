@@ -475,6 +475,7 @@ mod tests {
             target_conflict: None,
             target_conflict_waived_head: None,
             reevaluations: Reevaluations::default(),
+            queued_run_task_id: None,
         }
     }
 

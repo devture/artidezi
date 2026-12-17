@@ -1263,6 +1263,7 @@ async fn navigation_counts_follow_authenticated_pages_and_project_grants() {
             target_conflict: None,
             target_conflict_waived_head: None,
             reevaluations: Default::default(),
+            queued_run_task_id: None,
         })
         .unwrap();
     }
@@ -2721,6 +2722,7 @@ async fn ui_incoming_changes_filter_projects_and_paginate_without_scanning() {
                 target_conflict: None,
                 target_conflict_waived_head: None,
                 reevaluations: Default::default(),
+                queued_run_task_id: None,
             };
             o.db.save_pull_request_source(&source).unwrap();
         }
@@ -5252,6 +5254,7 @@ async fn coverage_preview_reports_what_each_user_can_stop_watching() {
             target_conflict: None,
             target_conflict_waived_head: None,
             reevaluations: Default::default(),
+            queued_run_task_id: None,
         })
         .unwrap();
     }

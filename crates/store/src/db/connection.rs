@@ -382,6 +382,35 @@ impl ConnectionDb {
         Ok(())
     }
 
+    /// Cancels a source task's attempt only while it is still queued, closes the task and saves the
+    /// source in one transaction. Changes nothing and returns `false` once a worker leased it.
+    pub fn withdraw_queued_source_task(
+        &mut self,
+        attempt: &Attempt,
+        actor: &str,
+        source: &TrackedPullRequest,
+    ) -> Result<bool> {
+        if attempt.state != AttemptState::Queued {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction()?;
+        // Conditional on the queued state, so a lease taken since `attempt` was read wins.
+        match Self::transition_attempt(
+            &tx,
+            attempt,
+            AttemptState::Cancelled,
+            actor,
+            serde_json::json!({}),
+        ) {
+            Err(StoreError::InvalidTransition { .. }) => return Ok(false),
+            result => result?,
+        }
+        Self::set_task_state_in(&tx, &attempt.task_id, TaskState::Closed, actor)?;
+        Self::save_source_in(&tx, source)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Queue and claim the source revision atomically. A crash cannot leave an untracked queued job.
     pub fn insert_discovery_task(
         &mut self,

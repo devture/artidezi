@@ -367,6 +367,7 @@ fn discovery_queue_and_source_claim_are_atomic() {
         target_conflict: None,
         target_conflict_waived_head: None,
         reevaluations: Default::default(),
+        queued_run_task_id: None,
     };
     let mut old_record = serde_json::to_value(&source).unwrap();
     old_record.as_object_mut().unwrap().remove("follow_up");
@@ -426,6 +427,7 @@ fn superseding_closes_the_task_and_reschedules_its_source_atomically() {
         target_conflict: None,
         target_conflict_waived_head: None,
         reevaluations: Default::default(),
+        queued_run_task_id: None,
     };
     let held = attempt(&t.id, 1);
     db.insert_discovery_task(&t, &held, &source).unwrap();
@@ -997,6 +999,7 @@ fn holding_a_task_records_its_state_source_and_event_together() {
         target_conflict: None,
         target_conflict_waived_head: None,
         reevaluations: Default::default(),
+        queued_run_task_id: None,
     };
     let held = attempt(&t.id, 1);
     db.insert_discovery_task(&t, &held, &source).unwrap();
@@ -1145,6 +1148,7 @@ fn open_sources_left_to_people_by_a_dry_run_are_listed() {
             target_conflict: None,
             target_conflict_waived_head: None,
             reevaluations: Default::default(),
+            queued_run_task_id: None,
         };
         db.save_pull_request_source(&source).unwrap();
         source

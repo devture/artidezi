@@ -72,7 +72,7 @@ the Open/Paused/Closed tabs continue to describe the request itself.
 | No reported checks after settling | Queue an evaluation; source approval/merge still requires passing checks unless the handler sets `safe_verdict_checks: passing_or_none` |
 | All reported checks terminal, including failures | Queue an evaluation; failed CI is evidence for the assessment |
 | Existing active evaluation | Do not overlap it |
-| Queued evaluation has an old head | Cancel it; consider the newest head on a later scan |
+| Queued evaluation has an old head | Cancel it, refunding its budget charge if no worker leased it; consider the newest head on a later scan |
 | Source closed/merged | Cancel queued or leased work, even if evaluations are paused; do not activate again while closed |
 | Completed assessment of same head | Keep it; metadata changes do not re-run |
 | Previously closed source reopens with a new head | Renew budget and clear the latest-task link and holds other than a person's pause only after the prior task and attempt are terminal and all adaptations are resolved |
@@ -88,7 +88,12 @@ the Open/Paused/Closed tabs continue to describe the request itself.
 | Exhausted run budget or explicit pause | Hold until explicit human action |
 
 Capacity counts working source-PR tasks per project; it is not a global instance quota or the worker
-count. Run budgets count queued evaluations, including superseded ones. Explicit resume renews the
+count. Run budgets count queued evaluations, including superseded ones. A queued first attempt that
+a newer head cancels before any lease gives back its run (`queued_run_task_id` on the source names
+the task that counted it). Cancellation is conditional on the queued state and commits together with
+the task closure and the refunded source, so a concurrent lease wins and keeps the charge, as does a
+replacement attempt, which implies an earlier lease. Retries stay counted, since their prompt relies
+on the result they follow. Records from older controllers lack the field and are never refunded. Explicit resume renews the
 budget and permits a same-head evaluation. Pause cancels queued work; a leased attempt may finish
 while further automatic runs stay held. Configuration routing/identity changes require deliberate
 handling instead of silently reassigning existing work.

@@ -343,6 +343,7 @@ impl Orchestrator {
             target_conflict: None,
             target_conflict_waived_head: None,
             reevaluations: Default::default(),
+            queued_run_task_id: None,
         });
         let before = source.clone();
         let reopened_with_new_head = source.closed
@@ -387,6 +388,7 @@ impl Orchestrator {
                     // retain the previous lifecycle's evidence and publication history.
                     source.runs = 0;
                     source.reevaluations = Default::default();
+                    source.queued_run_task_id = None;
                     // Automation never releases a person's pause.
                     if !source.operator_paused() {
                         source.release_hold();
@@ -642,11 +644,21 @@ impl Orchestrator {
                 if attempt.state == AttemptState::Queued
                     && source_of(&task)?.is_some_and(|s| s.input.commit != pull.head_commit)
                 {
-                    self.db.cancel_attempt(&attempt.id, "discovery")?;
-                    self.db.set_task_state(id, TaskState::Closed, "discovery")?;
-                    source.status =
+                    let mut withdrawn = source.clone();
+                    // No worker ever ran it, so it does not use up the budget. A later attempt
+                    // replaced one that a worker had leased, and keeps its charge.
+                    if attempt.number == 1 {
+                        withdrawn.refund_queued_run(&task.id);
+                    }
+                    withdrawn.status =
                         "Queued input was superseded; waiting for the latest head".into();
-                    return Ok(None);
+                    if self
+                        .db
+                        .withdraw_queued_source_task(&attempt, "discovery", &withdrawn)?
+                    {
+                        *source = withdrawn;
+                        return Ok(None);
+                    }
                 }
                 source.status = "An evaluation is already queued or running".into();
                 return Ok(None);
@@ -1123,9 +1135,13 @@ impl Orchestrator {
             updated.reevaluations.restart();
         }
         updated.reevaluations.pending = None;
+        updated.queued_run_task_id = None;
         match retry {
             Some(kind) => updated.reevaluations.count(kind),
-            None => updated.runs += 1,
+            None => {
+                updated.runs += 1;
+                updated.queued_run_task_id = Some(task.id.clone());
+            }
         }
         updated.release_hold();
         updated.target_conflict = None;
@@ -1351,6 +1367,7 @@ impl Orchestrator {
         }
         source.runs = 0;
         source.reevaluations = Default::default();
+        source.queued_run_task_id = None;
         source.release_hold();
         // Retain task history through immutable source references, but allow explicit same-head retry.
         source.last_task_id = None;
@@ -1446,6 +1463,7 @@ impl Orchestrator {
         let mut source = source;
         source.runs = 0;
         source.reevaluations = Default::default();
+        source.queued_run_task_id = None;
         source.release_hold();
         source.handler_id = handler.id.clone();
         source.observed_head = pull.head_commit.0.clone();

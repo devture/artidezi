@@ -883,6 +883,67 @@ fn source_merge_cancels_leased_work_even_when_evaluations_are_paused() {
 }
 
 #[test]
+fn queued_work_superseded_before_any_lease_does_not_use_up_the_budget() {
+    let mut w = World::new();
+    enable(&mut w);
+    open(&w, "renovate[bot]", "renovate/update");
+    let mut task = scan(&mut w).remove(0);
+    // More head changes than the budget of two runs, each while the work still waits for a worker.
+    for version in ["1.4.0", "1.5.0", "1.6.0"] {
+        head(&w, "renovate/update", &format!("version: {version}\n"));
+        assert!(scan(&mut w).is_empty());
+        assert_eq!(
+            w.orchestrator
+                .db
+                .latest_attempt(&task)
+                .unwrap()
+                .unwrap()
+                .state,
+            AttemptState::Cancelled
+        );
+        task = scan(&mut w).remove(0);
+        let source = &w.orchestrator.db.list_pull_request_sources(None).unwrap()[0];
+        assert_eq!(source.runs, 1);
+        assert!(!source.paused, "{:?}", source.hold);
+    }
+    // Work a worker leased keeps its charge, even when the head moves on afterwards. Withdrawing
+    // it from a read taken before the lease changes nothing.
+    let stale = w.orchestrator.db.latest_attempt(&task).unwrap().unwrap();
+    let work = w
+        .orchestrator
+        .lease("personal", "worker", SignedDuration::from_mins(5))
+        .unwrap()
+        .unwrap();
+    let source = w.orchestrator.db.list_pull_request_sources(None).unwrap()[0].clone();
+    let mut refunded = source.clone();
+    assert!(refunded.refund_queued_run(&task));
+    assert!(
+        !w.orchestrator
+            .db
+            .withdraw_queued_source_task(&stale, "discovery", &refunded)
+            .unwrap()
+    );
+    assert_eq!(
+        w.orchestrator
+            .db
+            .get_attempt(&work.attempt.id)
+            .unwrap()
+            .state,
+        AttemptState::Leased
+    );
+    assert_eq!(
+        w.orchestrator.db.get_task(&task).unwrap().state,
+        TaskState::Working
+    );
+    head(&w, "renovate/update", "version: 1.7.0\n");
+    assert!(scan(&mut w).is_empty());
+    assert_eq!(
+        w.orchestrator.db.list_pull_request_sources(None).unwrap()[0].runs,
+        1
+    );
+}
+
+#[test]
 fn explicit_pause_stops_queued_work_and_blocks_new_heads_until_resume() {
     let mut w = World::new();
     enable(&mut w);

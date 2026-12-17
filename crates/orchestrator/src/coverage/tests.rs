@@ -381,6 +381,7 @@ fn dry_run_source(number: u64) -> TrackedPullRequest {
         target_conflict: None,
         target_conflict_waived_head: None,
         reevaluations: Default::default(),
+        queued_run_task_id: None,
     }
 }
 

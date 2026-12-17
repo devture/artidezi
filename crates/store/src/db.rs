@@ -667,6 +667,16 @@ impl Db {
             .judge_attempt(attempt_id, problems, offers_improvements)
     }
 
+    pub fn withdraw_queued_source_task(
+        &mut self,
+        attempt: &Attempt,
+        actor: &str,
+        source: &TrackedPullRequest,
+    ) -> Result<bool> {
+        self.connection()
+            .withdraw_queued_source_task(attempt, actor, source)
+    }
+
     /// Atomically cancel only queued work. A worker which leased it first may finish.
     pub fn cancel_queued_attempt(&mut self, attempt_id: &str, actor: &str) -> Result<bool> {
         self.connection().cancel_queued_attempt(attempt_id, actor)

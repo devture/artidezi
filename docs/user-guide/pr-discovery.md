@@ -151,7 +151,9 @@ automatic source approval or merge requires current successful checks. An all-sk
 never satisfies that source-action gate, and an empty one does so only for a handler that opts in
 with [`safe_verdict_checks: passing_or_none`](#repositories-without-ci). One source has at most one active attempt;
 project capacity bounds queued/running assessments. Budgets count queued evaluations, including
-superseded ones but not [retries](#automatic-reevaluation). An exhausted budget pauses that source
+superseded ones but not [retries](#automatic-reevaluation). An evaluation cancelled because the source
+head moved before any worker picked it up gives its run back, so a frequently updated PR waiting
+for a busy worker pool does not use up its budget without a single run. An exhausted budget pauses that source
 until an explicit human action. Failed attempts and requests for human input wait for a person too,
 but the change is [evaluated again](#automatic-reevaluation) by itself where that can help. A worker
 pool can additionally [opt into immediate retries](operations.md#lost-execution-recovery-and-multiple-workers) of lost or transiently failed execution. Within one worker

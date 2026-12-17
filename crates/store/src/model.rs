@@ -61,6 +61,10 @@ pub struct TrackedPullRequest {
     /// Automatic evaluations of the current change outside `runs`.
     #[serde(default, skip_serializing_if = "Reevaluations::is_default")]
     pub reevaluations: Reevaluations,
+    /// The task whose queuing counted the latest run in `runs`. Older records omit it and are
+    /// never refunded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_run_task_id: Option<String>,
 }
 
 impl TrackedPullRequest {
@@ -77,6 +81,18 @@ impl TrackedPullRequest {
     pub fn release_hold(&mut self) {
         self.paused = false;
         self.hold = None;
+    }
+
+    /// Gives back the run that queuing `task_id` counted, when its first attempt was cancelled
+    /// before any worker leased it. Retries are not refunded: their prompt relies on the result of
+    /// the evaluation they follow.
+    pub fn refund_queued_run(&mut self, task_id: &str) -> bool {
+        if self.queued_run_task_id.as_deref() != Some(task_id) {
+            return false;
+        }
+        self.queued_run_task_id = None;
+        self.runs = self.runs.saturating_sub(1);
+        true
     }
 
     pub fn operator_paused(&self) -> bool {
