@@ -309,6 +309,7 @@ impl Orchestrator {
             .rev()
             .find_map(|event| match event.kind.as_str() {
                 "source.merge_planned" => Some(" while merging"),
+                "source.close_planned" => Some(" while closing the source"),
                 "assessment.approval_planned" => Some(" while approving"),
                 "publication.planned" | "manual_publication.planned" => {
                     Some(" while publishing the proposal")

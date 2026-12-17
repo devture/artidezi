@@ -2177,3 +2177,29 @@ fn a_lost_adaptation_merge_response_is_observed_without_a_second_merge() {
     assert_eq!(w.orchestrator.reconcile_task(&id).unwrap(), TaskState::Done);
     assert_eq!(proposal_merges(&f), 1);
 }
+/// GitHub marks a pull request merged once its target contains its head, so the adapter has no
+/// close for that case. Should the controller still see one open, it holds for a person instead of
+/// sending a merge that cannot change anything.
+#[test]
+fn a_source_already_in_its_target_is_not_merged_on_github() {
+    let (mut w, f) = safe_world(true);
+    let id = scan(&mut w).remove(0);
+    let repo = w.forge.ensure_repository("org/app").unwrap();
+    let head = repo.refname_to_id("refs/pull/33/head").unwrap();
+    repo.reference("refs/heads/main", head, true, "target contains the source")
+        .unwrap();
+    seed(&repo, Some(head), "README.md", "Later work", "Later work");
+    assert_eq!(
+        w.work(&safe_result(&w, Some("low"), true)),
+        AttemptState::Valid
+    );
+    assert_eq!(task_state(&w, &id), TaskState::NeedsHuman);
+    assert!(
+        hold_reason(&w, &id).contains("already contains"),
+        "{}",
+        hold_reason(&w, &id)
+    );
+    let s = f.state.lock().unwrap();
+    assert!(!s.merged);
+    assert!(s.requests.iter().all(|r| r.method != "PUT"));
+}

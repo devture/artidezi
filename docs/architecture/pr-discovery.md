@@ -319,4 +319,23 @@ the expected head, and its `merge_commit_sha` is the returned commit. Review lis
 submitted decision, including dismissals; pending drafts and review requests are skipped and unknown
 states stop automatic actions. Commit statuses are read across all pages, because Forgejo's combined
 state covers only the first page.
+
+Forgejo and Gitea accept a PR whose head the target already contains, typically a reused updater
+branch an earlier PR merged, and then refuse its merge with `405 Please try again later`, the same
+answer as for pending mergeability. Before planning a source merge, the controller therefore fetches
+the current target and the source ref into its Git cache. If the target contains the assessed head,
+it records `source.close_planned` (head and target commit), and `close_contained_merge_request`
+comments and closes the PR. Before the comment and again before the close, that adapter method
+rechecks the exact number, author, branches, open state and head, the merge handler's author
+permission, that the target branch is still at the commit the controller checked, and, through
+Forgejo's compare API in both directions, that the head adds no commit to it while it adds commits
+to the head (Forgejo and Gitea list no commits for unrelated histories). A newer head reports
+`HeadMoved`, so the source is reassessed as for any moved source; a moved target is a temporary
+error. A push, retargeting or target move that lands between the last check and the close is
+reopened, as for proposals. `source.closed` then completes the task and is never followed by another
+close. A lost close response is recovered from the planned event and a closed PR at the same head
+whose current target still contains it, without another write; otherwise the task stops for a
+person. A retry before the close can repeat the comment. GitHub refuses PRs without commits and marks a PR merged
+once its target contains its head, so its adapter has no such close; a contained source that is
+still open there stops for a person instead of sending a merge.
 Issue intake and comment commands remain future work.

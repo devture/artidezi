@@ -61,6 +61,7 @@ fn api_as(url: &str, token: &str, method: &str, path: &str, body: serde_json::Va
             .header("Authorization", &auth)
             .send_json(body),
         "DELETE" => agent.delete(&uri).header("Authorization", &auth).call(),
+        "GET" => agent.get(&uri).header("Authorization", &auth).call(),
         _ => unreachable!(),
     }
     .unwrap();
@@ -594,11 +595,149 @@ fn forgejo_source_approval_and_merge_contract() {
     assert_ne!(merged, head, "a merge commit, not a fast-forward");
     let info = forge.get_merge_request(&remote, pull.number).unwrap();
     assert_eq!(info.state, MergeRequestState::Merged);
-    assert_eq!(info.merge_commit, Some(merged));
+    assert_eq!(info.merge_commit, Some(merged.clone()));
     assert!(matches!(
         forge.merge(&remote, pull.number, &head, MergeMethod::Merge),
         Err(ForgeError::NotMergeable(..))
     ));
+
+    // Renovate reuses the branch: the new pull request's head is already in main, so Forgejo has
+    // nothing to merge. Only that exact, contained pull request of a permitted author is closed.
+    let reused = renovate
+        .create_merge_request(
+            &remote,
+            &NewMergeRequest {
+                title: "Update lib".into(),
+                body: "Automated update.".into(),
+                source_branch: "renovate/lib".into(),
+                target_branch: "main".into(),
+                draft: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(reused.head_commit, head);
+    // The refusal reads like a passing condition, which is why the controller checks first.
+    assert!(matches!(
+        forge.merge(&remote, reused.number, &head, MergeMethod::Merge),
+        Err(ForgeError::Temporary(reason)) if reason.contains("Please try again later")
+    ));
+    let expected = ExpectedSource {
+        number: reused.number,
+        author: &renovate_user,
+        source_branch: "renovate/lib",
+        target_branch: "main",
+        head: &head,
+        target: &merged,
+    };
+    // A newer head of the same pull request is reported as such; a moved target is refused.
+    assert!(matches!(
+        forge.close_contained_merge_request(
+            &remote,
+            &ExpectedSource {
+                head: &stale,
+                ..expected
+            },
+            "Already merged."
+        ),
+        Err(ForgeError::HeadMoved { .. })
+    ));
+    for (adapter, expected) in [
+        (
+            &forge,
+            ExpectedSource {
+                target: &stale,
+                ..expected
+            },
+        ),
+        (&plain, expected),
+        (&other_author, expected),
+        (
+            &forge,
+            ExpectedSource {
+                head: &stale,
+                ..expected
+            },
+        ),
+        (
+            &forge,
+            ExpectedSource {
+                target_branch: "other",
+                ..expected
+            },
+        ),
+    ] {
+        assert!(
+            adapter
+                .close_contained_merge_request(&remote, &expected, "Already merged.")
+                .is_err()
+        );
+    }
+    // A pull request with changes of its own is never closed this way.
+    let mut tree = repo.treebuilder(Some(&parent.tree().unwrap())).unwrap();
+    tree.insert("other.txt", repo.blob(b"1.0\n").unwrap(), 0o100644)
+        .unwrap();
+    let tree = repo.find_tree(tree.write().unwrap()).unwrap();
+    let other = repo
+        .commit(None, &sig, &sig, "Update other", &tree, &[&parent])
+        .unwrap();
+    cache
+        .set_ref("refs/heads/renovate/other", other, "")
+        .unwrap();
+    cache
+        .push(
+            &plain.clone_url(&remote),
+            "refs/heads/renovate/other:refs/heads/renovate/other",
+            creds.as_ref(),
+        )
+        .unwrap();
+    let changed = renovate
+        .create_merge_request(
+            &remote,
+            &NewMergeRequest {
+                title: "Update other".into(),
+                body: "Automated update.".into(),
+                source_branch: "renovate/other".into(),
+                target_branch: "main".into(),
+                draft: false,
+            },
+        )
+        .unwrap();
+    let error = forge
+        .close_contained_merge_request(
+            &remote,
+            &ExpectedSource {
+                number: changed.number,
+                source_branch: "renovate/other",
+                head: &changed.head_commit,
+                ..expected
+            },
+            "Already merged.",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("does not contain"), "{error}");
+    assert_eq!(
+        forge
+            .get_merge_request(&remote, changed.number)
+            .unwrap()
+            .state,
+        MergeRequestState::Open
+    );
+    forge
+        .close_contained_merge_request(&remote, &expected, "Already merged.")
+        .unwrap();
+    let closed = forge.get_merge_request(&remote, reused.number).unwrap();
+    assert_eq!(closed.state, MergeRequestState::Closed);
+    assert_eq!(closed.merge_commit, None);
+    let comments: Vec<serde_json::Value> = serde_json::from_str(&api_as(
+        &url,
+        &token,
+        "GET",
+        &format!("/repos/{remote}/issues/{}/comments", reused.number),
+        serde_json::Value::Null,
+    ))
+    .unwrap();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert_eq!(comments[0]["body"], "Already merged.");
 }
 
 #[test]

@@ -1149,6 +1149,11 @@ impl Orchestrator {
             }
             let without_checks = self.require_source_action_ready(task, &policy)?;
             if action == SafeVerdictAction::Merge {
+                // Forgejo and Gitea refuse to merge a pull request with nothing to merge, such as
+                // a reused branch whose head an earlier pull request already merged.
+                if let Some(target) = self.source_head_in_target(&policy)? {
+                    return self.close_contained_source(task, attempt, &policy, &target);
+                }
                 self.db.record_event(
                     Some(&task.id),
                     Some(&attempt.id),
@@ -1280,6 +1285,115 @@ impl Orchestrator {
         }
     }
 
+    /// The fresh target commit when the target branch already contains the source head, read
+    /// from the controller's own Git cache.
+    fn source_head_in_target(&self, policy: &ResolvedProjectPolicy) -> Result<Option<CommitSha>> {
+        let source = policy.source_pull_request.as_ref().unwrap();
+        let repo = &policy.repositories[&source.repository_id];
+        let forge = self.forge(&repo.forge)?;
+        let target = forge.branch_head(&repo.remote, &source.target_branch)?;
+        if target == source.input.commit {
+            return Ok(Some(target));
+        }
+        let remote_ref = forge.merge_request_ref(&repo.remote, source.number)?;
+        let cache = self.cache(&repo.forge, &repo.remote)?;
+        let target_ref = format!("refs/heads/{}", source.target_branch);
+        let source_ref = format!("refs/artidezi/discovery/{}", source.tracking_id);
+        cache.fetch(
+            &forge.clone_url(&repo.remote),
+            &[
+                &format!("+{target_ref}:{target_ref}"),
+                &format!("+{remote_ref}:{source_ref}"),
+            ],
+            forge.git_credentials(&repo.remote)?.as_ref(),
+        )?;
+        let target_oid = Oid::from_str(target.as_str())?;
+        let head_oid = Oid::from_str(source.input.commit.as_str())?;
+        if cache.resolve(&target_ref)? != target_oid || cache.resolve(&source_ref)? != head_oid {
+            return Err(artidezi_forge::ForgeError::Temporary(
+                "the source or its target moved while it was read".into(),
+            )
+            .into());
+        }
+        Ok(cache
+            .repo()
+            .graph_descendant_of(target_oid, head_oid)?
+            .then_some(target))
+    }
+
+    /// Closes an approved source whose head the target already contains, instead of a merge that
+    /// would change nothing and that Forgejo refuses. The adapter checks the author, head and
+    /// containment again before each write.
+    fn close_contained_source(
+        &mut self,
+        task: &Task,
+        attempt: &Attempt,
+        policy: &ResolvedProjectPolicy,
+        target: &CommitSha,
+    ) -> Result<()> {
+        let source = policy.source_pull_request.as_ref().unwrap();
+        let repo = &policy.repositories[&source.repository_id];
+        self.db.record_event(
+            Some(&task.id),
+            Some(&attempt.id),
+            "orchestrator",
+            "source.close_planned",
+            serde_json::json!({"head":source.input.commit,"target":target,"reason":"contained"}),
+        )?;
+        let comment = format!(
+            "Closing without merging: `{}` already contains this pull request's head `{}` (at `{}`), so merging it would change nothing.",
+            source.target_branch, source.input.commit, target
+        );
+        // A retry after a lost response can repeat the comment; a closed source is recovered
+        // instead of closed again.
+        self.forge(&repo.forge)?.close_contained_merge_request(
+            &repo.remote,
+            &artidezi_forge::ExpectedSource {
+                number: source.number,
+                author: &source.author,
+                source_branch: &source.source_branch,
+                target_branch: &source.target_branch,
+                head: &source.input.commit,
+                target,
+            },
+            &comment,
+        )?;
+        self.finish_contained_close(task, attempt, policy)
+    }
+
+    fn finish_contained_close(
+        &mut self,
+        task: &Task,
+        attempt: &Attempt,
+        policy: &ResolvedProjectPolicy,
+    ) -> Result<()> {
+        let source = policy.source_pull_request.as_ref().unwrap();
+        if !self.source_close_receipted(task, policy)? {
+            self.db.record_event(
+                Some(&task.id),
+                Some(&attempt.id),
+                "orchestrator",
+                "source.closed",
+                serde_json::json!({"head":source.input.commit,"url":source.url,"reason":"contained"}),
+            )?;
+        }
+        self.db
+            .set_task_state(&task.id, TaskState::Done, "orchestrator")?;
+        let mut tracked = self.db.get_pull_request_source(&source.tracking_id)?;
+        tracked.closed = true;
+        tracked.status = "Source closed: its target already contained its head".into();
+        self.db.save_pull_request_source(&tracked)?;
+        Ok(())
+    }
+
+    /// Whether this task already recorded closing its source at the assessed head.
+    fn source_close_receipted(&self, task: &Task, policy: &ResolvedProjectPolicy) -> Result<bool> {
+        let source = policy.source_pull_request.as_ref().unwrap();
+        Ok(self.db.list_events(&task.id)?.iter().any(|e| {
+            e.kind == "source.closed" && e.payload["head"] == serde_json::json!(source.input.commit)
+        }))
+    }
+
     /// Recovery is read-only: observe a merged source after our exact approval was accepted.
     /// A lost merge response cannot prove who merged; do not invent attribution.
     pub(crate) fn recover_completed_source_action(
@@ -1294,9 +1408,34 @@ impl Orchestrator {
         if tracked.last_task_id.as_deref() != Some(&task.id) || tracked.paused {
             return Ok(false);
         }
+        // A confirmed close is never repeated, even if someone reopened the source since.
+        if self.source_close_receipted(task, policy)? {
+            self.finish_contained_close(task, attempt, policy)?;
+            return Ok(true);
+        }
         let repo = &policy.repositories[&source.repository_id];
         let forge = self.forge(&repo.forge)?;
         let current = forge.get_merge_request(&repo.remote, source.number)?;
+        // A close of a contained source whose response was lost.
+        if current.state == RemoteState::Closed
+            && current.head_commit == source.input.commit
+            && current.source_branch == source.source_branch
+            && current.target_branch == source.target_branch
+            && current.author_login == source.author
+            && self.db.list_events(&task.id)?.iter().any(|e| {
+                e.kind == "source.close_planned"
+                    && e.payload["head"] == serde_json::json!(source.input.commit)
+            })
+        {
+            // The close may have raced a target change that the adapter could not undo.
+            if self.source_head_in_target(policy)?.is_none() {
+                return Err(invalid(
+                    "the source was closed while its target may not contain its head; inspect it",
+                ));
+            }
+            self.finish_contained_close(task, attempt, policy)?;
+            return Ok(true);
+        }
         if current.state != RemoteState::Merged
             || current.head_commit != source.input.commit
             || current.source_branch != source.source_branch

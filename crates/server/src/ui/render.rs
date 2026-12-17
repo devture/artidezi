@@ -1592,6 +1592,10 @@ pub(super) fn detail(
             "source.merge_planned" => "Source merge prepared".into(),
             "source.merge_accepted" => "GitHub accepted the source merge".into(),
             "source.merge_observed" => "Source confirmed merged".into(),
+            "source.close_planned" => {
+                "Source close prepared: its target already contains it".into()
+            }
+            "source.closed" => "Source closed: its target already contained it".into(),
             "task.state_changed" => match event.payload.get("to").and_then(|v| v.as_str()) {
                 Some("working") if event.payload["from"] == "waiting_for_ci" => {
                     "Continuing delivery".into()

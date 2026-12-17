@@ -529,6 +529,12 @@ unchanged source and the same configuration. Pending checks wait for CI; failed 
 as described above. The agent's risk rating, evidence and questions appear in the review; they are
 context, not an extra gate, and an agent that needs a decision returns `needs_human` instead.
 
+A merge handler's PR can already be in its target: an updater that reuses a branch name may open a
+new PR from a branch whose head an earlier PR already merged. Such a PR has nothing to merge, and
+Forgejo and Gitea refuse to merge it. After approving, ArtiDezi instead closes it with a comment
+saying that the target already contains its head, and the task completes. GitHub marks such a PR
+merged by itself; should one still be open there, the task stops for a person to close it.
+
 ### Repositories without CI
 
 A repository whose forge reports no checks at all for a PR's head can never satisfy that gate, so

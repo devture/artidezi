@@ -538,6 +538,61 @@ fn forgejo_source_approval_and_merge() {
         assert!(events.iter().any(|e| e == kind), "{kind}: {events:?}");
     }
 
+    // Renovate reuses the merged branch for a new pull request whose head main already contains.
+    // Forgejo has nothing to merge, so ArtiDezi closes it with an explanation instead.
+    let reused = renovate
+        .create_merge_request(
+            &remote,
+            &NewMergeRequest {
+                title: "Update library".into(),
+                body: "Automated update.".into(),
+                source_branch: "renovate/lib".into(),
+                target_branch: "main".into(),
+                draft: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(reused.head_commit, pull.head_commit);
+    let queued = orchestrator
+        .scan_pull_requests(Some("roles"), true)
+        .unwrap();
+    assert!(queued.errors.is_empty(), "{:?}", queued.errors);
+    let contained = queued.queued[0].clone();
+    assert_eq!(work(&mut orchestrator, &root, &script), AttemptState::Valid);
+    assert_eq!(
+        orchestrator.db.get_task(&contained).unwrap().state,
+        TaskState::Done
+    );
+    let closed = forge.get_merge_request(&remote, reused.number).unwrap();
+    assert_eq!(closed.state, ForgeMrState::Closed);
+    assert_eq!(closed.merge_commit, None);
+    assert_eq!(
+        forge.branch_head(&remote, "main").unwrap(),
+        merged.merge_commit.clone().unwrap()
+    );
+    let events: Vec<String> = orchestrator
+        .db
+        .list_events(&contained)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    for kind in [
+        "assessment.approval_planned",
+        "source.close_planned",
+        "source.closed",
+    ] {
+        assert!(events.iter().any(|e| e == kind), "{kind}: {events:?}");
+    }
+    assert!(
+        !events.iter().any(|e| e == "source.merge_planned"),
+        "{events:?}"
+    );
+    let queued = orchestrator
+        .scan_pull_requests(Some("roles"), true)
+        .unwrap();
+    assert!(queued.queued.is_empty(), "{:?}", queued.queued);
+
     // A maintainer's change request holds an otherwise eligible update without approving it.
     let objected = open_renovate_pull(&renovate, &remote, &cache, "renovate/held", "Update held");
     forge

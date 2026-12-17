@@ -211,7 +211,9 @@ A successful response records `source.merge_accepted`. A matching merged source 
 approval records `source.merge_observed` and completes without another write. This also handles
 another actor merging immediately after approval and lost approval/merge responses. Observing the
 merge does not assert the actor when the receipt was lost. A lost response of a merge that did not
-happen leads to another call at the same expected head. Paused/superseded tasks cannot recover
+happen leads to another call at the same expected head. A source whose head the target already
+contains is closed instead of merged where the adapter supports it, and stops for a person on
+GitHub; see [Forgejo source actions](pr-discovery.md). Paused/superseded tasks cannot recover
 or publish without the existing explicit retry path.
 
 The merge endpoint has no expected-base parameter; APPROVE has no atomic expected-head condition.

@@ -310,6 +310,80 @@ fn summarize_statuses(statuses: &[StatusEntry]) -> ChecksState {
 }
 
 impl ForgejoForge {
+    /// Closes an open pull request whose head was just checked to be `head` and, with `target`,
+    /// whose target branch was just checked to be at that commit. A push, retargeting or target
+    /// move that lands in between is reopened for human review.
+    fn close_pull(
+        &self,
+        remote: &str,
+        number: u64,
+        head: &CommitSha,
+        target: Option<(&str, &CommitSha)>,
+    ) -> Result<()> {
+        let (owner, repo) = Self::split(remote)?;
+        let pull: PullResponse = serde_json::from_str(&self.send_json(
+            "PATCH",
+            &format!("/repos/{owner}/{repo}/pulls/{number}"),
+            &json!({"state": "closed"}),
+        )?)
+        .map_err(|e| ForgeError::Other(e.to_string()))?;
+        let moved = || {
+            pull.head.sha != head.as_str()
+                || target.is_some_and(|(branch, commit)| {
+                    pull.base.name != branch
+                        || self
+                            .branch_head(remote, branch)
+                            .map_or(true, |current| &current != commit)
+                })
+        };
+        if pull.number == number && !pull.merged && moved() {
+            let reopened = self
+                .send_json(
+                    "PATCH",
+                    &format!("/repos/{owner}/{repo}/pulls/{number}"),
+                    &json!({"state": "open"}),
+                )
+                .is_ok()
+                && self
+                    .get_merge_request(remote, number)
+                    .is_ok_and(|pull| pull.state == MergeRequestState::Open);
+            return Err(ForgeError::Other(if reopened {
+                "pull request moved while it was being closed; reopened it for human review".into()
+            } else {
+                "pull request moved while it was being closed and could not be reopened; reopen it by hand".into()
+            }));
+        }
+        if pull.number != number || pull.state != "closed" || pull.merged {
+            return Err(ForgeError::Other(
+                "forge did not confirm closing the expected pull request".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether commit `target` contains `head`. Forgejo and Gitea list no commits for histories
+    /// without a merge base, so `head` must add nothing to `target` while `target` adds commits to
+    /// `head`.
+    fn commit_contains(&self, remote: &str, target: &CommitSha, head: &CommitSha) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Comparison {
+            total_commits: u64,
+        }
+        let (owner, repo) = Self::split(remote)?;
+        if target == head {
+            return Ok(true);
+        }
+        let added = |base: &CommitSha, tip: &CommitSha| {
+            self.get_json::<Comparison>(&format!(
+                "/repos/{owner}/{repo}/compare/{}...{}",
+                base.as_str(),
+                tip.as_str()
+            ))
+            .map(|c| c.total_commits)
+        };
+        Ok(added(target, head)? == 0 && added(head, target)? > 0)
+    }
+
     pub fn new(base_url: &str, token: &str, bot_login: &str) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
@@ -1077,36 +1151,65 @@ impl ForgeAdapter for ForgejoForge {
             &json!({ "body": comment }),
         )?;
         require_expected()?;
-        let pull: PullResponse = serde_json::from_str(&self.send_json(
-            "PATCH",
-            &format!("/repos/{owner}/{repo}/pulls/{number}"),
-            &json!({"state": "closed"}),
-        )?)
-        .map_err(|e| ForgeError::Other(e.to_string()))?;
-        if pull.number == number && !pull.merged && pull.head.sha != expected.head.as_str() {
-            // A push landed after the last check, so the close hit a newer head that is not ours to close.
-            let reopened = self
-                .send_json(
-                    "PATCH",
-                    &format!("/repos/{owner}/{repo}/pulls/{number}"),
-                    &json!({"state": "open"}),
-                )
-                .is_ok()
-                && self
-                    .get_merge_request(remote, number)
-                    .is_ok_and(|pull| pull.state == MergeRequestState::Open);
-            return Err(ForgeError::Other(if reopened {
-                "proposal moved while it was being closed; reopened it for human review".into()
-            } else {
-                "proposal moved while it was being closed and could not be reopened; reopen it by hand".into()
-            }));
-        }
-        if pull.number != number || pull.state != "closed" || pull.merged {
-            return Err(ForgeError::Other(
-                "forge did not confirm closing the expected proposal".into(),
-            ));
-        }
-        Ok(())
+        self.close_pull(remote, number, expected.head, None)
+    }
+
+    fn close_contained_merge_request(
+        &self,
+        remote: &str,
+        expected: &ExpectedSource<'_>,
+        comment: &str,
+    ) -> Result<()> {
+        let (owner, repo) = Self::split(remote)?;
+        let number = expected.number;
+        // Like a merge, this is only for authors a merge handler names, and Forgejo has no
+        // conditional close: the pull request and its containment are rechecked before each write.
+        let require_expected = || {
+            let current = self.get_merge_request(remote, number)?;
+            if current.state == MergeRequestState::Open
+                && current.head_commit != *expected.head
+                && expected.matches(&MergeRequestInfo {
+                    head_commit: expected.head.clone(),
+                    ..current.clone()
+                })
+            {
+                return Err(ForgeError::HeadMoved {
+                    expected: expected.head.clone(),
+                    actual: current.head_commit,
+                });
+            }
+            if !expected.matches(&current)
+                || !self.merge_authors.permits(remote, &current.author_login)
+            {
+                return Err(ForgeError::Other(
+                    "source pull request changed, closed or is not eligible for merging; refusing to close it".into(),
+                ));
+            }
+            if self.branch_head(remote, expected.target_branch)? != *expected.target {
+                return Err(ForgeError::Temporary(
+                    "the target moved since its containment was checked".into(),
+                ));
+            }
+            if !self.commit_contains(remote, expected.target, expected.head)? {
+                return Err(ForgeError::Other(
+                    "the target does not contain the source head; refusing to close it".into(),
+                ));
+            }
+            Ok(())
+        };
+        require_expected()?;
+        self.send_json(
+            "POST",
+            &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
+            &json!({ "body": comment }),
+        )?;
+        require_expected()?;
+        self.close_pull(
+            remote,
+            number,
+            expected.head,
+            Some((expected.target_branch, expected.target)),
+        )
     }
 
     fn observation_support(&self) -> ObservationSupport {

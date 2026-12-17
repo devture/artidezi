@@ -604,6 +604,32 @@ impl ExpectedProposal<'_> {
     }
 }
 
+/// The exact open source pull request (someone else's) a merge handler means to close because its
+/// target already contains its head.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpectedSource<'a> {
+    pub number: u64,
+    pub author: &'a str,
+    pub source_branch: &'a str,
+    pub target_branch: &'a str,
+    pub head: &'a CommitSha,
+    /// The target branch's commit that the caller found to contain `head`; a target that moved
+    /// since is refused.
+    pub target: &'a CommitSha,
+}
+
+impl ExpectedSource<'_> {
+    /// Whether `info` is still this unchanged, open source pull request.
+    pub fn matches(&self, info: &MergeRequestInfo) -> bool {
+        info.number == self.number
+            && info.author_login == self.author
+            && info.source_branch == self.source_branch
+            && info.target_branch == self.target_branch
+            && info.head_commit == *self.head
+            && info.state == MergeRequestState::Open
+    }
+}
+
 /// Which authors' pull requests a merge handler names, as the adapter enforces it.
 #[derive(Clone, Debug)]
 pub enum MergeAuthor {
@@ -807,6 +833,21 @@ pub trait ForgeAdapter: Send + Sync {
         _comment: &str,
     ) -> Result<()> {
         Err(ForgeError::Other("closing proposals is unsupported".into()))
+    }
+    /// Comments on and closes exactly the expected open source pull request when its target
+    /// branch, still at the expected commit, already contains its head, so that merging it would
+    /// change nothing. Only for authors a merge handler names for `remote`; refuses before any
+    /// write if the pull request or target differs or the head is not contained, with
+    /// [`ForgeError::HeadMoved`] for a newer head of the same pull request.
+    fn close_contained_merge_request(
+        &self,
+        _remote: &str,
+        _expected: &ExpectedSource<'_>,
+        _comment: &str,
+    ) -> Result<()> {
+        Err(ForgeError::Unsupported(
+            "this forge adapter cannot close a source pull request whose head its target already contains; close it by hand".into(),
+        ))
     }
     fn get_merge_request(&self, remote: &str, number: u64) -> Result<MergeRequestInfo>;
     /// Complete open listing for discovery. Providers may avoid fetching details and checks here;

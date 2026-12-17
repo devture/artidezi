@@ -60,6 +60,7 @@ impl Orchestrator {
             Ok(errors) => report.errors.extend(errors),
             Err(error) => report.errors.push(format!("improvement findings: {error}")),
         }
+        report.errors.extend(self.compact_caches());
         // Before the pause check: pausing automatic work does not silence attention. Observation
         // reads the forge first, so the projection sees what it found.
         match self.observe_repositories_at(now) {
@@ -143,6 +144,36 @@ impl Orchestrator {
         // Improvement issues are reported by their own job, outside this exclusive operation:
         // see `ImprovementReporter`.
         Ok(report)
+    }
+
+    /// Repacks caches that many fetches left in many packs, between operations, so that no open
+    /// cache handle is reading from a pack this removes. Publication reads deep into history, and
+    /// libgit2 reports objects in packs it has no descriptor left to open as missing.
+    fn compact_caches(&self) -> Vec<String> {
+        let mut errors = vec![];
+        let mut dirs = vec![self.caches_root.clone()];
+        while let Some(dir) = dirs.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    errors.push(format!("cache compaction: {}: {error}", dir.display()));
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                if path.extension().is_none_or(|ext| ext != "git") {
+                    dirs.push(path);
+                } else if let Err(error) = artidezi_git::cache::compact(&path) {
+                    errors.push(format!("cache compaction: {}: {error}", path.display()));
+                }
+            }
+        }
+        errors
     }
 
     fn snapshot_database(&mut self, now: Timestamp, report: &mut TickReport) {

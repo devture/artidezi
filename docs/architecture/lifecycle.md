@@ -295,7 +295,8 @@ transactional external effect queue are not implemented.
 
 Source tasks use the handler's frozen dry-run or publish mode. Publish mode supports COMMENT
 reviews, adaptation PRs (human-reviewed unless the handler opts into merging them once checks pass)
-and explicitly configured unchanged-source approval/merge.
+and explicitly configured unchanged-source approval/merge. A merge whose source head the target
+already contains becomes a [close with a comment](pr-discovery.md#adaptation-merges) instead.
 Durable plans precede Git/API effects. A process restart during incomplete delivery schedules a
 [delivery retry](#delivery-retries), or holds it for a person where delivery is not repeatable. A task explicitly in `waiting_for_ci` retains its scheduled check and can resume
 the accepted result automatically without another worker. If the head changes before any
