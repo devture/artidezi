@@ -1164,7 +1164,7 @@ fn tick_compacts_caches_with_many_packs() {
     let playbook = w.forge().ensure_repository("org/playbook").unwrap();
     let url = playbook.path().display().to_string();
     let cache = w.orchestrator.cache("fake", "org/playbook").unwrap();
-    let mut head = playbook.head().unwrap().peel_to_commit().unwrap().id();
+    let mut head = playbook.refname_to_id("refs/heads/main").unwrap();
     for n in 0..=artidezi_git::cache::MAX_PACKS {
         head = seed(&playbook, Some(head), "notes", &format!("{n}\n"), "Change");
         cache
