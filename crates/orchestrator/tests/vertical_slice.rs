@@ -1156,6 +1156,37 @@ fn attempt_left_uploaded_by_a_crash_is_rejected_on_the_next_tick() {
     assert_eq!(task.state, TaskState::NeedsHuman);
 }
 
+/// Every fetch adds a pack to a cache. Left alone, a busy repository's cache gathers more packs
+/// than the controller has file descriptors, and publication then finds objects missing.
+#[test]
+fn tick_compacts_caches_with_many_packs() {
+    let mut w = World::new();
+    let playbook = w.forge().ensure_repository("org/playbook").unwrap();
+    let url = playbook.path().display().to_string();
+    let cache = w.orchestrator.cache("fake", "org/playbook").unwrap();
+    let mut head = playbook.head().unwrap().peel_to_commit().unwrap().id();
+    for n in 0..=artidezi_git::cache::MAX_PACKS {
+        head = seed(&playbook, Some(head), "notes", &format!("{n}\n"), "Change");
+        cache
+            .fetch(&url, &["+refs/heads/main:refs/heads/main"], None)
+            .unwrap();
+    }
+    let path = cache.path().to_owned();
+    drop(cache);
+    assert!(artidezi_git::cache::pack_count(&path).unwrap() > artidezi_git::cache::MAX_PACKS);
+
+    let report = w.orchestrator.tick().unwrap();
+
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(artidezi_git::cache::pack_count(&path).unwrap(), 1);
+    assert!(
+        w.orchestrator
+            .cache("fake", "org/playbook")
+            .unwrap()
+            .has_commit(head)
+    );
+}
+
 /// What a crash right after judging a task's queued attempt invalid leaves: the attempt is
 /// rejected, without its event, and its task is still working.
 fn rejected_without_acting(w: &mut World, task_id: &str) -> Attempt {

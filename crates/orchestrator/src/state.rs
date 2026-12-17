@@ -27,6 +27,7 @@ pub struct StateAccess {
     pub db: Db,
     pub artifacts: ArtifactStore,
     pub(crate) caches_root: PathBuf,
+    pub(crate) cache_gate: Arc<std::sync::RwLock<()>>,
 }
 
 impl Orchestrator {
@@ -37,6 +38,7 @@ impl Orchestrator {
             db: self.db.clone(),
             artifacts: self.artifacts.clone(),
             caches_root: self.caches_root.clone(),
+            cache_gate: self.cache_gate.clone(),
         }
     }
 }

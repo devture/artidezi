@@ -27,6 +27,56 @@ impl std::fmt::Debug for HttpsCredentials {
     }
 }
 
+/// Pack files above which [`compact`] consolidates a cache. libgit2 keeps a file descriptor open
+/// for every pack it reads from and, once the process has none left, reports an object in a pack it
+/// could not open as missing. Every fetch adds a pack, and nothing else ever merges them.
+pub const MAX_PACKS: usize = 50;
+
+/// Counts the pack files of the bare repository at `path`.
+pub fn pack_count(path: &Path) -> Result<usize> {
+    let dir = path.join("objects").join("pack");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(GitError::Io {
+                path: dir,
+                source: error,
+            });
+        }
+    };
+    let mut count = 0;
+    for entry in entries {
+        let entry = entry.map_err(crate::io_err(&dir))?;
+        if entry.path().extension().is_some_and(|ext| ext == "pack") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Repacks the bare repository at `path` into a single pack once it has more than [`MAX_PACKS`].
+/// Returns whether it did. Unreachable objects are kept, since a series that publication re-created
+/// without a ref may still be in use. Run it while no handle on the repository is reading objects.
+pub fn compact(path: &Path, timeout: Option<std::time::Duration>) -> Result<bool> {
+    if pack_count(path)? <= MAX_PACKS {
+        return Ok(false);
+    }
+    crate::bundle::run_git(
+        path,
+        &[
+            "repack",
+            "-a",
+            "-d",
+            "-q",
+            "--keep-unreachable",
+            "--no-write-bitmap-index",
+        ],
+        timeout,
+    )?;
+    Ok(true)
+}
+
 pub struct BareCache {
     repo: Repository,
     path: PathBuf,

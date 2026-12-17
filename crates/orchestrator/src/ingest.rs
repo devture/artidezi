@@ -521,6 +521,11 @@ impl StateAccess {
         record_bytes: &[u8],
     ) -> Result<SeriesInspection> {
         let mut inspection = SeriesInspection::default();
+        // Holds off cache compaction while libgit2 reads from the cache's packs.
+        let _reading = self
+            .cache_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Ok(record) = serde_json::from_slice::<AttemptRecord>(record_bytes) else {
             return Ok(inspection);
         };

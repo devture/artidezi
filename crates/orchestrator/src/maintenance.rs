@@ -18,6 +18,31 @@ pub struct TickReport {
     pub artifact_cleanup: Option<artidezi_store::retention::CleanupReport>,
 }
 
+/// Far longer than repacking a large repository takes, but short of a worker's upload timeout.
+const COMPACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The directories in `dir`, sorted. A missing `dir` has none.
+fn subdirectories(dir: &std::path::Path, errors: &mut Vec<String>) -> Vec<std::path::PathBuf> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return vec![],
+        Err(error) => {
+            errors.push(format!("cache compaction: {}: {error}", dir.display()));
+            return vec![];
+        }
+    };
+    let mut dirs = vec![];
+    for entry in entries {
+        match entry.and_then(|entry| Ok((entry.file_type()?, entry.path()))) {
+            Ok((kind, path)) if kind.is_dir() => dirs.push(path),
+            Ok(_) => {}
+            Err(error) => errors.push(format!("cache compaction: {}: {error}", dir.display())),
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
 impl Orchestrator {
     /// One maintenance pass: expire dead leases, resume due CI waits and reconcile proposals.
     pub fn tick(&mut self) -> Result<TickReport> {
@@ -60,6 +85,8 @@ impl Orchestrator {
             Ok(errors) => report.errors.extend(errors),
             Err(error) => report.errors.push(format!("improvement findings: {error}")),
         }
+        // Also while discovery is paused: manual publication and worker results still use caches.
+        report.errors.extend(self.compact_caches(now));
         // Before the pause check: pausing automatic work does not silence attention. Observation
         // reads the forge first, so the projection sees what it found.
         match self.observe_repositories_at(now) {
@@ -143,6 +170,56 @@ impl Orchestrator {
         // Improvement issues are reported by their own job, outside this exclusive operation:
         // see `ImprovementReporter`.
         Ok(report)
+    }
+
+    /// Repacks at most one cache that many fetches left in many packs, so that a slow repack holds
+    /// up other operations for one tick only. Publication reads deep into history, and libgit2
+    /// reports objects in packs it has no descriptor left to open as missing. This runs between
+    /// operations, and skips the pass while a worker's bundles are being inspected, so that nothing
+    /// reads from a pack the repack removes. A cache whose repack failed waits an hour.
+    fn compact_caches(&mut self, now: Timestamp) -> Vec<String> {
+        let gate = self.cache_gate.clone();
+        let _writing = match gate.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return vec![],
+        };
+        let mut errors = vec![];
+        // `<forge>/<remote>.git`, and the same under `@app-sources`; see `open_cache`.
+        let mut caches = vec![];
+        for root in [
+            self.caches_root.clone(),
+            self.caches_root.join("@app-sources"),
+        ] {
+            for forge in subdirectories(&root, &mut errors) {
+                if forge.file_name().is_some_and(|name| name == "@app-sources") {
+                    continue;
+                }
+                caches.extend(
+                    subdirectories(&forge, &mut errors)
+                        .into_iter()
+                        .filter(|path| path.extension().is_some_and(|ext| ext == "git")),
+                );
+            }
+        }
+        self.compaction_retries
+            .retain(|path, retry| caches.contains(path) && *retry > now);
+        for path in caches {
+            if self.compaction_retries.contains_key(&path) {
+                continue;
+            }
+            match artidezi_git::cache::compact(&path, Some(COMPACTION_TIMEOUT)) {
+                Ok(false) => continue,
+                Ok(true) => break,
+                Err(error) => {
+                    errors.push(format!("cache compaction: {}: {error}", path.display()));
+                    self.compaction_retries
+                        .insert(path, now + SignedDuration::from_hours(1));
+                    break;
+                }
+            }
+        }
+        errors
     }
 
     fn snapshot_database(&mut self, now: Timestamp, report: &mut TickReport) {

@@ -179,7 +179,11 @@ them. Job bytes and schema versions remain unchanged; expiry ends exact offline 
 inputs, rather than rewriting historical jobs. Fresh tasks fetch fresh inputs from the forge.
 Changing retention durations or disabling cleanup does not restore previously expired inputs.
 
-Git caches live under `caches/` and contain fetched/imported/recreated objects. Published history can
+Git caches live under `caches/` and contain fetched/imported/recreated objects. Every fetch adds a
+pack, and libgit2 keeps a file descriptor open for each pack it reads, reporting objects in packs it
+cannot open as missing. The maintenance tick therefore repacks a cache with more than 50 packs into
+one, keeping unreachable objects: at most one cache per tick, between operations, never while a
+worker's bundles are being inspected, and also while discovery is paused. Published history can
 be refetched, but unpublished candidate material and active work require care; retain the whole data
 directory for a straightforward backup; its `backup/artidezi.sqlite` is a consistent database copy, at most an hour old. SQLite state and referenced artifacts must remain consistent.
 Configuration and credentials are separate backup concerns. At-rest encryption, evidence retention schedules,

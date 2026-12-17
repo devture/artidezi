@@ -352,6 +352,9 @@ restore from it, stop the orchestrator, move it over `artidezi.sqlite` and delet
 `artidezi.sqlite-wal` and `artidezi.sqlite-shm`. Tasks from the last hour are then missing.
 Do not delete caches while tasks are outstanding: candidate/imported Git objects can be useful for
 recovery even where published objects could be refetched.
+The orchestrator repacks a cache once fetches have left it with more than 50 packs, so caches need
+no Git housekeeping of their own. A file-by-file copy taken during a repack may miss a cache's
+objects; caches can be refetched, but candidate material lives only there.
 
 Schema migrations run when the store opens. Preserve a pre-upgrade backup and finish or deliberately
 hold outstanding work before operational changes. [Artifact retention](artifact-retention.md) can

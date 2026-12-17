@@ -110,6 +110,11 @@ pub struct Orchestrator {
     pub db: Db,
     pub artifacts: ArtifactStore,
     caches_root: PathBuf,
+    /// Bundle inspection reads caches outside the operation lock; compaction must not repack a
+    /// cache under it. See [`Orchestrator::compact_caches`].
+    cache_gate: Arc<std::sync::RwLock<()>>,
+    /// Caches whose compaction failed, and when to try again.
+    compaction_retries: BTreeMap<PathBuf, Timestamp>,
     forges: BTreeMap<String, Arc<dyn ForgeAdapter>>,
     bot: Identity,
     last_artifact_cleanup: Timestamp,
@@ -174,6 +179,8 @@ impl Orchestrator {
             db,
             artifacts,
             caches_root: data_dir.join("caches"),
+            cache_gate: Arc::default(),
+            compaction_retries: BTreeMap::new(),
             forges: forges
                 .into_iter()
                 .map(|(name, adapter)| (name, Arc::from(adapter)))

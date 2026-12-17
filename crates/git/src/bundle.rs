@@ -20,7 +20,11 @@ use crate::{GitError, Result};
 /// Keeps a hanging bundle from wedging a worker or controller forever.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-fn run_git(repo_dir: &Path, args: &[&str], timeout: Option<Duration>) -> Result<Vec<u8>> {
+pub(crate) fn run_git(
+    repo_dir: &Path,
+    args: &[&str],
+    timeout: Option<Duration>,
+) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     // Git commands, fetch in particular, can start a detached `git maintenance run --auto` that
     // outlives this call and keeps writing into the repository while callers inspect or delete it.
