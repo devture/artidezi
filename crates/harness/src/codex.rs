@@ -9,11 +9,16 @@
 //! implemented yet and are refused rather than approximated.
 //!
 //! The flag set below was confirmed against Codex 0.154.0 on the real worker (2026-09-11):
-//! `codex exec` does not accept `--ask-for-approval` (exec never asks), the profile model
+//! `codex exec` does not accept `--ask-for-approval`, the profile model
 //! `default` means "omit `-m` and let Codex choose", reasoning effort is the Codex config key
 //! `model_reasoning_effort`, and `CODEX_HOME` must not live under `/tmp` because Codex refuses
 //! to create its helper binaries there. The `codex-code-mode-host` companion must be installed
 //! next to `codex` or the agent has no execution tool at all.
+//!
+//! Codex 0.177 showed that exec does not ignore approvals: with its default policy it rejects any
+//! approval request on the spot and warns about that at the start of every run. The adapter
+//! therefore sets `approval_policy="never"` explicitly, after any profile settings so a profile
+//! cannot bring approvals back.
 
 use std::path::PathBuf;
 
@@ -180,6 +185,9 @@ impl HarnessAdapter for CodexHarness {
             args.push("-c".into());
             args.push("model_provider=\"artidezi\"".into());
         }
+        // After the profile settings: an unattended run has nobody to approve anything.
+        args.push("-c".into());
+        args.push("approval_policy=\"never\"".into());
         args.push("-".into());
 
         let prompt = std::fs::read(ctx.task_document).map_err(|source| HarnessError::Io {
@@ -243,6 +251,95 @@ fn toml_literal(value: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use artidezi_contract::Job;
+    use artidezi_contract::common::{ArtifactRef, Outcome};
+    use artidezi_contract::job::*;
+
+    fn job(settings: serde_json::Value) -> Job {
+        Job {
+            schema_version: 2,
+            attempt_id: "att_1".into(),
+            task_id: "tsk_1".into(),
+            attempt_number: 1,
+            prompt_template_version: 1,
+            agent_profile: AgentProfile {
+                name: "codex".into(),
+                harness: Harness::Codex,
+                harness_version_constraint: "*".into(),
+                model: "default".into(),
+                model_settings: serde_json::from_value(settings).unwrap(),
+                model_endpoint: ModelEndpointRef {
+                    auth_mode: "openai_api_key".into(),
+                    credential_ref: "openai".into(),
+                    base_url: None,
+                },
+            },
+            worker_requirements: WorkerRequirements {
+                harness_sandbox: HarnessSandbox::Disabled,
+                required_tags: vec![],
+            },
+            network: NetworkPolicy {
+                command_egress: CommandEgress {
+                    mode: EgressMode::PublicInternet,
+                    allowed_domains: None,
+                    denied_domains: vec![],
+                    private_network: PrivateNetworkMode::Blocked,
+                    allowed_private_endpoints: vec![],
+                },
+                web_search: WebSearch {
+                    mode: WebSearchMode::Disabled,
+                    domain_scope: WebSearchScope::PublicInternet,
+                    allowed_domains: None,
+                },
+            },
+            limits: Limits {
+                wall_clock_seconds: 60,
+                result_json_max_bytes: 1024,
+                max_commits_per_repository: 5,
+                max_diff_bytes_per_repository: 1024,
+                max_commit_message_bytes: 256,
+            },
+            allowed_outcomes: vec![Outcome::NeedsHuman],
+            repositories: vec![],
+            task_document: ArtifactRef {
+                sha256: "b".repeat(64),
+                size: 1,
+            },
+            previous_attempt: None,
+            improvements: None,
+        }
+    }
+
+    #[test]
+    fn invocation_never_asks_for_approval_even_if_a_profile_tries() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = dir.path().join("credentials");
+        std::fs::create_dir(&credentials).unwrap();
+        std::fs::write(credentials.join("api_key"), "sk-test\n").unwrap();
+        let task = dir.path().join("task.md");
+        std::fs::write(&task, "Do the task.").unwrap();
+        let job = job(serde_json::json!({"approval_policy": "on-request"}));
+        let invocation = CodexHarness {
+            binary: "codex".into(),
+        }
+        .build_invocation(&InvocationContext {
+            job: &job,
+            workspace: dir.path(),
+            task_document: &task,
+            result_path: &dir.path().join("out/result.json"),
+            primary_repo_dir: &dir.path().join("repo"),
+            home: &dir.path().join("home"),
+            tmp: &dir.path().join("tmp"),
+            credential_dir: Some(&credentials),
+        })
+        .unwrap();
+        let args = invocation.args.join(" ");
+        assert!(args.contains("--sandbox danger-full-access"), "{args}");
+        assert!(
+            args.ends_with("-c approval_policy=\"on-request\" -c approval_policy=\"never\" -"),
+            "{args}"
+        );
+    }
 
     #[test]
     fn transcript_facts_are_extracted_leniently() {

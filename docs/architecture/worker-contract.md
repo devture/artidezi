@@ -171,7 +171,9 @@ are not executed on the controller.
 
 The [Codex adapter](../../crates/harness/src/codex.rs), [Pi adapter](../../crates/harness/src/pi.rs)
 and [Claude adapter](../../crates/harness/src/claude.rs) support the full-access worker-boundary
-path; strict harness sandbox mode is rejected. Pi uses its OpenAI-compatible Chat Completions
+path; strict harness sandbox mode is rejected. The Codex adapter runs `codex exec` without its
+sandbox and with `approval_policy="never"`, which overrides any profile setting, because nobody can
+answer an approval request during an unattended run. Pi uses its OpenAI-compatible Chat Completions
 provider configuration, so any endpoint implementing that API can be selected through
 `model_endpoints` without a Pi-specific provider integration. The Claude adapter runs Claude Code
 headless (`claude --print`, `stream-json` output) with an Anthropic API key in its environment,
