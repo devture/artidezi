@@ -6,7 +6,12 @@
 use super::{GithubAppIdentity, GithubForge};
 use artidezi_contract::time::{SignedDuration, Timestamp};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use openssl::{hash::MessageDigest, pkey::PKey, rsa::Rsa, sign::Verifier};
+use openssl::{
+    hash::MessageDigest,
+    pkey::{Id, PKey},
+    pkey_ctx::PkeyCtx,
+    sign::Verifier,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -108,7 +113,10 @@ pub struct Fixture {
 }
 impl Fixture {
     pub fn new(base: &str, head: &str) -> Self {
-        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut ctx = PkeyCtx::new_id(Id::RSA).unwrap();
+        ctx.keygen_init().unwrap();
+        ctx.set_rsa_keygen_bits(2048).unwrap();
+        let key = ctx.keygen().unwrap();
         let pem = String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap();
         let public = PKey::public_key_from_pem(&key.public_key_to_pem().unwrap()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
