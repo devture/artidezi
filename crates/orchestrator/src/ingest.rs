@@ -219,7 +219,8 @@ impl Orchestrator {
         self.reject_run(task, attempt, message)
     }
 
-    /// A worker result could not be accepted: ask, or evaluate its incoming change again.
+    /// A worker result could not be accepted: ask, evaluate its incoming change again, or revise
+    /// the fix whose verification failed.
     ///
     /// Not atomic: a crash before it moved the task on leaves the task working with a rejected
     /// latest attempt, which startup acts on again ([`Self::resume_rejection`]). Each step can be
@@ -239,6 +240,9 @@ impl Orchestrator {
             && !task.state.is_terminal()
             && self.hold_fix_for_instance(task, attempt)?
         {
+            return Ok(());
+        }
+        if self.revise_failed_fix(task, attempt)? {
             return Ok(());
         }
         self.pause_task_source(task, HoldReason::FailedRun, message)?;
@@ -418,9 +422,10 @@ impl Orchestrator {
                         (_, _, None) => Some("did not run".to_owned()),
                     };
                     if let Some(failure) = failure {
-                        problems.push(format!(
-                            "repository {}: verification step {} failed: {failure}",
-                            collection.id, step.name
+                        problems.push(verification_failure(
+                            collection.id.as_str(),
+                            &step.name,
+                            &failure,
                         ));
                     }
                 }
@@ -476,6 +481,27 @@ impl Orchestrator {
 
         Ok((problems, result))
     }
+}
+
+/// The problem of a verification step that did not pass.
+fn verification_failure(repository: &str, step: &str, failure: &str) -> String {
+    format!("repository {repository}: verification step {step} failed: {failure}")
+}
+
+/// Whether failed verification is all that is wrong with a result.
+pub(crate) fn only_verification_failed(record: &AttemptRecord, problems: &[String]) -> bool {
+    !problems.is_empty()
+        && problems.iter().all(|problem| {
+            record.repositories.iter().any(|repository| {
+                repository.verification.iter().any(|step| {
+                    problem.starts_with(&verification_failure(
+                        repository.id.as_str(),
+                        &step.name,
+                        "",
+                    ))
+                })
+            })
+        })
 }
 
 /// Whether a validation problem means that the run did what it must not do, rather than that it

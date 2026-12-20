@@ -873,6 +873,10 @@ pub(in super::super) fn event_label(
             "Fix revised after a conflict with its target".into(),
             "progress",
         ),
+        "fix.verification_revision" => (
+            "Fix revised after its verification failed".into(),
+            "progress",
+        ),
         "fix.needs_attention" => (format!("Fix PR{number} waits for a person"), "attention"),
         "fix.publication_recovered" => ("Fix PR publication checked".into(), "neutral"),
         "fix.retired" => ("Fix retired: its issue ended".into(), "neutral"),

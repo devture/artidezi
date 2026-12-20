@@ -26,7 +26,8 @@ These are separate identities because completing an assessment must not erase it
    failed or uncertain work goes to human attention with the evidence preserved. A restart between
    judging a result invalid and acting on it leaves the task `working`; startup then acts on the
    stored judgement the same way: a transient failure is run again while its pool allows, an
-   incoming change gets the retry of a failed run, and anything else goes to a person.
+   incoming change gets the retry of a failed run, a fix gets its
+   [verification revision](improvements.md#failed-verification), and anything else goes to a person.
 6. [Maintenance](../../crates/orchestrator/src/maintenance.rs) reconciles proposals with the forge and
    completes delivery when the required changes have landed.
 

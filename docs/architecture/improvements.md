@@ -574,6 +574,18 @@ longer permits the fix) uses none and is tried again on the next check. A PR tha
 `fix.needs_attention` once per head and target; its task stays `awaiting_review`, so a merge or
 close of the PR is still observed. A failed check is logged and repeated on the next tick.
 
+### Failed verification
+
+A fix's proposal whose only validation problems are failed verification steps is revised once per
+fix task (`revise_failed_fix`), like a person's revision request: the new attempt resolves fresh bases and gets
+the previous commits. `fix.verification_revision`, with the failed attempt and its problems, is
+committed with the revision's attempt, so a restart queues no second one. Any other problem,
+a second failure or a revision that cannot be queued goes to a person. Incoming changes have the retry
+of a [failed run](lifecycle.md#reevaluation) instead.
+
+Every revision's prompt, also one a person asks for, shows the last 4 KiB of stdout and stderr of
+each failed verification step, fenced as untrusted output.
+
 ### Closing, declining and retiring
 
 ArtiDezi reconciles every row whose issue is not known to be closed, report-only and declined ones

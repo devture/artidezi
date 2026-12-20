@@ -414,7 +414,7 @@ fn fix_tasks_fix_one_issue_and_publish_a_pr_that_closes_it() {
 
     let attempt = w.orchestrator.db.latest_attempt(&fix.id).unwrap().unwrap();
     let job = w.orchestrator.load_job(&attempt).unwrap();
-    assert_eq!(job.prompt_template_version, 26);
+    assert_eq!(job.prompt_template_version, 27);
     assert!(job.improvements.is_none());
     let prompt =
         String::from_utf8(w.orchestrator.artifacts.get(&job.task_document).unwrap()).unwrap();
@@ -2636,6 +2636,97 @@ fn a_rejected_fix_result_waits_for_its_instance() {
     assert_eq!(
         moves,
         [serde_json::json!({"from": "waiting_to_retry", "to": "needs_human"})]
+    );
+}
+
+/// A fix whose commits fail the configured verification.
+fn unverified_agent(w: &World) -> PathBuf {
+    let script = std::fs::read_to_string(fix_agent(w, "fix-unverified.sh")).unwrap();
+    w.script(
+        "fix-unverified.sh",
+        &script.replace("CHANGES.md", "OTHER.md"),
+    )
+}
+
+/// A fix in a world whose verification says why it fails.
+fn fix_with_explained_verification() -> (World, Task) {
+    let mut w = World::with_config(&CONFIG.replace(
+        "command: [test, -f, CHANGES.md]",
+        "command: [sh, -c, 'test -f CHANGES.md || { echo no changelog entry >&2; exit 1; }']",
+    ));
+    let assessment = landed(&mut w, ONE_FINDING);
+    w.orchestrator.tick_at(later(10)).unwrap();
+    let fix = fix_tasks(&w, &assessment)[0].clone().unwrap();
+    (w, fix)
+}
+
+#[test]
+fn a_fix_whose_verification_failed_is_revised_once_with_the_output() {
+    let (mut w, fix) = fix_with_explained_verification();
+    let script = unverified_agent(&w);
+    assert_eq!(w.work(&script), AttemptState::Invalid);
+    let state = |w: &World| w.orchestrator.db.get_task(&fix.id).unwrap().state;
+    assert_eq!(state(&w), TaskState::Working);
+    assert_eq!(events_of(&w, &fix, "fix.verification_revision").len(), 1);
+    let attempts = w.orchestrator.db.list_attempts(&fix.id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    let job = w.orchestrator.load_job(&attempts[1]).unwrap();
+    assert!(job.previous_attempt.is_some());
+    let prompt =
+        String::from_utf8(w.orchestrator.artifacts.get(&job.task_document).unwrap()).unwrap();
+    assert!(prompt.contains("End of the output of role / changes-exist (stderr):"));
+    assert!(prompt.contains("no changelog entry\n"));
+    assert!(prompt.contains("ArtiDezi asked for this revision"));
+
+    let fixed = {
+        let script = fix_agent(&w, "fix-repaired.sh");
+        work_fix(&mut w, &script)
+    };
+    assert_eq!(fixed.state, TaskState::AwaitingReview);
+    assert_eq!(
+        w.orchestrator
+            .db
+            .list_merge_requests(&fix.id)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_fix_whose_verification_fails_again_needs_a_person() {
+    let (mut w, fix) = fix_with_explained_verification();
+    let script = unverified_agent(&w);
+    assert_eq!(w.work(&script), AttemptState::Invalid);
+    assert_eq!(w.work(&script), AttemptState::Invalid);
+    assert_eq!(
+        w.orchestrator.db.get_task(&fix.id).unwrap().state,
+        TaskState::NeedsHuman
+    );
+    assert_eq!(w.orchestrator.db.list_attempts(&fix.id).unwrap().len(), 2);
+    assert_eq!(events_of(&w, &fix, "fix.verification_revision").len(), 1);
+}
+
+#[test]
+fn an_unverified_fix_waits_for_its_instance_before_its_revision() {
+    let (mut w, fix) = fix_with_explained_verification();
+    let original = w.orchestrator.config.forges["fake"].api_base_url.clone();
+    repoint(&mut w, OTHER_INSTANCE);
+    let script = unverified_agent(&w);
+    assert_eq!(w.work(&script), AttemptState::Invalid);
+    let state = |w: &World| w.orchestrator.db.get_task(&fix.id).unwrap().state;
+    assert_eq!(state(&w), TaskState::WaitingToRetry);
+    repoint(&mut w, &original);
+    w.orchestrator.tick_at(later(30)).unwrap();
+    assert_eq!(state(&w), TaskState::Working);
+    assert_eq!(w.orchestrator.db.list_attempts(&fix.id).unwrap().len(), 2);
+    assert!(
+        w.orchestrator
+            .db
+            .list_task_holds()
+            .unwrap()
+            .iter()
+            .all(|(task, _)| task != &fix.id)
     );
 }
 

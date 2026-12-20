@@ -24,6 +24,9 @@ use git2::Oid;
 use crate::prompt::{self, PROMPT_TEMPLATE_VERSION, PreviousAttemptSummary};
 use crate::{Orchestrator, OrchestratorError, Result};
 
+/// How much of a failed step's stdout and stderr a revision is shown, each.
+const OUTPUT_TAIL_BYTES: u64 = 4 * 1024;
+
 /// Everything a worker needs for one attempt, with bundles as artifact references.
 #[derive(Clone, Debug)]
 pub struct BuiltJob {
@@ -479,6 +482,7 @@ impl Orchestrator {
             .map(|(record, result, feedback)| {
                 let mut commit_messages = vec![];
                 let mut verification_summary = vec![];
+                let mut failed_output = vec![];
                 for repo in &record.repositories {
                     if let Some(series) = &repo.series {
                         commit_messages.extend(
@@ -501,6 +505,18 @@ impl Orchestrator {
                                 _ => "did not run".to_owned(),
                             }
                         ));
+                        if !step.skipped && step.exit_code != Some(0) {
+                            for (stream, output) in
+                                [("stdout", &step.stdout), ("stderr", &step.stderr)]
+                            {
+                                if let Some(tail) = self.output_tail(output.as_ref()) {
+                                    failed_output.push((
+                                        format!("{} / {} ({stream})", repo.id, step.name),
+                                        tail,
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
                 PreviousAttemptSummary {
@@ -508,6 +524,7 @@ impl Orchestrator {
                     result: result.as_ref(),
                     commit_messages,
                     verification_summary,
+                    failed_output,
                     human_feedback: feedback,
                 }
             })
@@ -517,6 +534,7 @@ impl Orchestrator {
                     result: None,
                     commit_messages: vec![],
                     verification_summary: vec![],
+                    failed_output: vec![],
                     human_feedback: feedback,
                 })
             });
@@ -591,6 +609,13 @@ impl Orchestrator {
             validation_problems: vec![],
         };
         Ok((attempt, improvements_not_offered))
+    }
+
+    /// The end of a step's recorded output. Output that is empty or gone is none.
+    fn output_tail(&self, output: Option<&ArtifactRef>) -> Option<String> {
+        let bytes = self.artifacts.tail(output?, OUTPUT_TAIL_BYTES).ok()?;
+        let text = String::from_utf8_lossy(&bytes).trim().to_owned();
+        (!text.is_empty()).then_some(text)
     }
 
     pub fn load_job(&self, attempt: &Attempt) -> Result<Job> {

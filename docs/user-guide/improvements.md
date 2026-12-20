@@ -157,6 +157,13 @@ branch, the PR waits for a person.
 Before a fix publishes or closes anything, ArtiDezi checks that its issue is still open, labelled and
 its own.
 
+### When a fix's verification fails
+
+If the project's verification commands fail on an otherwise acceptable fix, ArtiDezi revises the fix once by
+itself, without a setting. The agent gets its previous commits and the end of the failed commands'
+output. This helps with mistakes in the fix and with failures of the worker's environment, such as a full
+disk or a failed download. If verification fails again, or the revision cannot be queued, the task needs a person.
+
 ### The limit on open fix PRs
 
 `max_open_fix_prs` caps the project's fix work. A slot is taken by every fix task that is not

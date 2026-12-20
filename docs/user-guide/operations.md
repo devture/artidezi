@@ -433,6 +433,7 @@ scheduled retry time; no comment or manual action is needed. If discovery alread
 a newer source head, recovery schedules a fresh evaluation within the existing source budget. It
 does not rerun the obsolete snapshot. Authentication errors, exhausted
 quota, a Claude Code run that reached its budget, invalid results, failed verification and exhausted retries still require attention.
+One exception is a fix of an improvement issue, which is [revised once](improvements.md#when-a-fixs-verification-fails) after failed verification.
 
 Enable retries only for workflows that tolerate repeated and potentially overlapping execution.
 Losing contact does not prove the original process or its detached containers stopped. The controller

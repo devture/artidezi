@@ -16,7 +16,7 @@ use artidezi_contract::improvements::{
 };
 use artidezi_contract::result::AgentResult;
 
-pub const PROMPT_TEMPLATE_VERSION: u32 = 26;
+pub const PROMPT_TEMPLATE_VERSION: u32 = 27;
 
 const RETRY_LATER_RULES: &str = "Use `retry_later` when a specific event outside this change has to come first, nobody responsible for this project can bring it about, and waiting for it is the sensible default: a release artifact that is announced but not published yet, an upstream service that is down, or an upstream release that adds needed support. There must be a sign that the wait can end, such as a merged fix, active work on one, or regular releases. A workaround that a person could choose instead, such as pinning an unreleased revision, does not make it a question; mention it in `summary`. Set `retry_reason` to the event, that sign and how you checked both, so that the next evaluation can check them again. Set `retry_hint` to `soon` when it can be expected within about a day, else to `slow`. Leave both null for every other outcome. The controller decides when and how often this change is evaluated again. Use `needs_human` when waiting would not help: the project's own configuration, dependencies, hosts or policy have to change, someone has to supply information, upstream declined or abandoned it, or there is no sign that it will happen, also after earlier evaluations waited for it. Then ask for a decision between concrete alternatives, not whether to wait. Do not use `retry_later` for a defect in the change, for pending checks, for work that can resolve the change now within project policy without bypassing the external prerequisite, or as a substitute for a verdict you are unsure about. Project or handler instructions that ask for `needs_human` in general, such as for an unsafe update or a fix outside the repository, do not rule out `retry_later`; ones that ask for it in this very case, such as for a missing upstream release, do. ";
 
@@ -108,6 +108,8 @@ pub struct PreviousAttemptSummary<'a> {
     pub result: Option<&'a AgentResult>,
     pub commit_messages: Vec<String>,
     pub verification_summary: Vec<String>,
+    /// Failed verification steps and streams, with the end of their output.
+    pub failed_output: Vec<(String, String)>,
     pub human_feedback: &'a str,
 }
 
@@ -270,7 +272,7 @@ pub fn render(
             writeln!(out, "- Input ref `refs/artidezi/inputs/{}` = `{}` (read-only, for inspection and diffing)", input.name, input.commit).unwrap();
         }
         if !repo.verification_recipe.is_empty() {
-            writeln!(out, "- After you finish, the supervisor runs this verification recipe against your commits:").unwrap();
+            writeln!(out, "- After you finish, the supervisor runs this verification recipe against your commits, with the environment you started with: variables you export and tools you install elsewhere do not apply there, but anything you break in the home directory does:").unwrap();
             for step in &repo.verification_recipe {
                 writeln!(out, "  - `{}`: `{}`", step.name, step.command.join(" ")).unwrap();
             }
@@ -346,9 +348,17 @@ pub fn render(
                 .collect();
             writeln!(out, "{}\n", fence("VERIFICATION", nonce, &lines.join("\n"))).unwrap();
         }
+        for (step, output) in &prev.failed_output {
+            writeln!(
+                out,
+                "End of the output of {step}:\n\n{}\n",
+                fence("VERIFICATION_OUTPUT", nonce, output.trim())
+            )
+            .unwrap();
+        }
         writeln!(
             out,
-            "Human feedback for this revision:\n\n{}\n",
+            "Feedback for this revision:\n\n{}\n",
             fence("FEEDBACK", nonce, prev.human_feedback.trim())
         )
         .unwrap();

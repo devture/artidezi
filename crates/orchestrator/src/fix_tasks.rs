@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use artidezi_config::ResolvedProjectPolicy;
 use artidezi_config::model::{DeliveryMode, Effects, same_bot_login};
 use artidezi_config::resolve::{ImprovementFix, TaskSelection};
+use artidezi_contract::attempt::AttemptRecord;
 use artidezi_contract::common::{Outcome, RepositoryAccess};
 use artidezi_contract::improvements::Finding;
 use artidezi_contract::result::AgentResult;
@@ -749,6 +750,54 @@ impl Orchestrator {
                 "agent reported failure",
             ),
         }
+    }
+
+    /// Queues one revision of a fix whose only problem is that its verification failed, and says
+    /// whether it did. Each fix task gets one: a check that fails again needs a person, as does a
+    /// revision that cannot be queued.
+    pub(crate) fn revise_failed_fix(&mut self, task: &Task, attempt: &Attempt) -> Result<bool> {
+        if task.kind != TaskKind::Improvement
+            || task.state.is_terminal()
+            || task.state == TaskState::NeedsHuman
+            || attempt.outcome != Some(Outcome::Proposal)
+        {
+            return Ok(false);
+        }
+        let Some(record) = &attempt.attempt_record else {
+            return Ok(false);
+        };
+        let record: AttemptRecord = match self.artifacts.get_json(record) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(attempt = %attempt.id, %error, "rejected record unreadable");
+                return Ok(false);
+            }
+        };
+        if !crate::ingest::only_verification_failed(&record, &attempt.validation_problems)
+            || self
+                .db
+                .list_events(&task.id)?
+                .iter()
+                .any(|event| event.kind == VERIFICATION_REVISION)
+        {
+            return Ok(false);
+        }
+        // The event is committed with the revision's attempt, so a crash in between queues no
+        // second one.
+        let queued = self.request_revision_recording(
+            &task.id,
+            VERIFICATION_FEEDBACK,
+            "orchestrator",
+            Some((
+                VERIFICATION_REVISION,
+                serde_json::json!({"failed_attempt_id": attempt.id, "problems": attempt.validation_problems}),
+            )),
+        );
+        if let Err(error) = queued {
+            tracing::warn!(task = %task.id, %error, "could not revise a fix whose verification failed");
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Lets a fix task's accepted result wait like for its issue's confirmation while the fix's
@@ -1555,6 +1604,11 @@ impl Orchestrator {
 
 /// How many revisions a fix task gets for conflicts with its target before it waits for a person.
 const CONFLICT_REVISIONS: usize = 2;
+
+/// The event of the revision that follows a failed verification.
+const VERIFICATION_REVISION: &str = "fix.verification_revision";
+
+const VERIFICATION_FEEDBACK: &str = "ArtiDezi asked for this revision: the supervisor's verification of the previous attempt failed, so nothing was published. The results above show the end of its output. Find out why. If the previous change caused the failure, correct it. If something else did, such as a full disk, a failed download or a tool that was not set up properly, re-apply the previous change and make sure that the verification commands pass in the original environment. If they also fail without the change, for a reason this fix should not address, use `needs_human` and explain it.";
 
 impl Orchestrator {
     /// Runs the in-memory merge check of an open fix PR against its current target. On a conflict
