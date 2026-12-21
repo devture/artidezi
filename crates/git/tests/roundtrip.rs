@@ -14,7 +14,13 @@ use artidezi_git::publish::{ContentRules, inspect, recreate, recreate_rebased};
 use artidezi_git::series::{CollectLimits, collect};
 use artidezi_git::workspace::{InputRefSpec, prepare_checkout};
 use artidezi_git::{Identity, bundle};
-use git2::{Oid, Repository, Signature};
+use git2::{Oid, Repository, RepositoryInitOptions, Signature};
+
+fn init_main(path: impl AsRef<Path>) -> Repository {
+    let mut options = RepositoryInitOptions::new();
+    options.initial_head("main").unwrap();
+    Repository::init_opts(path, &options).unwrap()
+}
 
 fn commit_file(repo: &Repository, path: &str, content: &str, message: &str) -> Oid {
     let workdir = repo.workdir().unwrap();
@@ -47,11 +53,7 @@ fn limits() -> CollectLimits {
 #[test]
 fn rebased_recreation_applies_a_clean_series_to_a_new_base() {
     let dir = tempfile::tempdir().unwrap();
-    let source = Repository::init_opts(
-        dir.path().join("source"),
-        git2::RepositoryInitOptions::new().initial_head("main"),
-    )
-    .unwrap();
+    let source = init_main(dir.path().join("source"));
     let base = commit_file(&source, "README.md", "base", "Base");
     let patch = commit_file(&source, "README.md", "adapted", "Adapt");
     source
@@ -115,11 +117,7 @@ fn rebased_recreation_refuses_to_follow_a_rename_to_another_file() {
 #[test]
 fn push_lease_refuses_a_stale_head_and_an_unexpected_existing_branch() {
     let dir = tempfile::tempdir().unwrap();
-    let source = Repository::init_opts(
-        dir.path().join("source"),
-        git2::RepositoryInitOptions::new().initial_head("main"),
-    )
-    .unwrap();
+    let source = init_main(dir.path().join("source"));
     let first = commit_file(&source, "README.md", "first", "First");
     let second = commit_file(&source, "README.md", "second", "Second");
     let cache = BareCache::open_or_init(&dir.path().join("cache")).unwrap();
@@ -212,11 +210,7 @@ fn full_round_trip() {
 
     // Upstream repository, standing in for the forge.
     let upstream_dir = root.join("upstream");
-    let upstream = Repository::init_opts(
-        &upstream_dir,
-        git2::RepositoryInitOptions::new().initial_head("main"),
-    )
-    .unwrap();
+    let upstream = init_main(&upstream_dir);
     commit_file(&upstream, "README.md", "hello\n", "Initial");
     let base = commit_file(
         &upstream,
@@ -407,11 +401,7 @@ fn full_round_trip() {
 #[test]
 fn collection_reports_problems() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init_opts(
-        dir.path(),
-        git2::RepositoryInitOptions::new().initial_head("main"),
-    )
-    .unwrap();
+    let repo = init_main(dir.path());
     let base = commit_file(&repo, "a", "1", "base");
     commit_file(&repo, "a", "2", "change");
     fs::write(dir.path().join("a"), "3").unwrap();
@@ -420,8 +410,19 @@ fn collection_reports_problems() {
     assert!(!collected.is_valid());
 
     fs::write(dir.path().join("a"), "2").unwrap();
+    // Restoring the contents leaves stale stat data in the index.
+    fs::File::options()
+        .write(true)
+        .open(dir.path().join("a"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    let index_path = repo.path().join("index");
+    let index_before = fs::read(&index_path).unwrap();
     let collected = collect(dir.path(), "other", base, limits()).unwrap();
     assert!(collected.problems[0].contains("instead of refs/heads/other"));
+    assert!(collected.dirty_tracked_files.is_empty());
+    assert_eq!(fs::read(index_path).unwrap(), index_before);
 
     // Too many commits.
     for i in 0..3 {
@@ -539,11 +540,7 @@ fn tags_reach_a_checkout_only_when_asked_for_and_follow_the_upstream() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let upstream_dir = root.join("upstream");
-    let upstream = Repository::init_opts(
-        &upstream_dir,
-        git2::RepositoryInitOptions::new().initial_head("main"),
-    )
-    .unwrap();
+    let upstream = init_main(&upstream_dir);
     let first = commit_file(&upstream, "app.txt", "1\n", "First");
     let tag = |name: &str, oid: Oid, annotated: bool| {
         let object = upstream.find_object(oid, None).unwrap();
@@ -584,7 +581,7 @@ fn tags_reach_a_checkout_only_when_asked_for_and_follow_the_upstream() {
     bundle::create(cache.path(), &snapshot, &["refs/heads/main", "--tags"]).unwrap();
     let with = prepare_checkout(&snapshot, &root.join("with"), "main", head, &[], true).unwrap();
     let names = with.tag_names(None).unwrap();
-    let names: Vec<_> = names.iter().flatten().flatten().collect();
+    let names = names.iter().collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(names, ["moved", "v1", "v1.1"]);
     for (name, oid) in [("moved", head), ("v1", first), ("v1.1", hotfix)] {
         let reference = with.find_reference(&format!("refs/tags/{name}")).unwrap();

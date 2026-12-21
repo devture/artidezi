@@ -62,7 +62,9 @@ fn fixture() -> Fixture {
     let upstream_dir = root.join("upstream");
     let upstream = Repository::init_opts(
         &upstream_dir,
-        git2::RepositoryInitOptions::new().initial_head("main"),
+        git2::RepositoryInitOptions::new()
+            .initial_head("main")
+            .unwrap(),
     )
     .unwrap();
     commit_file(&upstream, "README.md", "hello\n", "Initial");
