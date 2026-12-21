@@ -102,7 +102,9 @@ fn forgejo_contract() {
     let dir = tempfile::tempdir().unwrap();
     let work = Repository::init_opts(
         dir.path().join("work"),
-        git2::RepositoryInitOptions::new().initial_head("main"),
+        git2::RepositoryInitOptions::new()
+            .initial_head("main")
+            .unwrap(),
     )
     .unwrap();
     let base = commit_file(&work, "README.md", "hello\n", "Initial");

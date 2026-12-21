@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn packaged_git_supports_https_remotes() {
-        // git2 0.21 has no default transport features. Vendoring OpenSSL alone does not
+        // git2 has no default transport features. Vendoring OpenSSL alone does not
         // enable HTTPS; the first private Forgejo deployment caught that omission.
         assert!(git2::Version::get().https());
     }

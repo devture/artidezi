@@ -77,12 +77,13 @@ pub fn collect(
         ));
     }
 
-    // Working tree state.
+    // Inspect working tree state without refreshing the index on disk.
     let mut options = StatusOptions::new();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
-        .include_ignored(false);
+        .include_ignored(false)
+        .update_index(false);
     for entry in repo.statuses(Some(&mut options))?.iter() {
         let status = entry.status();
         if status.intersects(Status::WT_NEW) {

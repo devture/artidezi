@@ -120,9 +120,12 @@ They also exercise concurrent scans without duplicate source claims and subseque
 Store tests cover concurrent leasing/pause decisions and identical artifact uploads.
 
 The default image contains a static musl binary, CA certificates and Git on Ubuntu LTS. Its build checks
-that the binary needs no ELF interpreter or shared libraries. The Compose `development` stage adds Python
-for the scripted worker and installs the pinned Pi coding agent and Claude Code. A standalone worker still needs its
-selected harness and verification tools.
+that the binary needs no ELF interpreter or shared libraries. Source builds that force system
+libgit2 with `LIBGIT2_NO_VENDOR=1` need libgit2 2.0.x. Leave the override unset to allow Cargo to
+build the bundled copy when a compatible system library is unavailable.
+
+The Compose `development` stage adds Python for the scripted worker and installs the pinned Pi coding
+agent and Claude Code. A standalone worker still needs its selected harness and verification tools.
 UI assets are embedded in the executable; serving the UI does not require Node or an asset directory.
 The logo and favicon share the SVG in [branding assets](../../assets/branding/README.md).
 Their URLs contain the SHA-256 of their embedded content. Matching assets use one-year immutable

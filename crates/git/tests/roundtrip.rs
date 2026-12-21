@@ -49,7 +49,9 @@ fn rebased_recreation_applies_a_clean_series_to_a_new_base() {
     let dir = tempfile::tempdir().unwrap();
     let source = Repository::init_opts(
         dir.path().join("source"),
-        git2::RepositoryInitOptions::new().initial_head("main"),
+        git2::RepositoryInitOptions::new()
+            .initial_head("main")
+            .unwrap(),
     )
     .unwrap();
     let base = commit_file(&source, "README.md", "base", "Base");
@@ -117,7 +119,9 @@ fn push_lease_refuses_a_stale_head_and_an_unexpected_existing_branch() {
     let dir = tempfile::tempdir().unwrap();
     let source = Repository::init_opts(
         dir.path().join("source"),
-        git2::RepositoryInitOptions::new().initial_head("main"),
+        git2::RepositoryInitOptions::new()
+            .initial_head("main")
+            .unwrap(),
     )
     .unwrap();
     let first = commit_file(&source, "README.md", "first", "First");
@@ -214,7 +218,9 @@ fn full_round_trip() {
     let upstream_dir = root.join("upstream");
     let upstream = Repository::init_opts(
         &upstream_dir,
-        git2::RepositoryInitOptions::new().initial_head("main"),
+        git2::RepositoryInitOptions::new()
+            .initial_head("main")
+            .unwrap(),
     )
     .unwrap();
     commit_file(&upstream, "README.md", "hello\n", "Initial");
@@ -409,7 +415,9 @@ fn collection_reports_problems() {
     let dir = tempfile::tempdir().unwrap();
     let repo = Repository::init_opts(
         dir.path(),
-        git2::RepositoryInitOptions::new().initial_head("main"),
+        git2::RepositoryInitOptions::new()
+            .initial_head("main")
+            .unwrap(),
     )
     .unwrap();
     let base = commit_file(&repo, "a", "1", "base");
@@ -541,7 +549,9 @@ fn tags_reach_a_checkout_only_when_asked_for_and_follow_the_upstream() {
     let upstream_dir = root.join("upstream");
     let upstream = Repository::init_opts(
         &upstream_dir,
-        git2::RepositoryInitOptions::new().initial_head("main"),
+        git2::RepositoryInitOptions::new()
+            .initial_head("main")
+            .unwrap(),
     )
     .unwrap();
     let first = commit_file(&upstream, "app.txt", "1\n", "First");
@@ -584,7 +594,7 @@ fn tags_reach_a_checkout_only_when_asked_for_and_follow_the_upstream() {
     bundle::create(cache.path(), &snapshot, &["refs/heads/main", "--tags"]).unwrap();
     let with = prepare_checkout(&snapshot, &root.join("with"), "main", head, &[], true).unwrap();
     let names = with.tag_names(None).unwrap();
-    let names: Vec<_> = names.iter().flatten().flatten().collect();
+    let names: Vec<_> = names.iter().collect::<Result<_, _>>().unwrap();
     assert_eq!(names, ["moved", "v1", "v1.1"]);
     for (name, oid) in [("moved", head), ("v1", first), ("v1.1", hotfix)] {
         let reference = with.find_reference(&format!("refs/tags/{name}")).unwrap();
