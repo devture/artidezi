@@ -15,7 +15,7 @@ rust-version = "1.99"
 anyhow = "1.0"
 argon2 = "0.6.0"
 clap = { version = "4.6", features = ["derive"] }
-git2 = { version = "0.21", features = ["https", "vendored-openssl"] }
+git2 = { version = "0.22", features = ["https", "vendored-openssl"] }
 hex = "0.4"
 # tzdb-bundle-always: time zone names keep working in images without /usr/share/zoneinfo.
 jiff = { version = "1.0", features = ["tzdb-bundle-always"] }

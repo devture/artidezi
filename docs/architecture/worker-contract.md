@@ -206,6 +206,7 @@ are retained as private attempt artifacts. Other harness failures remain held fo
 
 The supervisor collects committed linear series above the recorded bases. It reports dirty trees,
 branch/base changes, read-only violations, size/count limit problems and per-commit metadata.
+The working tree status check leaves the on-disk Git index untouched.
 A `proposal` must match actual changed writable repositories. `approve_untouched`, `needs_human`,
 `retry_later` and `failed` cannot be used to smuggle a changed series through the result contract.
 `retry_later` is allowed only in jobs that assess an incoming change, never for revising its proposal,
