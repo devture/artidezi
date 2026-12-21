@@ -296,6 +296,18 @@ agent_profiles:
     worker_pool: maintenance
 ```
 
+With `model: default`, ArtiDezi lets Claude Code choose the model. For aliases such as `opus`,
+ArtiDezi passes the alias through and Claude Code resolves it. Either choice can select a different
+model after a CLI upgrade. For example, Claude Code 2.1.354 can move these selections from Opus 5.5
+to Opus 5.6, depending on the plan and provider.
+
+If your workflow depends on a specific model or data-handling policy, pin an approved model ID in
+`agent_profiles.<name>.model`. The example above sets `agent_profiles.claude.model` to
+`claude-opus-5-5` to keep selecting Opus 5.5. On the Claude API, Opus 5.6 requires 30-day data
+retention unless your organization is eligible to use that model with zero data retention (ZDR).
+The API rejects requests that fail this requirement with HTTP 400. Before selecting Opus 5.6,
+check [Anthropic's model-specific data retention requirements](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention#model-specific-data-retention-requirements).
+
 Claude Code caches prompts itself. Its attempts record cache reads and writes and Claude Code's own
 cost estimate, which the task pages show next to the token counts. The estimate uses Claude Code's
 price table and is not the provider's bill. An orchestrator that knows these fields says so when it
