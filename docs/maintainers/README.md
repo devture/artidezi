@@ -72,6 +72,14 @@ Change those source templates for persistent local configuration changes. Prepar
 `local-admin` declaration with a generated initial password hash to the private copied config;
 the SQLite password can change independently.
 
+When upgrading an existing local stack from a version older than Forgejo 17.0.5, keep the
+`forgejo` volume and start the updated stack with `just services-start`. Then sign in to
+Forgejo as an administrator, open the cron task panel at `/admin/monitor/cron`, and run
+**Rebuild issue indexer** once. The existing volume retains the default Bleve issue index, and
+the issue search access-control fix takes effect only after that index is rebuilt.
+Fresh volumes build their index on the patched version and can skip this step. See the
+[Forgejo 17.0.5 release notes](https://codeberg.org/forgejo/forgejo/src/branch/forgejo/release-notes-published/17.0.5.md).
+
 For additional private fixture projects or an external isolated worker, put a complete orchestrator
 configuration in ignored `var/services/orchestrator.local.yaml`. In the scripted mode,
 `just services-start` uses it instead of the default template and preserves it across rebuilds; the
