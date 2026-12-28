@@ -877,21 +877,43 @@ pub struct PostponedRetries {
     pub slow: SlowRetries,
 }
 
-/// Evenly spaced evaluations of a change that waits for something slow. Unlike the others, they are
-/// counted until a person acts, so that updates of the change cannot extend the wait forever.
+/// Evaluations of a change that waits for something slow. Unlike the others, they are counted
+/// until a person acts, so that updates of the change cannot extend the wait forever.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SlowRetries {
     pub max: u32,
-    pub delay_seconds: u32,
+    pub initial_delay_seconds: u32,
+    pub multiplier: u32,
+    pub max_delay_seconds: u32,
+    /// A fixed interval. When set, it replaces the growing delays.
+    #[serde(rename = "delay_seconds", skip_serializing_if = "Option::is_none")]
+    pub fixed_delay_seconds: Option<u32>,
 }
 
 impl Default for SlowRetries {
     fn default() -> Self {
         Self {
             max: 6,
-            delay_seconds: 604_800,
+            initial_delay_seconds: 86_400,
+            multiplier: 2,
+            max_delay_seconds: 604_800,
+            fixed_delay_seconds: None,
         }
+    }
+}
+
+impl SlowRetries {
+    /// The wait before a retry, given how many were used before it.
+    pub fn delay_seconds(&self, used: u32) -> u32 {
+        self.fixed_delay_seconds.unwrap_or_else(|| {
+            growing_delay(
+                self.initial_delay_seconds,
+                self.multiplier,
+                self.max_delay_seconds,
+                used,
+            )
+        })
     }
 }
 

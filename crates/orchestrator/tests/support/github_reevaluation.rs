@@ -984,8 +984,8 @@ fn a_cleared_blocker_is_delivered_and_people_end_the_wait() {
 }
 
 #[test]
-fn a_slow_blocker_is_checked_weekly_and_updates_do_not_extend_the_wait() {
-    const WEEK: i64 = 7 * 86_400;
+fn a_slow_blocker_backs_off_and_updates_do_not_extend_the_wait() {
+    const DAY: i64 = 86_400;
     let (mut w, f) = safe_world(true);
     discovery(&mut w).max_runs_per_pull_request = 2;
     retries(&mut w).retry_later.slow.max = 3;
@@ -997,12 +997,12 @@ fn a_slow_blocker_is_checked_weekly_and_updates_do_not_extend_the_wait() {
     assert_eq!(held.reason, HoldReason::TemporaryBlocker);
     assert_eq!(held.retry, Some(EvaluationRetry::RetryLaterSlow));
     assert_eq!((held.retries, held.max_retries), (1, 3));
-    assert!(((held.next_at.unwrap() - held.since).as_secs() - WEEK).abs() < 60);
+    assert!(((held.next_at.unwrap() - held.since).as_secs() - DAY).abs() < 60);
     assert!(!source(&w).paused);
     advance_target(&w);
-    assert!(tick(&mut w, WEEK - 600).discovered.is_empty());
+    assert!(tick(&mut w, DAY - 600).discovered.is_empty());
     reopen(&mut w, &f);
-    id = tick(&mut w, WEEK + 120).discovered.remove(0);
+    id = tick(&mut w, DAY + 120).discovered.remove(0);
     assert_eq!(source(&w).runs, 1);
     assert_eq!(source(&w).reevaluations.retry_later_slow, 1);
     assert!(prompt(&w, &id).contains("The merged fix is not released yet"));
@@ -1016,6 +1016,7 @@ fn a_slow_blocker_is_checked_weekly_and_updates_do_not_extend_the_wait() {
     w.work(&script);
     let held = hold(&w);
     assert_eq!((held.retries, held.max_retries), (2, 3));
+    assert!(((held.next_at.unwrap() - held.since).as_secs() - 2 * DAY).abs() < 60);
 
     // Without budget it waits with the blocker instead of asking a person, and is looked at once.
     move_source_head_to(&w, &f, "3.0.0");
@@ -1028,7 +1029,7 @@ fn a_slow_blocker_is_checked_weekly_and_updates_do_not_extend_the_wait() {
     );
     assert_eq!(held.blocked_until, None);
     reopen(&mut w, &f);
-    let queued = tick(&mut w, WEEK + 120).discovered;
+    let queued = tick(&mut w, 2 * DAY + 120).discovered;
     assert_eq!(queued.len(), 1);
     id = queued[0].clone();
     assert!(prompt(&w, &id).contains("The merged fix is not released yet"));
@@ -1037,11 +1038,13 @@ fn a_slow_blocker_is_checked_weekly_and_updates_do_not_extend_the_wait() {
 
     // Also when it moves only right before the check, and the checks run out all the same.
     w.work(&script);
-    assert_eq!(hold(&w).retries, 3);
+    let held = hold(&w);
+    assert_eq!(held.retries, 3);
+    assert!(((held.next_at.unwrap() - held.since).as_secs() - 4 * DAY).abs() < 60);
     move_source_head_to(&w, &f, "4.0.0");
     reopen(&mut w, &f);
-    let mut queued = tick(&mut w, WEEK + 120).discovered;
-    queued.extend(tick(&mut w, WEEK + 240).discovered);
+    let mut queued = tick(&mut w, 4 * DAY + 120).discovered;
+    queued.extend(tick(&mut w, 4 * DAY + 240).discovered);
     assert_eq!(queued.len(), 1);
     id = queued.remove(0);
     assert_eq!(source(&w).reevaluations.retry_later_slow, 3);
@@ -1378,7 +1381,7 @@ fn an_older_run_that_moved_its_commits_stays_with_a_person() {
 
 #[test]
 fn a_slow_retry_that_is_blocked_again_continues_one_attention_episode() {
-    const WEEK: i64 = 7 * 86_400;
+    const DAY: i64 = 86_400;
     let (mut w, f) = safe_world(true);
     scan(&mut w);
     let script = slowly_blocked(&w);
@@ -1388,7 +1391,7 @@ fn a_slow_retry_that_is_blocked_again_continues_one_attention_episode() {
         Some((AttentionKind::Stuck, "blocker".into()))
     );
     reopen(&mut w, &f);
-    let id = tick(&mut w, WEEK + 120).discovered.remove(0);
+    let id = tick(&mut w, DAY + 120).discovered.remove(0);
     assert_eq!(task_state(&w, &id), TaskState::Working);
     assert_eq!(source(&w).hold, None);
     // The running retry continues the blocker's episode instead of resolving it.

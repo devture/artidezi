@@ -76,7 +76,7 @@ impl Orchestrator {
             EvaluationRetry::RetryLaterSlow if retries.retry_later.max == 0 => (0, 0),
             EvaluationRetry::RetryLaterSlow => (
                 retries.retry_later.slow.max,
-                retries.retry_later.slow.delay_seconds,
+                retries.retry_later.slow.delay_seconds(used),
             ),
             EvaluationRetry::Unknown => (0, 0),
         }

@@ -831,8 +831,19 @@ pub fn validate(config: &Config) -> Vec<Problem> {
             {
                 problems.push(problem(format!("{ctx}: retries.retry_later needs max 0-10, multiplier 1-10 and 60 <= initial_delay_seconds <= max_delay_seconds <= 604800")));
             }
-            if retries.slow.max > 52 || !(3600..=2_592_000).contains(&retries.slow.delay_seconds) {
-                problems.push(problem(format!("{ctx}: retries.retry_later.slow needs max 0-52 and 3600 <= delay_seconds <= 2592000")));
+            let slow = retries.slow;
+            if slow.max > 52
+                || !(1..=10).contains(&slow.multiplier)
+                || !(3600..=2_592_000).contains(&slow.initial_delay_seconds)
+                || !(slow.initial_delay_seconds..=2_592_000).contains(&slow.max_delay_seconds)
+            {
+                problems.push(problem(format!("{ctx}: retries.retry_later.slow needs max 0-52, multiplier 1-10 and 3600 <= initial_delay_seconds <= max_delay_seconds <= 2592000")));
+            }
+            if slow
+                .fixed_delay_seconds
+                .is_some_and(|delay| !(3600..=2_592_000).contains(&delay))
+            {
+                problems.push(problem(format!("{ctx}: retries.retry_later.slow needs 3600 <= delay_seconds <= 2592000 when set")));
             }
             for (name, retries) in [
                 ("failed", discovery.retries.failed),

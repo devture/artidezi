@@ -128,9 +128,12 @@ announced retry. `reconsider` then decides, with the next look reserved before a
   delivery retry this doesn't pause the source. Validation problems that `broke_a_rule`, and
   provider refusals over credentials, permissions or quota and Claude Code's own budget or turn
   limit, go to a person instead.
-- `run_postponed` does the same for a `retry_later` result: with a `retry_later` retry and growing
-  delays, or, for the hint `slow`, with an evenly spaced `retry_later_slow` retry. It reads nothing from the forge and publishes nothing. The next evaluation of the same change gets
-  the reported blocker as untrusted task text. Once the retries are used, a person is asked.
+- `run_postponed` does the same for a `retry_later` result.
+  The hint selects a `retry_later` or `retry_later_slow` retry.
+  Both use capped exponential backoff by default, based on the number of retries already used for that kind.
+  The controller saves the due time on the hold.
+  The next evaluation of the same change gets the reported blocker as untrusted task text.
+  Once the retries are used, ArtiDezi asks a person.
 - A slow wait survives a spent run budget: a head that differs is then noted in `rebased_head` and
   evaluated when the wait is due, counted as that retry. Such retries aren't reset by a change that
   differs, so updates cannot prolong the wait without end.
