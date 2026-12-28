@@ -87,7 +87,7 @@
 			"depNameTemplate": "rust",
 			"packageNameTemplate": "docker.io/rust",
 			"versioningTemplate": "docker",
-			"extractVersionTemplate": "^(?<version>\\d+\\.\\d+\\.\\d+)-alpine3\\.24$"
+			"extractVersionTemplate": "^(?<version>\\d+\\.\\d+\\.\\d+)-alpine3\\.25$"
 		},
 		{
 			"customType": "regex",
