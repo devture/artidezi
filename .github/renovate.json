@@ -26,12 +26,20 @@
 			"enabled": false
 		},
 		{
+			"description": "Use the Docker-backed rule for the Rust channel so it waits for the build image.",
+			"matchManagers": [
+				"rust-toolchain"
+			],
+			"enabled": false
+		},
+		{
 			"description": "One pull request bumps the Rust toolchain pin and the Dockerfile's rust build image together; they must match.",
 			"matchPackageNames": [
 				"rust",
 				"docker.io/rust"
 			],
-			"groupName": "Rust toolchain"
+			"groupName": "Rust toolchain",
+			"minimumGroupSize": 2
 		},
 		{
 			"description": "The local stack and the contract tests run the same Forgejo.",
@@ -78,7 +86,8 @@
 			"datasourceTemplate": "docker",
 			"depNameTemplate": "rust",
 			"packageNameTemplate": "docker.io/rust",
-			"versioningTemplate": "docker"
+			"versioningTemplate": "docker",
+			"extractVersionTemplate": "^(?<version>\\d+\\.\\d+\\.\\d+)-alpine3\\.24$"
 		},
 		{
 			"customType": "regex",
