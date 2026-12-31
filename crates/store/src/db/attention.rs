@@ -14,6 +14,12 @@ const RESOLVED_RETENTION_SECONDS: i64 = 30 * 86_400;
 const ITEM_COLUMNS: &str = "subject, episode, project, kind, severity, reason, revision, opened_at,
     eligible_at, resolved_at, data";
 
+const UPSERT_SNOOZE: &str =
+    "INSERT INTO attention_snoozes (user_id, subject, episode, revision, until, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+     ON CONFLICT (user_id, subject, episode) DO UPDATE SET revision = excluded.revision,
+     until = excluded.until, created_at = excluded.created_at";
+
 fn item_from_row(row: &Row<'_>) -> rusqlite::Result<AttentionItem> {
     let data: String = row.get(10)?;
     Ok(AttentionItem {
@@ -223,16 +229,54 @@ impl ConnectionDb {
             |row| row.get(0),
         )?;
         if open {
-            tx.execute(
-                "INSERT INTO attention_snoozes (user_id, subject, episode, revision, until, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (user_id, subject, episode) DO UPDATE SET revision = excluded.revision,
-                 until = excluded.until, created_at = excluded.created_at",
-                params![user_id, subject, episode, revision, until.map(ts), ts(now)],
-            )?;
+            tx.prepare_cached(UPSERT_SNOOZE)?.execute(params![
+                user_id,
+                subject,
+                episode,
+                revision,
+                until.map(ts),
+                ts(now)
+            ])?;
         }
         tx.commit()?;
         Ok(open)
+    }
+
+    pub fn snooze_attention_bulk(
+        &self,
+        user_id: &str,
+        now: Timestamp,
+        select: impl FnOnce(
+            ui_users::UiUser,
+            Vec<AttentionItem>,
+            Vec<AttentionSnooze>,
+        ) -> Vec<AttentionItem>,
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(user) = self.get_ui_user(user_id)?.filter(|user| !user.disabled) else {
+            return Ok(false);
+        };
+        let items = select(
+            user,
+            self.list_attention_items()?,
+            self.list_attention_snoozes(user_id)?,
+        );
+        {
+            let mut upsert = tx.prepare_cached(UPSERT_SNOOZE)?;
+            let created_at = ts(now);
+            for item in items {
+                upsert.execute(params![
+                    user_id,
+                    item.subject,
+                    item.episode,
+                    item.revision,
+                    None::<String>,
+                    created_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn unsnooze_attention(&self, user_id: &str, subject: &str, episode: i64) -> Result<bool> {

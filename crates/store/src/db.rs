@@ -837,6 +837,18 @@ impl Db {
             .snooze_attention(user_id, subject, episode, revision, until, now)
     }
 
+    /// Selects and snoozes current items indefinitely within one transaction.
+    /// Returns false if the user is missing or disabled.
+    pub fn snooze_attention_bulk(
+        &self,
+        user_id: &str,
+        now: Timestamp,
+        select: impl FnOnce(UiUser, Vec<AttentionItem>, Vec<AttentionSnooze>) -> Vec<AttentionItem>,
+    ) -> Result<bool> {
+        self.connection()
+            .snooze_attention_bulk(user_id, now, select)
+    }
+
     pub fn unsnooze_attention(&self, user_id: &str, subject: &str, episode: i64) -> Result<bool> {
         self.connection()
             .unsnooze_attention(user_id, subject, episode)

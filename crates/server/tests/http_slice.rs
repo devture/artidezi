@@ -4953,6 +4953,7 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
     );
     let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&reader), None, None);
     assert!(page.contains("Nothing from people"));
+    assert!(!page.contains("Snooze all indefinitely"));
 
     // The form offers the kind; the suggested daily digest includes it, earlier ones do not.
     let (_, _, page) =
@@ -4963,6 +4964,163 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
     );
     let (_, _, page) = browser_request(base, "/account", Some(&reader), None, None);
     assert!(page.contains("Needs a decision · Stuck"), "{page}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attention_bulk_snooze_acts_only_on_shown_people_revisions() {
+    use artidezi_store::model::{
+        AttentionDetails, AttentionKind, AttentionObservation, AttentionSeverity,
+    };
+
+    let mut config = artidezi_config::parse(CONFIG).unwrap();
+    for project in ["apps", "hidden"] {
+        config
+            .projects
+            .insert(project.into(), config.projects["roles"].clone());
+    }
+    let now = Timestamp::now();
+    let observed = |subject: &str, project: &str, kind, grace_seconds| AttentionObservation {
+        subject: subject.into(),
+        project: Some(project.into()),
+        kind,
+        severity: AttentionSeverity::Action,
+        reason: "new_issue".into(),
+        since: now,
+        grace_seconds,
+        details: AttentionDetails {
+            label: subject.into(),
+            ..Default::default()
+        },
+    };
+    let people = AttentionKind::People;
+    let mut items = vec![
+        observed("people:role", "roles", people, 0),
+        observed("people:app", "apps", people, 0),
+        observed("people:changed", "roles", people, 0),
+        observed("people:hidden", "hidden", people, 0),
+        observed("people:timed", "roles", people, 0),
+        observed("people:grace", "roles", people, 3600),
+        observed("stuck:role", "roles", AttentionKind::Stuck, 0),
+    ];
+    let w = world_configured_with(
+        Some(UiConfig::new(false)),
+        Duration::from_secs(60),
+        config,
+        |o| {
+            o.db.create_ui_user(&test_ui_user(
+                "reader",
+                "Reader",
+                false,
+                BTreeMap::from([
+                    ("roles".into(), UiGrant::Read),
+                    ("apps".into(), UiGrant::Read),
+                    ("hidden".into(), UiGrant::Read),
+                ]),
+            ))
+            .unwrap();
+            o.db.apply_attention(&items, now).unwrap();
+        },
+    )
+    .await;
+    let base = &w.base_url;
+    let reader = login_named_browser(base, "reader", UI_PASSWORD);
+    let admin = login_named_browser(base, "test-admin", UI_PASSWORD);
+    let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&reader), None, None);
+    assert!(
+        page.contains("Snooze all indefinitely") && page.contains("Hide the 5 items shown here")
+    );
+    let keys: Vec<_> = page
+        .split(r#"name="item" value=""#)
+        .skip(1)
+        .map(|field| field.split_once('"').unwrap().0)
+        .collect();
+    assert_eq!(keys.len(), 5);
+    let csrf = page_csrf(&page);
+    let post = |csrf| {
+        let form: Vec<_> = std::iter::once(("csrf", csrf))
+            .chain(keys.iter().copied().map(|key| ("item", key)))
+            // Supplied keys cannot bypass the current tab's visibility or grace period.
+            .chain(["1:1:people:grace", "1:1:stuck:role"].map(|key| ("item", key)))
+            .collect();
+        browser_request(
+            base,
+            "/attention/snooze-all-people",
+            Some(&reader),
+            Some(base),
+            Some(&form),
+        )
+    };
+    assert_eq!(post("wrong").0, 403);
+    {
+        let mut o = w.state.orchestrator.lock().unwrap();
+        let mut user = o.db.get_ui_user("reader").unwrap().unwrap();
+        user.grants.remove("hidden");
+        assert!(o.db.update_ui_user(&user).unwrap());
+        items[2].reason = "changes_requested".into();
+        items.push(observed("people:new", "roles", people, 0));
+        o.db.apply_attention(&items, now).unwrap();
+        let expired = now - SignedDuration::from_secs(60);
+        assert!(
+            o.db.snooze_attention("reader", "people:role", 1, 1, Some(expired), expired)
+                .unwrap()
+        );
+        // A timed snooze applied in another tab after the People page loaded wins.
+        let until = now + SignedDuration::from_secs(3600);
+        assert!(
+            o.db.snooze_attention("reader", "people:timed", 1, 1, Some(until), now)
+                .unwrap()
+        );
+    }
+    let (status, headers, _) = post(&csrf);
+    assert_eq!(status, 303);
+    assert_eq!(headers["location"], "/attention?tab=people");
+    assert_eq!(post(&csrf).0, 303);
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        let records = o.db.list_attention_snoozes("reader").unwrap();
+        let until: BTreeMap<_, _> = records
+            .iter()
+            .map(|s| (s.subject.as_str(), s.until))
+            .collect();
+        assert_eq!(until.len(), 3);
+        assert_eq!(until["people:role"], None);
+        assert_eq!(until["people:app"], None);
+        assert!(until["people:timed"].is_some());
+        assert!(
+            o.db.list_attention_snoozes("test-admin")
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&admin), None, None);
+    assert!(page.contains("people:role") && page.contains("people:app"));
+    let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&reader), None, None);
+    assert!(page.contains("people:new") && page.contains("people:changed"));
+    assert!(!page.contains("people:role") && !page.contains("people:app"));
+    let (_, _, page) = browser_request(base, "/attention?tab=stuck", Some(&reader), None, None);
+    assert!(page.contains("stuck:role") && !page.contains("Snooze all indefinitely"));
+    let (_, _, page) = browser_request(base, "/attention?tab=snoozed", Some(&reader), None, None);
+    assert!(page.contains("people:role") && page.contains("Snoozed until it changes"));
+    let (status, _, _) = browser_request(
+        base,
+        "/attention/unsnooze",
+        Some(&reader),
+        Some(base),
+        Some(&[
+            ("csrf", &page_csrf(&page)),
+            ("subject", "people:role"),
+            ("episode", "1"),
+            ("tab", "snoozed"),
+        ]),
+    );
+    assert_eq!(status, 303);
+    {
+        let o = w.state.orchestrator.lock().unwrap();
+        items[1].reason = "reopened".into();
+        o.db.apply_attention(&items, now).unwrap();
+    }
+    let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&reader), None, None);
+    assert!(page.contains("people:role") && page.contains("people:app"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

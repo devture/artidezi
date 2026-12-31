@@ -425,6 +425,12 @@ without a forge event. Snoozed items stay listed on the page's Snoozed tab, and 
 them. Subscriptions
 do not filter on titles or dependency names: those come from untrusted forge text.
 
+The From people tab can snooze its displayed items indefinitely in one action.
+The form identifies each displayed episode and revision.
+When submitted, the controller rechecks the user's grants and the items' eligibility and snoozes.
+In one SQLite transaction, it saves an ordinary indefinite snooze for each item that still belongs
+on the tab with the submitted episode and revision.
+
 Defined behavior for daylight-saving changes and downtime: a missed run sends one late message, not
 several. No general cron expressions or heartbeat messages.
 

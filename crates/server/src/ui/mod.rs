@@ -9,7 +9,7 @@ mod render;
 mod subscriptions;
 
 use artidezi_contract::time::{SignedDuration, Timestamp};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -119,6 +119,7 @@ pub(super) fn router(api: SharedState, config: UiConfig) -> Router {
         .route("/", get(|| async { Redirect::to("/attention") }))
         .route("/attention", get(attention))
         .route("/attention/snooze", post(snooze_attention))
+        .route("/attention/snooze-all-people", post(snooze_all_people))
         .route("/attention/unsnooze", post(unsnooze_attention))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
@@ -1689,6 +1690,57 @@ async fn snooze_attention(
     })
     .await?;
     Ok(attention_redirect(&tab, &access))
+}
+
+async fn snooze_all_people(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Result<Response, UiError> {
+    let csrf = fields
+        .iter()
+        .find(|(key, _)| key == "csrf")
+        .map_or("", |(_, value)| value.as_str());
+    let session = require_form(&state, &headers, csrf).await?;
+    let shown: HashSet<_> = fields
+        .into_iter()
+        .filter_map(|(key, value)| (key == "item").then_some(value))
+        .collect();
+    let user_id = session.access.id;
+    with_state(&state.api, move |o| {
+        let now = Timestamp::now();
+        if !o
+            .db
+            .snooze_attention_bulk(&user_id, now, |user, items, snoozes| {
+                let access = Access::from_user(&user);
+                let snoozes: HashMap<_, _> = snoozes
+                    .iter()
+                    .map(|snooze| ((snooze.subject.as_str(), snooze.episode), snooze))
+                    .collect();
+                items
+                    .into_iter()
+                    .filter(|item| {
+                        item.kind == AttentionKind::People
+                            && shown.contains(&render::snooze_item_key(item))
+                            && render::attention_visible(&access, item)
+                            && render::attention_item_tab(
+                                item,
+                                snoozes
+                                    .get(&(item.subject.as_str(), item.episode))
+                                    .copied()
+                                    .map_or(&[], std::slice::from_ref),
+                                now,
+                            ) == Some("people")
+                    })
+                    .collect()
+            })?
+        {
+            return Err(ApiError::forbidden());
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(Redirect::to("/attention?tab=people").into_response())
 }
 
 async fn unsnooze_attention(

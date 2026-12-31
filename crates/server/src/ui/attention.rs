@@ -45,7 +45,7 @@ fn snooze_of<'a>(
 
 /// Which tab shows an item now, if any: not yet eligible items are hidden, snoozed ones are
 /// under Snoozed whatever their kind.
-fn tab_of(
+pub(in super::super) fn tab_of(
     item: &AttentionItem,
     snoozes: &[AttentionSnooze],
     now: Timestamp,
@@ -109,6 +109,35 @@ fn hidden_fields(token: &Session, item: &AttentionItem, tab: &str) -> String {
         item.revision,
         e(tab)
     )
+}
+
+pub(in super::super) fn snooze_item_key(item: &AttentionItem) -> String {
+    format!("{}:{}:{}", item.episode, item.revision, item.subject)
+}
+
+fn bulk_snooze(token: &Session, groups: &BTreeMap<Option<&str>, Vec<&AttentionItem>>) -> String {
+    let count: usize = groups.values().map(Vec::len).sum();
+    let noun = if count == 1 { "item" } else { "items" };
+    let mut body = format!(
+        r#"<details class="attention-bulk"><summary class="button secondary">Snooze all indefinitely</summary>
+<form method="post" action="/attention/snooze-all-people">
+<p id="people-snooze-scope">Hide the {count} {noun} shown here across your readable projects. Restore an item individually on the <a class="text-link" href="/attention?tab=snoozed">Snoozed</a> tab. Items return if they change.</p>{}"#,
+        csrf(token)
+    );
+    for item in groups.values().flatten() {
+        write!(
+            body,
+            r#"<input type="hidden" name="item" value="{}">"#,
+            e(&snooze_item_key(item))
+        )
+        .unwrap();
+    }
+    write!(
+        body,
+        r#"<button class="button soft" type="submit" aria-describedby="people-snooze-scope">Snooze {count} {noun}</button></form></details>"#
+    )
+    .unwrap();
+    body
 }
 
 fn snooze_control(token: &Session, item: &AttentionItem, tab: &str) -> String {
@@ -329,6 +358,8 @@ pub(in super::super) fn attention(
     }
     if groups.is_empty() {
         body.push_str(&empty_state(tab));
+    } else if tab == "people" {
+        body.push_str(&bulk_snooze(token, &groups));
     }
     for (project, items) in groups {
         let heading = project.map_or_else(
