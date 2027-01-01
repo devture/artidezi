@@ -125,20 +125,20 @@ try {
     }
     for (const tab of ['decision', 'people', 'stuck', 'system']) {
       await go(`/attention?tab=${tab}`);
-      if (!await evaluate("!!document.querySelector('.snooze-menu')")) continue;
-      assert(await evaluate("document.querySelector('.snooze-main').textContent.trim() === 'Snooze 7 days' && getComputedStyle(document.querySelector('.snooze-main')).backgroundColor === 'rgb(238, 245, 241)'"), 'The main snooze part uses the soft accent');
+      if (!await evaluate("!!document.querySelector('.attention-row .snooze-menu')")) continue;
+      assert(await evaluate("document.querySelector('.attention-row .snooze-main').textContent.trim() === 'Snooze 7 days' && getComputedStyle(document.querySelector('.attention-row .snooze-main')).backgroundColor === 'rgb(238, 245, 241)'"), 'The main snooze part uses the soft accent');
       // Keyboard: the toggle opens the menu, Escape closes it and returns focus.
-      await evaluate("document.querySelector('.snooze-toggle').focus()");
+      await evaluate("document.querySelector('.attention-row .snooze-toggle').focus()");
       await call('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r'});
       await call('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13});
-      await until("document.querySelector('.snooze-menu').open", 'keyboard opens the snooze menu');
-      assert.deepEqual(await evaluate("[...document.querySelector('.snooze-options').querySelectorAll('button')].map(button => button.textContent)"), ['1 day', '7 days', '30 days', 'Until it changes']);
+      await until("document.querySelector('.attention-row .snooze-menu').open", 'keyboard opens the snooze menu');
+      assert.deepEqual(await evaluate("[...document.querySelector('.attention-row .snooze-options').querySelectorAll('button')].map(button => button.textContent)"), ['1 day', '7 days', '30 days', 'Until it changes']);
       assert(!await evaluate("document.documentElement.scrollWidth > innerWidth"), 'The open menu stays on screen');
       await delay(100);
       const result = await call('Page.captureScreenshot', {format: 'png'});
       fs.writeFileSync(path.join(screenshots, `attention-snooze-menu-${size}.png`), Buffer.from(result.data, 'base64'));
       await call('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
-      await until("!document.querySelector('.snooze-menu').open && document.activeElement.matches('.snooze-toggle')", 'Escape closes the snooze menu');
+      await until("!document.querySelector('.attention-row .snooze-menu').open && document.activeElement.matches('.snooze-toggle')", 'Escape closes the snooze menu');
       break;
     }
   }

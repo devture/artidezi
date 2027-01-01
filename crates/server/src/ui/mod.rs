@@ -1656,6 +1656,14 @@ fn attention_redirect(tab: &str, access: &Access) -> Response {
     Redirect::to(&format!("/attention?tab={}", attention_tab(tab, access))).into_response()
 }
 
+fn snooze_duration(value: &str) -> Result<(&'static str, Option<i64>), ApiError> {
+    render::SNOOZES
+        .iter()
+        .find(|(key, _, _)| *key == value)
+        .map(|&(_, label, duration)| (label, duration))
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Choose how long to snooze."))
+}
+
 /// A snooze is a personal preference: read access to the item's project is enough.
 async fn snooze_attention(
     State(state): State<UiState>,
@@ -1663,12 +1671,7 @@ async fn snooze_attention(
     Form(form): Form<SnoozeForm>,
 ) -> Result<Response, UiError> {
     let session = require_form(&state, &headers, &form.csrf).await?;
-    let Some((_, _, duration)) = render::SNOOZES
-        .iter()
-        .find(|(value, _, _)| *value == form.duration)
-    else {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Choose how long to snooze.").into());
-    };
+    let (_, duration) = snooze_duration(&form.duration)?;
     let access = session.access.clone();
     let tab = form.tab.clone();
     let access = with_state(&state.api, move |o| {
@@ -1697,21 +1700,32 @@ async fn snooze_all_people(
     headers: HeaderMap,
     Form(fields): Form<Vec<(String, String)>>,
 ) -> Result<Response, UiError> {
-    let csrf = fields
-        .iter()
-        .find(|(key, _)| key == "csrf")
-        .map_or("", |(_, value)| value.as_str());
-    let session = require_form(&state, &headers, csrf).await?;
+    let field = |name| {
+        fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map_or("", |(_, value)| value.as_str())
+    };
+    let session = require_form(&state, &headers, field("csrf")).await?;
+    let value = field("duration");
+    let (label, duration) = snooze_duration(value)?;
+    let confirmed = field("confirmed") == "true";
     let shown: HashSet<_> = fields
-        .into_iter()
-        .filter_map(|(key, value)| (key == "item").then_some(value))
+        .iter()
+        .filter_map(|(key, value)| (key == "item").then_some(value.clone()))
         .collect();
+    if !confirmed {
+        return Ok(
+            Html(render::confirm_bulk_snooze(&session, &shown, value, label)).into_response(),
+        );
+    }
     let user_id = session.access.id;
     with_state(&state.api, move |o| {
         let now = Timestamp::now();
+        let until = duration.map(|seconds| now + SignedDuration::from_secs(seconds));
         if !o
             .db
-            .snooze_attention_bulk(&user_id, now, |user, items, snoozes| {
+            .snooze_attention_bulk(&user_id, until, now, |user, items, snoozes| {
                 let access = Access::from_user(&user);
                 let snoozes: HashMap<_, _> = snoozes
                     .iter()

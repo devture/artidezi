@@ -167,10 +167,11 @@ the item moves from **Stuck** to **Needs a decision**, or when the problem ends 
 A timed snooze ends by itself; nothing on the forge needs to happen. Snoozing needs only read access
 to the project. **Unsnooze** on the **Snoozed** tab shows the item again right away.
 
-On **From people**, choose **Snooze all indefinitely** and confirm the number of items.
+On **From people**, choose **Snooze all for 7 days**, or choose a duration from its menu, and confirm.
+The menu offers the same choices as an individual snooze, including **Until it changes**.
 This snoozes the items shown on that page across every project you can read.
 Items that appear or change after the page loads remain visible when eligible.
-Each snooze lasts until the item changes or you choose **Unsnooze** for it.
+Use **Unsnooze** on the **Snoozed** tab to restore an item before its snooze ends.
 
 ## Grace periods
 

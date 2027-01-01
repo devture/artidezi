@@ -11,7 +11,7 @@ pub(super) use incoming::{incoming_changes, incoming_url};
 #[path = "attention.rs"]
 mod attention;
 pub(super) use attention::{AttentionSummary, SNOOZES, TABS, attention};
-pub(super) use attention::{snooze_item_key, tab_of as attention_item_tab};
+pub(super) use attention::{confirm_bulk_snooze, snooze_item_key, tab_of as attention_item_tab};
 
 #[path = "coverage.rs"]
 mod coverage;

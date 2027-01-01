@@ -4953,7 +4953,7 @@ async fn attention_lists_people_on_their_own_tab_and_subscriptions_opt_in_to_the
     );
     let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&reader), None, None);
     assert!(page.contains("Nothing from people"));
-    assert!(!page.contains("Snooze all indefinitely"));
+    assert!(!page.contains("Snooze all for 7 days"));
 
     // The form offers the kind; the suggested daily digest includes it, earlier ones do not.
     let (_, _, page) =
@@ -5027,7 +5027,8 @@ async fn attention_bulk_snooze_acts_only_on_shown_people_revisions() {
     let admin = login_named_browser(base, "test-admin", UI_PASSWORD);
     let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&reader), None, None);
     assert!(
-        page.contains("Snooze all indefinitely") && page.contains("Hide the 5 items shown here")
+        page.contains("Snooze all for 7 days")
+            && page.contains("Snooze the 5 items shown across projects you can read")
     );
     let keys: Vec<_> = page
         .split(r#"name="item" value=""#)
@@ -5036,12 +5037,17 @@ async fn attention_bulk_snooze_acts_only_on_shown_people_revisions() {
         .collect();
     assert_eq!(keys.len(), 5);
     let csrf = page_csrf(&page);
-    let post = |csrf| {
-        let form: Vec<_> = std::iter::once(("csrf", csrf))
-            .chain(keys.iter().copied().map(|key| ("item", key)))
-            // Supplied keys cannot bypass the current tab's visibility or grace period.
-            .chain(["1:1:people:grace", "1:1:stuck:role"].map(|key| ("item", key)))
-            .collect();
+    let post = |csrf, duration, confirmed| {
+        let form: Vec<_> = [
+            ("csrf", csrf),
+            ("duration", duration),
+            ("confirmed", confirmed),
+        ]
+        .into_iter()
+        .chain(keys.iter().copied().map(|key| ("item", key)))
+        // Supplied keys cannot bypass the current tab's visibility or grace period.
+        .chain(["1:1:people:grace", "1:1:stuck:role"].map(|key| ("item", key)))
+        .collect();
         browser_request(
             base,
             "/attention/snooze-all-people",
@@ -5050,7 +5056,12 @@ async fn attention_bulk_snooze_acts_only_on_shown_people_revisions() {
             Some(&form),
         )
     };
-    assert_eq!(post("wrong").0, 403);
+    assert_eq!(post("wrong", "change", "true").0, 403);
+    assert_eq!(post(&csrf, "forever", "true").0, 400);
+    let (status, _, confirmation) = post(&csrf, "7d", "");
+    assert_eq!(status, 200);
+    assert!(confirmation.contains("Snooze all From people items?"));
+    assert!(confirmation.contains(r#"name="duration" value="7d""#));
     {
         let mut o = w.state.orchestrator.lock().unwrap();
         let mut user = o.db.get_ui_user("reader").unwrap().unwrap();
@@ -5071,10 +5082,10 @@ async fn attention_bulk_snooze_acts_only_on_shown_people_revisions() {
                 .unwrap()
         );
     }
-    let (status, headers, _) = post(&csrf);
+    let (status, headers, _) = post(&csrf, "change", "true");
     assert_eq!(status, 303);
     assert_eq!(headers["location"], "/attention?tab=people");
-    assert_eq!(post(&csrf).0, 303);
+    assert_eq!(post(&csrf, "change", "true").0, 303);
     {
         let o = w.state.orchestrator.lock().unwrap();
         let records = o.db.list_attention_snoozes("reader").unwrap();
@@ -5098,7 +5109,7 @@ async fn attention_bulk_snooze_acts_only_on_shown_people_revisions() {
     assert!(page.contains("people:new") && page.contains("people:changed"));
     assert!(!page.contains("people:role") && !page.contains("people:app"));
     let (_, _, page) = browser_request(base, "/attention?tab=stuck", Some(&reader), None, None);
-    assert!(page.contains("stuck:role") && !page.contains("Snooze all indefinitely"));
+    assert!(page.contains("stuck:role") && !page.contains("Snooze all for 7 days"));
     let (_, _, page) = browser_request(base, "/attention?tab=snoozed", Some(&reader), None, None);
     assert!(page.contains("people:role") && page.contains("Snoozed until it changes"));
     let (status, _, _) = browser_request(
@@ -5121,6 +5132,21 @@ async fn attention_bulk_snooze_acts_only_on_shown_people_revisions() {
     }
     let (_, _, page) = browser_request(base, "/attention?tab=people", Some(&reader), None, None);
     assert!(page.contains("people:role") && page.contains("people:app"));
+
+    let before = Timestamp::now();
+    assert_eq!(post(&csrf, "7d", "true").0, 303);
+    let after = Timestamp::now();
+    let o = w.state.orchestrator.lock().unwrap();
+    let records = o.db.list_attention_snoozes("reader").unwrap();
+    let until = records
+        .iter()
+        .find(|s| s.subject == "people:role")
+        .unwrap()
+        .until
+        .unwrap();
+    let duration = SignedDuration::from_secs(7 * 86_400);
+    assert!(until >= before + duration && until <= after + duration);
+    assert!(!records.iter().any(|s| s.subject == "people:app"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

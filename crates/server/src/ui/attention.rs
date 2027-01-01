@@ -4,7 +4,7 @@
 //! The Attention page: what needs a person, grouped by project, with per-user snoozes.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Filter tabs, in page order. `system` is shown to administrators only.
 pub(in super::super) const TABS: &[&str] = &["decision", "people", "stuck", "system", "snoozed"];
@@ -115,33 +115,71 @@ pub(in super::super) fn snooze_item_key(item: &AttentionItem) -> String {
     format!("{}:{}:{}", item.episode, item.revision, item.subject)
 }
 
-fn bulk_snooze(token: &Session, groups: &BTreeMap<Option<&str>, Vec<&AttentionItem>>) -> String {
-    let count: usize = groups.values().map(Vec::len).sum();
-    let noun = if count == 1 { "item" } else { "items" };
-    let mut body = format!(
-        r#"<details class="attention-bulk"><summary class="button secondary">Snooze all indefinitely</summary>
-<form method="post" action="/attention/snooze-all-people">
-<p id="people-snooze-scope">Hide the {count} {noun} shown here across your readable projects. Restore an item individually on the <a class="text-link" href="/attention?tab=snoozed">Snoozed</a> tab. Items return if they change.</p>{}"#,
-        csrf(token)
-    );
-    for item in groups.values().flatten() {
+const BULK_SNOOZE_ACTION: &str = "/attention/snooze-all-people";
+
+fn bulk_snooze_fields<'a>(token: &Session, keys: impl IntoIterator<Item = &'a str>) -> String {
+    let mut fields = csrf(token);
+    for key in keys {
         write!(
-            body,
+            fields,
             r#"<input type="hidden" name="item" value="{}">"#,
-            e(&snooze_item_key(item))
+            e(key)
         )
         .unwrap();
     }
-    write!(
-        body,
-        r#"<button class="button soft" type="submit" aria-describedby="people-snooze-scope">Snooze {count} {noun}</button></form></details>"#
+    fields
+}
+
+fn bulk_snooze(token: &Session, groups: &BTreeMap<Option<&str>, Vec<&AttentionItem>>) -> String {
+    let keys: Vec<_> = groups
+        .values()
+        .flatten()
+        .map(|item| snooze_item_key(item))
+        .collect();
+    let count = keys.len();
+    let noun = if count == 1 { "item" } else { "items" };
+    let fields = bulk_snooze_fields(token, keys.iter().map(String::as_str));
+    let confirm = format!("Snooze the {count} {noun} shown on the From people tab?");
+    let control = snooze_split(
+        BULK_SNOOZE_ACTION,
+        &fields,
+        "Snooze all for 7 days",
+        "More snooze options for all From people items",
+        &format!(r#" data-confirm="{}""#, e(&confirm)),
+    );
+    format!(
+        r#"<div class="attention-bulk">{control}<p>Snooze the {count} {noun} shown across projects you can read. Restore any item on the <a class="text-link" href="/attention?tab=snoozed">Snoozed</a> tab.</p></div>"#
     )
-    .unwrap();
-    body
+}
+
+pub(in super::super) fn confirm_bulk_snooze(
+    token: &Session,
+    keys: &HashSet<String>,
+    duration: &str,
+    label: &str,
+) -> String {
+    let fields = bulk_snooze_fields(token, keys.iter().map(String::as_str));
+    let count = keys.len();
+    let noun = if count == 1 { "item" } else { "items" };
+    let body = format!(
+        r#"<div class="create-layout"><section class="panel"><header class="card-header"><h1>Snooze all From people items?</h1></header><form method="post" action="{BULK_SNOOZE_ACTION}">{fields}<input type="hidden" name="confirmed" value="true"><p>{count} {noun} · {}</p><div class="form-actions"><a class="button secondary" href="/attention?tab=people">Cancel</a><button class="button primary" type="submit" name="duration" value="{}">Snooze all</button></div></form></section></div>"#,
+        e(label),
+        e(duration),
+    );
+    root_shell("Confirm snooze", token, "attention", "", &body)
 }
 
 fn snooze_control(token: &Session, item: &AttentionItem, tab: &str) -> String {
-    let fields = hidden_fields(token, item, tab);
+    snooze_split(
+        "/attention/snooze",
+        &hidden_fields(token, item, tab),
+        "Snooze 7 days",
+        &format!("More snooze options for {}", item.details.label),
+        "",
+    )
+}
+
+fn snooze_split(action: &str, fields: &str, main: &str, toggle: &str, attributes: &str) -> String {
     let options: String = SNOOZES
         .iter()
         .map(|(value, label, _)| {
@@ -149,9 +187,9 @@ fn snooze_control(token: &Session, item: &AttentionItem, tab: &str) -> String {
         })
         .collect();
     format!(
-        r#"<div class="snooze"><form method="post" action="/attention/snooze">{fields}<button class="snooze-main" type="submit" name="duration" value="7d">{}Snooze 7 days</button></form><details class="snooze-menu"><summary class="snooze-toggle" aria-label="More snooze options for {}"><span aria-hidden="true">▾</span></summary><form class="snooze-options" method="post" action="/attention/snooze">{fields}{options}</form></details></div>"#,
+        r#"<form class="snooze" method="post" action="{action}"{attributes}>{fields}<button class="snooze-main" type="submit" name="duration" value="7d">{}{main}</button><details class="snooze-menu"><summary class="snooze-toggle" aria-label="{}"><span aria-hidden="true">▾</span></summary><div class="snooze-options">{options}</div></details></form>"#,
         icon("clock"),
-        e(&item.details.label)
+        e(toggle),
     )
 }
 

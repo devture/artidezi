@@ -637,10 +637,8 @@ textarea.auto-grow { overflow-y: hidden; }
 .attention-summary > div { display: flex; flex-direction: column; min-width: 0; }
 .attention-summary dt { color: var(--muted); }
 .attention-summary dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
-.attention-bulk { padding: 12px 20px; border-bottom: 1px solid var(--line); }
-.attention-bulk > summary { cursor: pointer; }
-.attention-bulk > summary::-webkit-details-marker { display: none; }
-.attention-bulk p { margin: 12px 0; color: var(--muted); }
+.attention-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+.attention-bulk p { margin: 0; color: var(--muted); }
 .attention-group + .attention-group { border-top: 1px solid var(--line); }
 .attention-group-heading { display: flex; align-items: center; gap: 10px; margin: 0; padding: 14px 20px 6px; font-size: 1rem; }
 .attention-row { display: flex; align-items: center; gap: 14px; padding: 12px 20px 14px; }

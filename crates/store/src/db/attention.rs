@@ -245,6 +245,7 @@ impl ConnectionDb {
     pub fn snooze_attention_bulk(
         &self,
         user_id: &str,
+        until: Option<Timestamp>,
         now: Timestamp,
         select: impl FnOnce(
             ui_users::UiUser,
@@ -264,13 +265,14 @@ impl ConnectionDb {
         {
             let mut upsert = tx.prepare_cached(UPSERT_SNOOZE)?;
             let created_at = ts(now);
+            let until = until.map(ts);
             for item in items {
                 upsert.execute(params![
                     user_id,
                     item.subject,
                     item.episode,
                     item.revision,
-                    None::<String>,
+                    until,
                     created_at,
                 ])?;
             }
