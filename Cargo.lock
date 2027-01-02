@@ -198,6 +198,7 @@ version = "0.0.0"
 dependencies = [
  "artidezi-contract",
  "nix",
+ "semver",
  "serde_json",
  "tempfile",
  "thiserror",

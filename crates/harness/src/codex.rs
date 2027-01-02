@@ -8,17 +8,13 @@
 //! approvals: the worker VM is the boundary, not the harness sandbox. Strict pools are not
 //! implemented yet and are refused rather than approximated.
 //!
-//! The flag set below was confirmed against Codex 0.154.0 on the real worker (2026-09-11):
-//! `codex exec` does not accept `--ask-for-approval`, the profile model
-//! `default` means "omit `-m` and let Codex choose", reasoning effort is the Codex config key
-//! `model_reasoning_effort`, and `CODEX_HOME` must not live under `/tmp` because Codex refuses
+//! The profile model `default` leaves model selection to Codex.
+//! `CODEX_HOME` must not live under `/tmp` because Codex refuses
 //! to create its helper binaries there. The `codex-code-mode-host` companion must be installed
 //! next to `codex` or the agent has no execution tool at all.
 //!
-//! Codex 0.177 showed that exec does not ignore approvals: with its default policy it rejects any
-//! approval request on the spot and warns about that at the start of every run. The adapter
-//! therefore sets `approval_policy="never"` explicitly, after any profile settings so a profile
-//! cannot bring approvals back.
+//! The adapter sets `approval_policy="never"` after the profile settings because nobody can
+//! answer approval requests during an unattended run.
 
 use std::path::PathBuf;
 
@@ -158,6 +154,9 @@ impl HarnessAdapter for CodexHarness {
             WebSearchMode::Indexed => "indexed",
             WebSearchMode::Live => "live",
         };
+        let has_exec_flags = semver::Version::parse(ctx.harness_version.trim_start_matches('v'))
+            .is_ok_and(|version| version >= semver::Version::new(0, 180, 0));
+        let settings = &ctx.job.agent_profile.model_settings;
         let mut args: Vec<String> = vec![
             "exec".into(),
             "--json".into(),
@@ -167,17 +166,27 @@ impl HarnessAdapter for CodexHarness {
             "danger-full-access".into(),
             "--cd".into(),
             ctx.primary_repo_dir.display().to_string(),
-            "-c".into(),
-            format!("web_search={web_search:?}"),
         ];
+        if !has_exec_flags {
+            args.extend(["-c".into(), format!("web_search={web_search:?}")]);
+        } else if !settings.contains_key("web_search") {
+            args.extend(["--web-search".into(), web_search.into()]);
+        }
         if ctx.job.agent_profile.model != "default" {
             args.push("--model".into());
             args.push(ctx.job.agent_profile.model.clone());
         }
-        for (key, value) in &ctx.job.agent_profile.model_settings {
-            // Settings are opaque TOML-style overrides the profile author controls.
-            args.push("-c".into());
-            args.push(format!("{key}={}", toml_literal(value)));
+        for (key, value) in settings {
+            let flag = match key.as_str() {
+                "model_reasoning_effort" => Some("--effort"),
+                "web_search" => Some("--web-search"),
+                _ => None,
+            };
+            if has_exec_flags && let (Some(flag), Some(value)) = (flag, value.as_str()) {
+                args.extend([flag.into(), value.into()]);
+            } else {
+                args.extend(["-c".into(), format!("{key}={}", toml_literal(value))]);
+            }
         }
         if let Some(base_url) = &ctx.job.agent_profile.model_endpoint.base_url {
             args.push("-c".into());
@@ -310,20 +319,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn invocation_never_asks_for_approval_even_if_a_profile_tries() {
+    fn invocation(job: &Job, harness_version: &str) -> Invocation {
         let dir = tempfile::tempdir().unwrap();
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
         std::fs::write(credentials.join("api_key"), "sk-test\n").unwrap();
         let task = dir.path().join("task.md");
         std::fs::write(&task, "Do the task.").unwrap();
-        let job = job(serde_json::json!({"approval_policy": "on-request"}));
-        let invocation = CodexHarness {
+        CodexHarness {
             binary: "codex".into(),
         }
         .build_invocation(&InvocationContext {
-            job: &job,
+            job,
+            harness_version,
             workspace: dir.path(),
             task_document: &task,
             result_path: &dir.path().join("out/result.json"),
@@ -332,13 +340,49 @@ mod tests {
             tmp: &dir.path().join("tmp"),
             credential_dir: Some(&credentials),
         })
-        .unwrap();
-        let args = invocation.args.join(" ");
+        .unwrap()
+    }
+
+    #[test]
+    fn invocation_never_asks_for_approval_even_if_a_profile_tries() {
+        let job = job(serde_json::json!({"approval_policy": "on-request"}));
+        let args = invocation(&job, "0.180.0").args.join(" ");
         assert!(args.contains("--sandbox danger-full-access"), "{args}");
         assert!(
             args.ends_with("-c approval_policy=\"on-request\" -c approval_policy=\"never\" -"),
             "{args}"
         );
+    }
+
+    #[test]
+    fn invocation_uses_dedicated_search_and_effort_flags_when_supported() {
+        let mut job = job(serde_json::json!({"model_reasoning_effort": "xhigh"}));
+        for version in ["0.179.0", "0.180.0-alpha.1", "unknown"] {
+            let args = invocation(&job, version).args.join(" ");
+            assert!(args.contains("-c web_search=\"disabled\""), "{args}");
+            assert!(
+                args.contains("-c model_reasoning_effort=\"xhigh\""),
+                "{args}"
+            );
+            assert!(!args.contains("--web-search"), "{args}");
+            assert!(!args.contains("--effort"), "{args}");
+        }
+        let args = invocation(&job, "0.180.0").args.join(" ");
+        assert!(args.contains("--web-search disabled"), "{args}");
+        assert!(args.contains("--effort xhigh"), "{args}");
+        assert!(!args.contains("web_search="), "{args}");
+        assert!(!args.contains("model_reasoning_effort="), "{args}");
+
+        job.agent_profile
+            .model_settings
+            .remove("model_reasoning_effort");
+        job.agent_profile
+            .model_settings
+            .insert("web_search".into(), serde_json::json!("cached"));
+        let args = invocation(&job, "0.180.0").args.join(" ");
+        assert!(args.contains("--web-search cached"), "{args}");
+        assert_eq!(args.matches("--web-search").count(), 1, "{args}");
+        assert!(!args.contains("--effort"), "{args}");
     }
 
     #[test]

@@ -419,6 +419,7 @@ not json
         let task = dir.path().join("task.md");
         std::fs::write(&task, "Do the task.").unwrap();
         harness().build_invocation(&InvocationContext {
+            harness_version: "2.1.330",
             job,
             workspace: dir.path(),
             task_document: &task,
