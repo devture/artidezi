@@ -506,7 +506,6 @@ pub fn run_attempt_cancellable(
     let result_path = out_dir.join("result.json");
     let ctx = InvocationContext {
         job,
-        harness_version: &record.harness.version,
         workspace: &workspace,
         task_document: &task_document,
         result_path: &result_path,

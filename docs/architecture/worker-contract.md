@@ -173,9 +173,8 @@ The [Codex adapter](../../crates/harness/src/codex.rs), [Pi adapter](../../crate
 and [Claude adapter](../../crates/harness/src/claude.rs) support the full-access worker-boundary
 path; strict harness sandbox mode is rejected. The Codex adapter runs `codex exec` without its
 sandbox and with `approval_policy="never"`, which overrides any profile setting, because nobody can
-answer an approval request during an unattended run. Starting with Codex 0.180.0, the adapter
-passes web search mode and configured reasoning effort through `--web-search` and `--effort`.
-Older versions use Codex config overrides for these settings.
+answer an approval request during an unattended run. The adapter requires Codex 0.180.0 or later
+and passes web search mode and configured reasoning effort through `--web-search` and `--effort`.
 Pi uses its OpenAI-compatible Chat Completions
 provider configuration, so any endpoint implementing that API can be selected through
 `model_endpoints` without a Pi-specific provider integration. The Claude adapter runs Claude Code

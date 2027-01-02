@@ -43,8 +43,6 @@ pub type Result<T> = std::result::Result<T, HarnessError>;
 /// Everything an adapter may use to build the invocation. Paths are absolute.
 pub struct InvocationContext<'a> {
     pub job: &'a Job,
-    /// Version reported by the installed harness for this attempt.
-    pub harness_version: &'a str,
     /// `$ARTIDEZI_WORKSPACE`
     pub workspace: &'a Path,
     /// `task/task.md`

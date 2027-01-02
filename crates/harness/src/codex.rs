@@ -154,8 +154,6 @@ impl HarnessAdapter for CodexHarness {
             WebSearchMode::Indexed => "indexed",
             WebSearchMode::Live => "live",
         };
-        let has_exec_flags = semver::Version::parse(ctx.harness_version.trim_start_matches('v'))
-            .is_ok_and(|version| version >= semver::Version::new(0, 180, 0));
         let settings = &ctx.job.agent_profile.model_settings;
         let mut args: Vec<String> = vec![
             "exec".into(),
@@ -167,9 +165,7 @@ impl HarnessAdapter for CodexHarness {
             "--cd".into(),
             ctx.primary_repo_dir.display().to_string(),
         ];
-        if !has_exec_flags {
-            args.extend(["-c".into(), format!("web_search={web_search:?}")]);
-        } else if !settings.contains_key("web_search") {
+        if !settings.contains_key("web_search") {
             args.extend(["--web-search".into(), web_search.into()]);
         }
         if ctx.job.agent_profile.model != "default" {
@@ -182,7 +178,10 @@ impl HarnessAdapter for CodexHarness {
                 "web_search" => Some("--web-search"),
                 _ => None,
             };
-            if has_exec_flags && let (Some(flag), Some(value)) = (flag, value.as_str()) {
+            if let Some(flag) = flag {
+                let value = value.as_str().ok_or_else(|| {
+                    HarnessError::Invalid(format!("Codex model_settings.{key} must be a string"))
+                })?;
                 args.extend([flag.into(), value.into()]);
             } else {
                 args.extend(["-c".into(), format!("{key}={}", toml_literal(value))]);
@@ -319,7 +318,7 @@ mod tests {
         }
     }
 
-    fn invocation(job: &Job, harness_version: &str) -> Invocation {
+    fn invocation(job: &Job) -> Invocation {
         let dir = tempfile::tempdir().unwrap();
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
@@ -331,7 +330,6 @@ mod tests {
         }
         .build_invocation(&InvocationContext {
             job,
-            harness_version,
             workspace: dir.path(),
             task_document: &task,
             result_path: &dir.path().join("out/result.json"),
@@ -346,7 +344,7 @@ mod tests {
     #[test]
     fn invocation_never_asks_for_approval_even_if_a_profile_tries() {
         let job = job(serde_json::json!({"approval_policy": "on-request"}));
-        let args = invocation(&job, "0.180.0").args.join(" ");
+        let args = invocation(&job).args.join(" ");
         assert!(args.contains("--sandbox danger-full-access"), "{args}");
         assert!(
             args.ends_with("-c approval_policy=\"on-request\" -c approval_policy=\"never\" -"),
@@ -355,19 +353,9 @@ mod tests {
     }
 
     #[test]
-    fn invocation_uses_dedicated_search_and_effort_flags_when_supported() {
+    fn invocation_uses_dedicated_search_and_effort_flags() {
         let mut job = job(serde_json::json!({"model_reasoning_effort": "xhigh"}));
-        for version in ["0.179.0", "0.180.0-alpha.1", "unknown"] {
-            let args = invocation(&job, version).args.join(" ");
-            assert!(args.contains("-c web_search=\"disabled\""), "{args}");
-            assert!(
-                args.contains("-c model_reasoning_effort=\"xhigh\""),
-                "{args}"
-            );
-            assert!(!args.contains("--web-search"), "{args}");
-            assert!(!args.contains("--effort"), "{args}");
-        }
-        let args = invocation(&job, "0.180.0").args.join(" ");
+        let args = invocation(&job).args.join(" ");
         assert!(args.contains("--web-search disabled"), "{args}");
         assert!(args.contains("--effort xhigh"), "{args}");
         assert!(!args.contains("web_search="), "{args}");
@@ -379,7 +367,7 @@ mod tests {
         job.agent_profile
             .model_settings
             .insert("web_search".into(), serde_json::json!("cached"));
-        let args = invocation(&job, "0.180.0").args.join(" ");
+        let args = invocation(&job).args.join(" ");
         assert!(args.contains("--web-search cached"), "{args}");
         assert_eq!(args.matches("--web-search").count(), 1, "{args}");
         assert!(!args.contains("--effort"), "{args}");

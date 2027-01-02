@@ -327,8 +327,9 @@ editor in the UI. Validate a changed file before restarting. Model settings are 
 provision the pinned harness and needed test tools separately. The standalone worker uses its own
 configuration containing orchestrator URL, worker token file, worker/pool IDs, workspace/credential
 roots and optional binary paths. It does not need the orchestrator configuration or forge token.
-For Codex, set search mode in `network.web_search.mode` and reasoning effort in
-`model_settings.model_reasoning_effort`. The worker selects the argument syntax for its installed Codex CLI.
+
+Codex workers require Codex CLI 0.180.0 or later.
+Set search mode in `network.web_search.mode` and reasoning effort in `model_settings.model_reasoning_effort`.
 
 For Codex `chatgpt_login`, enroll every worker independently and keep its credential directory
 writable by the worker service. The worker copies `auth.json` into each fresh attempt and atomically

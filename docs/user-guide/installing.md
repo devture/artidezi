@@ -88,7 +88,7 @@ The web UI is off until you [declare accounts](operations.md#enabling-the-web-ui
 A worker needs:
 
 - `git`;
-- the harness its profiles use, at a version matching `harness_version_constraint`. A job waits in the queue while no worker has a matching version;
+- the harness its profiles use, at a version matching `harness_version_constraint`. Codex requires 0.180.0 or later. A job waits in the queue while no worker has a matching version;
 - whatever the project's verification commands need;
 - HTTPS access to the orchestrator. Workers only make outgoing connections.
 

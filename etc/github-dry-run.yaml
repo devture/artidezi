@@ -22,7 +22,7 @@ worker_pools:
 agent_profiles:
   maintenance:
     harness: codex
-    harness_version_constraint: '=0.154.0'
+    harness_version_constraint: '>=0.180.0'
     model: gpt-6-astra
     model_settings: {model_reasoning_effort: xhigh}
     model_endpoint: personal
