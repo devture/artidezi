@@ -361,7 +361,7 @@ impl TaskState {
             ) | (WaitingForCi, Working | NeedsHuman | Done | Closed)
                 | (WaitingToRetry, Working | NeedsHuman | Closed)
                 | (AwaitingReview, Working | NeedsHuman | Done | Closed)
-                | (NeedsHuman, Working | WaitingToRetry | Closed)
+                | (NeedsHuman, Working | WaitingToRetry | Done | Closed)
         )
     }
 

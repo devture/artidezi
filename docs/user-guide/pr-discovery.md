@@ -354,6 +354,10 @@ If fetching or comparison cannot prove equivalence, the controller closes its ow
 comment naming the new head and evaluates that head the same way. It never closes a
 proposal that someone else changed, merged or closed, and keeps the hold after an explicit pause.
 
+When a source gets a new head after its adaptations merge, ArtiDezi can recover an older hold that
+reported a changed proposal. It checks that every planned adaptation was recorded and merged with
+its expected identity before evaluating the new head within the existing budget.
+
 After closing an obsolete adaptation, it also attempts to delete that task's recorded branch if
 repository write permission still applies and no open proposal or pending publication uses it.
 Deletion requires the branch to remain at the exact published commit; an absent branch is already

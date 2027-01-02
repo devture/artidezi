@@ -912,6 +912,120 @@ fn a_merged_adaptation_can_be_observed_together_with_its_equivalent_rebase() {
 }
 
 #[test]
+fn a_merged_adaptation_recovers_a_proposal_change_hold_after_a_new_source_head() {
+    for case in [
+        "merged",
+        "revised",
+        "open",
+        "changed_commit",
+        "unreceipted_plan",
+        "unreceipted_plan_after_rebase",
+        "reverted_source",
+    ] {
+        let (mut w, f) = publishing_world();
+        let id = published_adaptation(&mut w);
+        let assessed_head = f.state.lock().unwrap().head.clone();
+        if case == "revised" {
+            w.orchestrator
+                .revise_proposal(&id, "Adjust the change", "human")
+                .unwrap();
+            let script = std::fs::read_to_string(proposal(&w))
+                .unwrap()
+                .replace("Update the consumer", "Update the revised consumer");
+            let revised = w.script("github-recovery-revision.sh", &script);
+            assert_eq!(w.work(&revised), AttemptState::Valid);
+        }
+        let published = w
+            .orchestrator
+            .db
+            .list_merge_requests(&id)
+            .unwrap()
+            .remove(0);
+        {
+            let mut state = f.state.lock().unwrap();
+            state.proposals.get_mut(&published.number).unwrap()["head"]["ref"] =
+                json!(format!("refs/pull/{}/head", published.number));
+        }
+        assert_eq!(
+            w.orchestrator.reconcile_task(&id).unwrap(),
+            TaskState::NeedsHuman
+        );
+        let new_head = if case == "unreceipted_plan_after_rebase" {
+            rebase_source(&w, &f).1
+        } else {
+            move_source_head(&w, &f)
+        };
+        {
+            let mut state = f.state.lock().unwrap();
+            if case == "changed_commit" {
+                state
+                    .branches
+                    .insert(published.source_branch.clone(), new_head.0.clone());
+            }
+            let proposal = state.proposals.get_mut(&published.number).unwrap();
+            proposal["head"]["ref"] = json!(published.source_branch);
+            if case != "open" {
+                proposal["state"] = json!("closed");
+                proposal["merged"] = json!(true);
+            }
+        }
+        if matches!(case, "unreceipted_plan" | "unreceipted_plan_after_rebase") {
+            w.orchestrator.db.record_event(Some(&id), None, "orchestrator", "publication.planned",
+                json!({"repository":published.repository_id,"branch":published.source_branch,"head":new_head})).unwrap();
+        }
+        assert!(scan(&mut w).is_empty());
+        if case == "reverted_source" {
+            f.state.lock().unwrap().head = assessed_head;
+        }
+        let report = w.orchestrator.tick().unwrap();
+        assert!(report.errors.is_empty(), "{case}: {:?}", report.errors);
+        let mut queued = report.discovered;
+        queued.extend(scan(&mut w));
+        let tracked = w
+            .orchestrator
+            .db
+            .list_pull_request_sources(None)
+            .unwrap()
+            .remove(0);
+        if matches!(case, "merged" | "revised") {
+            assert_eq!(task_state(&w, &id), TaskState::Done);
+            assert!(!tracked.paused);
+            assert_eq!(queued.len(), 1);
+            assert_eq!(tracked.last_task_id.as_ref(), queued.first());
+            assert_eq!(
+                w.orchestrator.db.list_merge_requests(&id).unwrap()[0].state,
+                artidezi_store::model::MergeRequestState::Merged
+            );
+        } else if case == "open" {
+            assert_eq!(task_state(&w, &id), TaskState::Closed);
+            assert!(!tracked.paused);
+            assert_eq!(queued.len(), 1);
+            assert_eq!(
+                w.orchestrator.db.list_merge_requests(&id).unwrap()[0].state,
+                artidezi_store::model::MergeRequestState::Closed
+            );
+        } else {
+            assert_eq!(task_state(&w, &id), TaskState::NeedsHuman, "{case}");
+            assert!(tracked.paused && queued.is_empty(), "{case}");
+        }
+        assert_eq!(
+            w.orchestrator
+                .db
+                .list_events(&id)
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind == "task.needs_human")
+                .count(),
+            1,
+            "{case}"
+        );
+        if case != "revised" {
+            source_untouched(&f);
+        }
+    }
+}
+
+#[test]
 fn a_changed_head_after_a_preserved_rebase_still_supersedes() {
     let (mut w, f) = publishing_world();
     let id = published_adaptation(&mut w);

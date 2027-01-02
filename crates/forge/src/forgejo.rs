@@ -73,6 +73,23 @@ struct PullResponse {
     draft: bool,
 }
 
+impl PullResponse {
+    fn source_branch(&self) -> &str {
+        // After merge and branch deletion, Forgejo uses the PR ref as head.ref
+        // and keeps the original branch in head.label.
+        if self.merged
+            && self.state != "open"
+            && self.head.name == format!("refs/pull/{}/head", self.number)
+            && let Some(label) = self.head.label.as_deref()
+            && !label.starts_with("refs/")
+            && git2::Reference::is_valid_name(&format!("refs/heads/{label}"))
+        {
+            return label;
+        }
+        &self.head.name
+    }
+}
+
 #[derive(Deserialize)]
 struct UserRef {
     login: String,
@@ -264,6 +281,8 @@ fn too_large(path: &str) -> ForgeError {
 struct RefInfo {
     #[serde(rename = "ref")]
     name: String,
+    #[serde(default)]
+    label: Option<String>,
     sha: String,
 }
 
@@ -678,6 +697,7 @@ impl ForgejoForge {
     }
 
     fn info(&self, owner: &str, repo: &str, pull: PullResponse) -> Result<MergeRequestInfo> {
+        let source_branch = pull.source_branch().to_owned();
         let state = if pull.merged {
             MergeRequestState::Merged
         } else if pull.state == "open" {
@@ -708,7 +728,7 @@ impl ForgejoForge {
             title: pull.title,
             body: pull.body.unwrap_or_default(),
             author_login: pull.user.login,
-            source_branch: pull.head.name,
+            source_branch,
             target_branch: pull.base.name,
             head_commit: CommitSha(pull.head.sha),
             merge_commit: pull.merge_commit_sha.map(CommitSha),
@@ -948,7 +968,7 @@ impl ForgeAdapter for ForgejoForge {
                 if !seen.insert(value.number) {
                     return Err(ForgeError::Other("inconsistent proposal listing".into()));
                 }
-                if value.head.name == branch {
+                if value.source_branch() == branch {
                     result.push(self.get_merge_request(remote, value.number)?);
                 }
             }
@@ -1824,6 +1844,61 @@ mod tests {
             issue["pull_request"] = json!({"merged": false, "draft": true});
         }
         issue
+    }
+
+    #[test]
+    fn merged_proposals_with_deleted_heads_keep_their_branch_in_gets_and_listings() {
+        let response = json!({
+            "number": 5, "html_url": "http://forge.invalid/o/r/pulls/5", "title": "Adapt",
+            "user": {"login": "artidezi"}, "state": "closed", "merged": true,
+            "head": {"ref": "refs/pull/5/head", "label": "artidezi/task", "sha": "a".repeat(40)},
+            "base": {"ref": "main", "sha": "b".repeat(40)}
+        });
+        let url = serve_listing(vec![
+            ("/pulls/5".into(), 1, response.clone()),
+            (
+                "/pulls?state=all&limit=100&page=1".into(),
+                1,
+                json!([response]),
+            ),
+        ]);
+        let forge = ForgejoForge::new(&url, "token", "artidezi");
+        let found = forge.get_merge_request("o/r", 5).unwrap();
+        assert_eq!(found.source_branch, "artidezi/task");
+        assert_eq!(found.state, MergeRequestState::Merged);
+        assert_eq!(
+            forge
+                .proposals_for_branch("o/r", "artidezi/task")
+                .unwrap()
+                .len(),
+            1
+        );
+        for (state, merged, head, label) in [
+            ("open", false, "refs/pull/5/head", Some("artidezi/task")),
+            ("closed", false, "refs/pull/5/head", Some("artidezi/task")),
+            ("closed", true, "refs/pull/6/head", Some("artidezi/task")),
+            (
+                "closed",
+                true,
+                "refs/pull/5/head",
+                Some("fork:artidezi/task"),
+            ),
+            (
+                "closed",
+                true,
+                "refs/pull/5/head",
+                Some("refs/heads/artidezi/task"),
+            ),
+            ("closed", true, "refs/pull/5/head", Some("")),
+            ("closed", true, "refs/pull/5/head", None),
+        ] {
+            let mut pull: PullResponse = serde_json::from_value(response.clone()).unwrap();
+            pull.state = state.into();
+            pull.merged = merged;
+            pull.head.name = head.into();
+            pull.head.label = label.map(str::to_owned);
+            assert_eq!(pull.source_branch(), head);
+        }
     }
 
     #[test]

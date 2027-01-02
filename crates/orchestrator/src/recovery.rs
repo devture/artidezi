@@ -9,7 +9,7 @@ use artidezi_contract::{
     attempt::{AttemptRecord, AttemptStatus},
 };
 use artidezi_store::ArtifactStore;
-use artidezi_store::model::{Attempt, AttemptState, Task, TaskKind, TaskState};
+use artidezi_store::model::{Attempt, AttemptState, HoldReason, Task, TaskKind, TaskState};
 
 use crate::{Orchestrator, Result};
 
@@ -150,6 +150,19 @@ impl Orchestrator {
                 return Ok(());
             }
             source_moved = tracked.observed_head != source.input.commit.as_str();
+            if source_moved
+                && tracked.hold.as_ref().is_some_and(|hold| {
+                    hold.reason == HoldReason::DeliveryStopped
+                        && hold.task_id.as_deref() == Some(&task.id)
+                        && hold.message == crate::source_publish::PROPOSAL_CHANGED
+                })
+            {
+                let policy = serde_json::from_str(&task.policy_snapshot)
+                    .map_err(|e| crate::OrchestratorError::Invalid(e.to_string()))?;
+                if self.recover_merged_source_proposals(task, &policy)? == TaskState::Done {
+                    return Ok(());
+                }
+            }
         }
         // Older releases did not look at what such a run had committed. It stays with a person, as do
         // its proposals when the source moves.

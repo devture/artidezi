@@ -85,6 +85,7 @@ the Open/Paused/Closed tabs continue to describe the request itself.
 | Valid approval/proposal superseded before any publication activity | Close the obsolete task; settle and evaluate the new head within the existing budget |
 | Published adaptations and a proven equivalent source rebase | Keep proposals awaiting review; no forge writes, new task or budget charge |
 | Published adaptations superseded by a new head of the still-open source | Comment on and close those proposals, then retire the task the same way |
+| Proposal identity hold and a new source head | If every planned adaptation has a receipt and the forge confirms all of them merged with their recorded identities, complete the old task and consider the new head within the existing budget |
 | Exhausted run budget or explicit pause | Hold until explicit human action |
 
 Capacity counts working source-PR tasks per project; it is not a global instance quota or the worker

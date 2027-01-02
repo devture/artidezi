@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt::Write as _};
 
+pub(crate) const PROPOSAL_CHANGED: &str = "Published proposal changed; maintainer review required";
+
 #[derive(Serialize, Deserialize)]
 struct ProposalPlan {
     repository: String,
@@ -1708,12 +1710,32 @@ impl Orchestrator {
         task: &Task,
         policy: &ResolvedProjectPolicy,
     ) -> Result<TaskState> {
+        self.observe_source_proposals(task, policy, false)
+    }
+
+    pub(crate) fn recover_merged_source_proposals(
+        &mut self,
+        task: &Task,
+        policy: &ResolvedProjectPolicy,
+    ) -> Result<TaskState> {
+        self.observe_source_proposals(task, policy, true)
+    }
+
+    fn observe_source_proposals(
+        &mut self,
+        task: &Task,
+        policy: &ResolvedProjectPolicy,
+        merged_only: bool,
+    ) -> Result<TaskState> {
         let Some(attempt) = self.db.latest_attempt(&task.id)? else {
             return Ok(task.state);
         };
         if let Err(error) = self.require_source_authority(task, policy) {
             if error.is_temporary() {
                 return Err(error);
+            }
+            if merged_only {
+                return Ok(task.state);
             }
             self.needs_human(task, &attempt, &error.to_string())?;
             return Ok(TaskState::NeedsHuman);
@@ -1724,21 +1746,49 @@ impl Orchestrator {
             .forge(&repo.forge)?
             .get_merge_request(&repo.remote, source.number)?;
         let mut proposals = self.db.list_merge_requests(&task.id)?;
+        if merged_only && current.head_commit == source.input.commit {
+            return Ok(task.state);
+        }
+        if task.state == TaskState::NeedsHuman || merged_only {
+            if attempt.state != AttemptState::Valid || proposals.is_empty() {
+                return Ok(task.state);
+            }
+            let events = self.db.list_events(&task.id)?;
+            // A revision can advance the receipt for the same proposal. The publication event
+            // still proves the earlier plan was delivered to that proposal.
+            if events.iter().any(|event| {
+                event.kind == "publication.planned"
+                    && !proposals.iter().any(|mr| {
+                        event.payload["repository"] == mr.repository_id
+                            && event.payload["branch"] == mr.source_branch
+                            && (event.payload["head"] == mr.head_commit
+                                || events.iter().any(|receipt| {
+                                    receipt.kind == "merge_request.published"
+                                        && receipt.payload["repository"] == mr.repository_id
+                                        && receipt.payload["number"] == mr.number
+                                        && receipt.payload["head"] == event.payload["head"]
+                                }))
+                    })
+            }) {
+                return Ok(task.state);
+            }
+        }
         for mr in &mut proposals {
             let repo = &policy.repositories[&mr.repository_id];
             let current = self
                 .forge(&repo.forge)?
                 .get_merge_request(&repo.remote, mr.number)?;
+            if merged_only && current.state != RemoteState::Merged {
+                return Ok(task.state);
+            }
             if current.head_commit.as_str() != mr.head_commit
                 || current.author_login != self.config.forges[&repo.forge].bot_login
                 || current.source_branch != mr.source_branch
                 || current.target_branch != repo.branch
             {
-                self.needs_human(
-                    task,
-                    &attempt,
-                    "Published proposal changed; maintainer review required",
-                )?;
+                if !merged_only {
+                    self.needs_human(task, &attempt, PROPOSAL_CHANGED)?;
+                }
                 return Ok(TaskState::NeedsHuman);
             }
             mr.state = match current.state {
@@ -1747,18 +1797,58 @@ impl Orchestrator {
                 RemoteState::Merged => MergeRequestState::Merged,
             };
             mr.updated_at = Timestamp::now();
-            self.db.upsert_merge_request(mr)?;
-            if mr.state == MergeRequestState::Merged {
-                self.cleanup_proposal_branch(task, Some(&attempt.id), policy, mr, Timestamp::now());
+            if !merged_only {
+                self.db.upsert_merge_request(mr)?;
+                if mr.state == MergeRequestState::Merged {
+                    self.cleanup_proposal_branch(
+                        task,
+                        Some(&attempt.id),
+                        policy,
+                        mr,
+                        Timestamp::now(),
+                    );
+                }
             }
         }
-        self.merge_ready_adaptations(task, &attempt, policy, &mut proposals)?;
+        if merged_only {
+            for mr in &proposals {
+                self.db.upsert_merge_request(mr)?;
+            }
+        } else {
+            self.merge_ready_adaptations(task, &attempt, policy, &mut proposals)?;
+        }
         if !proposals.is_empty()
             && proposals
                 .iter()
                 .all(|mr| mr.state == MergeRequestState::Merged)
         {
             let preserved = self.preserve_equivalent_adaptation(task, policy, &current)?;
+            if merged_only {
+                let mut tracked = self.db.get_pull_request_source(&source.tracking_id)?;
+                if tracked.last_task_id.as_deref() != Some(&task.id) || tracked.operator_paused() {
+                    return Ok(task.state);
+                }
+                tracked.release_hold();
+                tracked.follow_up = None;
+                tracked.status = if preserved && tracked.observed_head == current.head_commit.0 {
+                    crate::discovery::EVALUATED_HEAD_STATUS.into()
+                } else {
+                    "Published adaptations merged".into()
+                };
+                self.db.hold_task(
+                    TaskHold {
+                        task_id: &task.id,
+                        attempt_id: &attempt.id,
+                        state: TaskState::Done,
+                        event: "assessment.merged_adaptations_observed",
+                        payload: serde_json::json!({}),
+                        source: Some(&tracked),
+                        hold: None,
+                    },
+                    "forge",
+                )?;
+                return Ok(TaskState::Done);
+            }
             self.clear_delivery_hold(task)?;
             if task.state == TaskState::NeedsHuman {
                 self.db
